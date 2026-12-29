@@ -28,6 +28,7 @@ impl RequestId for Output {
 
 fn service_error(code: DynamoErrorCode) -> AwsCallError<DynamoErrorCode> {
     AwsCallError::Service(Box::new(ServiceError {
+        resent: false,
         status: StatusCode::BAD_REQUEST,
         code,
         message: None,
@@ -190,6 +191,7 @@ fn observes_a_credential_failure_by_kind() {
         &Err(AwsCallError::<DynamoErrorCode>::Credentials {
             detail: "no provider".into(),
             transient: false,
+            resent: false,
         }),
         Duration::from_millis(1),
     );
@@ -208,6 +210,7 @@ fn observes_an_unavailable_credential_provider_apart() {
         &Err(AwsCallError::<DynamoErrorCode>::Credentials {
             detail: "STS answered 400 Throttling: slow down".into(),
             transient: true,
+            resent: false,
         }),
         Duration::from_millis(1),
     );

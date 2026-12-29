@@ -99,6 +99,7 @@ impl ServiceProtocol for S3Protocol {
             message: parsed.message,
             request_id: request_id.or(parsed.request_id),
             payload: ErrorPayload::None,
+            resent: false,
         }
     }
 }

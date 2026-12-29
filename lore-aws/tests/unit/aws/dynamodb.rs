@@ -492,6 +492,7 @@ fn a_message_under_either_spelling_is_read() {
 #[test]
 fn an_unparsable_error_body_falls_back_to_the_status() {
     let response = HttpResponse {
+        resent: false,
         status: StatusCode::SERVICE_UNAVAILABLE,
         headers: http::HeaderMap::new(),
         body: Bytes::from_static(b"<html>503</html>"),
@@ -509,6 +510,7 @@ fn an_unparsable_error_body_falls_back_to_the_status() {
 #[test]
 fn the_code_field_names_the_exception_when_type_is_absent() {
     let response = HttpResponse {
+        resent: false,
         status: StatusCode::BAD_REQUEST,
         headers: http::HeaderMap::new(),
         body: Bytes::from_static(br#"{"code":"ProvisionedThroughputExceededException"}"#),
@@ -531,6 +533,7 @@ fn the_type_field_wins_over_the_code_field() {
         &br#"{"code":"ThrottlingException","__type":"x#ValidationException"}"#[..],
     ] {
         let response = HttpResponse {
+            resent: false,
             status: StatusCode::BAD_REQUEST,
             headers: http::HeaderMap::new(),
             body: Bytes::copy_from_slice(body),
@@ -553,6 +556,7 @@ fn the_error_type_header_names_the_exception_when_the_body_does_not() {
     );
 
     let error = DynamoProtocol::parse_error(&HttpResponse {
+        resent: false,
         status: StatusCode::BAD_REQUEST,
         headers,
         body: Bytes::from_static(b"<html>rejected by a proxy</html>"),
@@ -574,6 +578,7 @@ fn a_shed_request_is_a_throttle_however_it_is_spelled() {
         &br#"{"message":"Please reduce your request rate"}"#[..],
     ] {
         let response = HttpResponse {
+            resent: false,
             status: StatusCode::TOO_MANY_REQUESTS,
             headers: http::HeaderMap::new(),
             body: Bytes::copy_from_slice(body),
@@ -604,6 +609,7 @@ fn a_long_decoration_does_not_cut_the_exception_name() {
     ] {
         let body = format!(r#"{{"__type":"{decorated}"}}"#);
         let response = HttpResponse {
+            resent: false,
             status: StatusCode::BAD_REQUEST,
             headers: http::HeaderMap::new(),
             body: Bytes::from(body),
@@ -646,6 +652,7 @@ fn an_error_keeps_its_request_id_for_support() {
     );
 
     let error = DynamoProtocol::parse_error(&HttpResponse {
+        resent: false,
         status: StatusCode::BAD_REQUEST,
         headers,
         body: Bytes::from_static(br#"{"__type":"x#ValidationException"}"#),

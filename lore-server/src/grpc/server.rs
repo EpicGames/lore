@@ -907,6 +907,7 @@ impl GrpcServerBuilder<MaybeJwtVerifier> {
             acceleration,
             rpc_timeout,
             self.0.feature.branch_push_max_fragment_lookups_in_flight(),
+            self.0.lock_stores.causal.clone(),
         ));
         let revision_v1_svc = LoreRevisionV1Service::new(
             self.0.immutable_store.clone(),
@@ -922,6 +923,7 @@ impl GrpcServerBuilder<MaybeJwtVerifier> {
             self.0.feature.branch_list_concurrency(),
             self.0.branch_list_reads,
             self.0.feature.branch_push_max_fragment_lookups_in_flight(),
+            self.0.lock_stores.causal.clone(),
         );
         let repository_svc = LoreRepositoryService::new(
             repository_registry.clone(),

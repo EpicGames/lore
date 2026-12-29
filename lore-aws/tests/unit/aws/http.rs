@@ -928,6 +928,7 @@ fn a_header_that_is_not_text_reads_as_absent() {
     );
 
     let response = HttpResponse {
+        resent: false,
         status: StatusCode::OK,
         headers,
         body: Bytes::new(),
@@ -943,6 +944,7 @@ fn debug_shows_a_body_length_rather_than_its_bytes() {
     let request = HttpRequest::new(Method::POST, Url::parse("https://sts.example/").unwrap())
         .body(Bytes::from_static(b"WebIdentityToken=SECRET-JWT"));
     let response = HttpResponse {
+        resent: false,
         status: StatusCode::OK,
         headers: HeaderMap::new(),
         body: Bytes::from_static(b"{\"SecretAccessKey\":\"SECRET-KEY\"}"),

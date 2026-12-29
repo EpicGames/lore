@@ -94,6 +94,9 @@ use std::future::Future;
 use std::pin::pin;
 use std::sync::Arc;
 use std::sync::LazyLock;
+use std::sync::Mutex;
+use std::sync::PoisonError;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -105,6 +108,7 @@ use futures::TryStreamExt;
 use futures::future::Either;
 use futures::stream;
 use futures::stream::FuturesUnordered;
+use lore_base::error::Unavailable;
 use lore_base::types::Context;
 use lore_base::types::Hash;
 use lore_error_set::prelude::*;
@@ -128,7 +132,8 @@ use lore_revision::lock::causal::LockHolder;
 use lore_revision::lock::causal::Move;
 use lore_revision::lock::causal::OffProtocol;
 use lore_revision::lock::causal::Reaped;
-use lore_revision::lock::causal::ReapedLock;
+use lore_revision::lock::causal::Released;
+use lore_revision::lock::causal::ReleasedLock;
 use lore_revision::lock::causal::Reservation;
 use lore_revision::lock::causal::ReservationConflict;
 use lore_revision::lock::causal::ReservationFailure;
@@ -142,8 +147,11 @@ use lore_revision::lore::RepositoryId;
 use tracing::warn;
 
 use crate::aws::dynamodb::QueryOutput;
+use crate::aws::dynamodb::UpdateItemOutput;
 use crate::aws::error::AwsCallError;
 use crate::aws::error::ErrorPayload;
+use crate::aws::error::Transient;
+use crate::aws::error::TransportError;
 use crate::aws::item::AttributeValue;
 use crate::aws::item::Blob;
 use crate::aws::item::ByteStr;
@@ -164,6 +172,7 @@ use crate::dynamodb::UpdateValues;
 use crate::dynamodb::ensure_cursor_advanced;
 use crate::store::lock_store::is_retried;
 use crate::store::lock_store::lock_failure;
+use crate::store::store_transient;
 use crate::store::with_backoff;
 
 /// The table's partition key: the entry key, or a repository's backfill key.
@@ -242,10 +251,25 @@ const BARE_ATTRIBUTES: ItemAttributes = ItemAttributes::Only(&[HOLDER, REVISION,
 const SESSION_ATTRIBUTES: ItemAttributes = ItemAttributes::Only(&[HOLDER, TRANSACTION, CONFIRMED]);
 /// The attributes [`held_by`] reads.
 const HOLDER_ATTRIBUTES: ItemAttributes = ItemAttributes::Only(&[HOLDER, OWNER]);
-/// The attributes of a lock the reaper released that [`reaped_lock`] reads, and those that tell
-/// whether the item carries a chain or a pending mark, which an update that removes the lock
-/// hands back as the item was, so that the item left bare is deleted.
+/// The attributes of a released lock that [`released_lock`] reads where its caller names the
+/// lock's file, and those that tell whether the item carries a chain or a pending mark, which an
+/// update that removes the lock hands back as the item was, so that the item left bare is deleted.
+/// The `held` sort key, which would name the file, is left out: at 48 bytes it spills out of a
+/// blob's inline bytes, so decoding it would allocate per lock.
+const RELEASED_ATTRIBUTES: ItemAttributes = ItemAttributes::Only(&[
+    HELD_PK,
+    HOLDER,
+    OWNER,
+    CONFIRMED,
+    NODE_ID,
+    RESOLVED_REVISION,
+    REVISION,
+    PENDING,
+]);
+/// [`RELEASED_ATTRIBUTES`] and the `held` sort key, from which [`released_lock`] reads the file of
+/// a lock the reaper released, whose caller names no file.
 const REAPED_ATTRIBUTES: ItemAttributes = ItemAttributes::Only(&[
+    HELD_PK,
     HOLDER,
     OWNER,
     CONFIRMED,
@@ -358,6 +382,9 @@ const CONCLUDE_CONDITION: &str = "holder = :holder AND owner_id = :owner AND \
                                   #transaction = :transaction AND confirmed = :true";
 
 const NO_CHAIN: &str = "attribute_not_exists(revision) AND attribute_not_exists(pending)";
+const OWNED_NO_CHAIN: &str =
+    "owner_id = :owner AND attribute_not_exists(revision) AND attribute_not_exists(pending)";
+const OWNED: &str = "owner_id = :owner";
 const HAS_ITEM: &str = "attribute_exists(k)";
 const HAS_LOCK: &str = "attribute_exists(holder)";
 const NO_LOCK: &str = "attribute_not_exists(holder)";
@@ -520,6 +547,19 @@ fn guard(expression: &'static str, names: ExprNames, values: ExprValues) -> Cond
     }
 }
 
+/// What a removal that came out `removed` reports once the delete of the item it left or found
+/// bare came out `deleted`: `removed` with the delete's outcome where `removed` applied, whose
+/// failure leaves it applied; where `removed` was refused, a failed delete is the failure.
+fn after_bare_delete(
+    removed: Written,
+    deleted: Result<(), LockError>,
+) -> Result<(Written, Result<(), LockError>), LockError> {
+    match removed {
+        Written::Applied(_) => Ok((removed, deleted)),
+        Written::Refused(_) => deleted.map(|()| (removed, Ok(()))),
+    }
+}
+
 /// The condition of a delete of an item that carries neither half.
 static BARE_GUARD: LazyLock<ConditionParts> =
     LazyLock::new(|| guard(BARE, ExprNames::new(), ExprValues::new()));
@@ -546,6 +586,27 @@ fn written(
             Ok(Written::Refused(Some(item)))
         }
         Err(error) => Err(lock_failure(context)(error)),
+    }
+}
+
+/// Sets `unsure`, where given, where an attempt of the write may have applied unseen: where
+/// `answer` answers a resend after an attempt that got no answer, as the answer or the refusal of
+/// its condition says, or fails to refresh the credentials for one, where `answer` is a failure
+/// [`store_transient`] finds unavailable, or where the table's reply couldn't be decoded, which
+/// leaves the write's outcome unknown. The undecoded reply stays an internal failure for the
+/// write's back-off, which doesn't send it again.
+fn note_maybe_applied(answer: &Result<UpdateItemOutput, DynamoError>, unsure: Option<&AtomicBool>) {
+    let maybe_applied = match answer {
+        Ok(output) => output.resent,
+        Err(AwsError::Aws(AwsCallError::Service(error))) if error.resent => true,
+        Err(AwsError::Aws(
+            AwsCallError::Credentials { resent: true, .. }
+            | AwsCallError::Transport(TransportError::Protocol(_)),
+        )) => true,
+        Err(error) => store_transient(error) == Some(Transient::Unavailable),
+    };
+    if maybe_applied && let Some(unsure) = unsure {
+        unsure.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -606,6 +667,51 @@ impl Table {
         })
     }
 
+    /// Updates `key`'s item as `update` says, decoding [`BARE_ATTRIBUTES`] of an item its condition
+    /// refuses, and setting `unsure`, where given, where an attempt of the write may have applied
+    /// before the one that answers ([`note_maybe_applied`]). A function of its own rather than a
+    /// parameter of [`Self::update`], so that the writes other than a removal
+    /// ([`Self::remove_half`]) don't hold it.
+    fn update_noting<'a>(
+        &'a self,
+        key: &'a Item,
+        update: &'a Update,
+        context: &'static str,
+        unsure: Option<&'a AtomicBool>,
+    ) -> impl Future<Output = Result<Written, LockError>> + 'a {
+        with_backoff(is_retried, move || async move {
+            let answer = self.dynamodb.update_item(&self.name, key, update).await;
+            note_maybe_applied(&answer, unsure);
+            written(
+                answer.map(|output| output.attributes),
+                BARE_ATTRIBUTES,
+                context,
+            )
+        })
+    }
+
+    /// Deletes `key`'s item under `guard`, handing back what [`RELEASED_ATTRIBUTES`] names of the
+    /// item as it was, decoding the attributes `refused` names of an item the guard refuses, and
+    /// setting `unsure` where an attempt of the write may have applied before the one that
+    /// answers, as [`Self::update_noting`] does.
+    fn delete_noting<'a>(
+        &'a self,
+        key: &'a Item,
+        guard: &'a ConditionParts,
+        refused: ItemAttributes,
+        context: &'static str,
+        unsure: &'a AtomicBool,
+    ) -> impl Future<Output = Result<Written, LockError>> + 'a {
+        with_backoff(is_retried, move || async move {
+            let answer = self
+                .dynamodb
+                .delete_item_conditional(&self.name, key, guard, Some(RELEASED_ATTRIBUTES))
+                .await;
+            note_maybe_applied(&answer, Some(unsure));
+            written(answer.map(|output| output.attributes), refused, context)
+        })
+    }
+
     /// Deletes `key`'s item where it carries neither half, as [`BARE_GUARD`] conditions it.
     fn delete_bare<'a>(
         &'a self,
@@ -620,39 +726,36 @@ impl Table {
     /// remains: where `leaves_bare` holds of the item the applied removal handed back, or where
     /// the condition refused a bare item, as it refuses a removal resent after a lost response.
     /// `remove` hands back what `leaves_bare` reads of the item, and [`BARE_ATTRIBUTES`] of one its
-    /// condition refused. The removal as written, with the outcome of the delete that follows an
-    /// applied removal, whose failure leaves the removal applied.
+    /// condition refused. The applied removal or the refused one, with the outcome of the delete
+    /// that follows an applied removal, whose failure leaves the removal applied. Sets `unsure`,
+    /// where given, where an attempt of the removal may have applied before the one that answers
+    /// ([`Self::update_noting`]).
     async fn remove_half(
         &self,
         key: &Item,
         remove: &Update,
         leaves_bare: impl Fn(&Item) -> bool,
         context: &'static str,
+        unsure: Option<&AtomicBool>,
     ) -> Result<(Written, Result<(), LockError>), LockError> {
-        match self.update(key, remove, BARE_ATTRIBUTES, context).await? {
-            Written::Applied(handed_back) => {
-                let deleted = if handed_back.as_ref().is_some_and(leaves_bare) {
-                    self.delete_bare(key, context).await
-                } else {
-                    Ok(())
-                };
-                Ok((Written::Applied(handed_back), deleted))
-            }
-            Written::Refused(found) => {
-                if found.as_ref().is_some_and(is_bare) {
-                    self.delete_bare(key, context).await?;
-                }
-                Ok((Written::Refused(found), Ok(())))
-            }
+        let removed = self.update_noting(key, remove, context, unsure).await?;
+        let left_bare = match &removed {
+            Written::Applied(handed_back) => handed_back.as_ref().is_some_and(&leaves_bare),
+            Written::Refused(found) => found.as_ref().is_some_and(is_bare),
+        };
+        if !left_bare {
+            return Ok((removed, Ok(())));
         }
+        let deleted = self.delete_bare(key, context).await;
+        after_bare_delete(removed, deleted)
     }
 
     /// Releases one half of `key`'s item: deletes the item where `guard` holds, which it does only
     /// where the item carries no other half, and otherwise, where the item `guard` refused is one
-    /// `accepts`, removes the half with the update `remove` builds from `guard`'s values. Whether
-    /// either write applied, with the outcome of the delete [`Self::remove_half`] makes after an
-    /// applied removal. `accepts` sees only the attributes of the refused item that `refused`
-    /// names.
+    /// `accepts`, removes the half as [`Self::remove_half`] does, with the update `remove` builds
+    /// from `guard`'s values. The write that applied or the refusal, with the outcome of the delete
+    /// that follows an applied removal. `accepts` sees only the attributes of the refused item that
+    /// `refused` names.
     async fn delete_or_remove(
         &self,
         key: &Item,
@@ -661,15 +764,54 @@ impl Table {
         refused: ItemAttributes,
         accepts: impl FnOnce(&Item) -> Result<bool, LockError>,
         context: &'static str,
-    ) -> Result<(bool, Result<(), LockError>), LockError> {
+    ) -> Result<(Written, Result<(), LockError>), LockError> {
         match self.delete(key, &guard, None, refused, context).await? {
-            Written::Applied(_) => Ok((true, Ok(()))),
             Written::Refused(Some(found)) if accepts(&found)? => {
                 let remove = remove(guard.expression_values);
-                let (written, deleted) = self.remove_half(key, &remove, is_bare, context).await?;
-                Ok((matches!(written, Written::Applied(_)), deleted))
+                self.remove_half(key, &remove, is_bare, context, None).await
             }
-            Written::Refused(_) => Ok((false, Ok(()))),
+            written => Ok((written, Ok(()))),
+        }
+    }
+
+    /// Releases `key`'s lock: deletes the item where `guard` holds, which needs the item to carry
+    /// no chain and no pending mark; a guard that doesn't require a lock also holds for an absent
+    /// or a bare item. Otherwise, where the item `guard` refused is one `accepts`, removes the lock
+    /// with [`Self::remove_half`], with the update `remove` builds from `guard`'s values. The
+    /// delete and the removal hand back what [`RELEASED_ATTRIBUTES`] names of the item as it was;
+    /// the delete of an item the removal leaves bare hands back nothing. Returns the write that
+    /// applied, with the item it handed back, or the refusal; and beside it the outcome of the
+    /// delete that follows an applied removal, which is `Ok` where no such delete ran. `accepts`
+    /// sees only the attributes of the refused item that `refused` names. Where an attempt of the
+    /// delete or of the removal was sent again after a failure that may have applied it, and the
+    /// write that ends the release found no lock to release, or failed, fails with `Unavailable`
+    /// ([`known_release`], [`undecided_release`]): a delete that applied unseen may have released
+    /// the lock before another lock took the item, whatever the removal then finds.
+    async fn delete_or_release(
+        &self,
+        key: &Item,
+        guard: ConditionParts,
+        remove: impl FnOnce(ExprValues) -> Update,
+        refused: ItemAttributes,
+        accepts: impl FnOnce(&Item) -> Result<bool, LockError>,
+        context: &'static str,
+    ) -> Result<(Written, Result<(), LockError>), LockError> {
+        let unsure = AtomicBool::new(false);
+        match self
+            .delete_noting(key, &guard, refused, context, &unsure)
+            .await
+            .map_err(|error| undecided_release(error, &unsure, context))?
+        {
+            Written::Refused(Some(found)) if accepts(&found)? => {
+                let remove =
+                    handing_back_released(remove(guard.expression_values), RELEASED_ATTRIBUTES);
+                let (removed, deleted) = self
+                    .remove_half(key, &remove, only_lock, context, Some(&unsure))
+                    .await
+                    .map_err(|error| undecided_release(error, &unsure, context))?;
+                Ok((known_release(removed, unsure.into_inner())?, deleted))
+            }
+            written => Ok((known_release(written, unsure.into_inner())?, Ok(()))),
         }
     }
 
@@ -766,12 +908,29 @@ impl Table {
 
 /// Runs `write` for each of `items`, at most [`IN_FLIGHT`] at once, handing each outcome to `done`.
 /// After a failure it starts no more, and once the writes in flight have finished it returns the
-/// first failure.
+/// failure [`keep_failure`] keeps.
 #[lore_macro::test_pub]
-async fn each_bounded<T, R, Fut>(
+fn each_bounded<T, R, Fut>(
+    items: impl IntoIterator<Item = T>,
+    write: impl FnMut(T) -> Fut,
+    mut done: impl FnMut(R),
+) -> impl Future<Output = Result<(), LockError>>
+where
+    Fut: Future<Output = Result<R, LockError>>,
+{
+    each_bounded_checked(items, write, move |outcome| {
+        done(outcome);
+        Ok(())
+    })
+}
+
+/// [`each_bounded`], where `done` can fail on an outcome, as on a write that applied but whose
+/// cleanup failed: its failure counts as a write's does, so no more writes start, those in flight
+/// finish and are handed to `done`, and the failure [`keep_failure`] keeps is returned.
+async fn each_bounded_checked<T, R, Fut>(
     items: impl IntoIterator<Item = T>,
     mut write: impl FnMut(T) -> Fut,
-    mut done: impl FnMut(R),
+    mut done: impl FnMut(R) -> Result<(), LockError>,
 ) -> Result<(), LockError>
 where
     Fut: Future<Output = Result<R, LockError>>,
@@ -786,13 +945,38 @@ where
             };
             in_flight.push(write(item));
         }
-        match in_flight.next().await {
-            Some(Ok(outcome)) => done(outcome),
-            Some(Err(error)) => {
-                failure.get_or_insert(error);
-            }
+        match in_flight
+            .next()
+            .await
+            .map(|written| written.and_then(&mut done))
+        {
+            Some(Ok(())) => {}
+            Some(Err(error)) => keep_failure(&mut failure, error),
             None => return failure.map_or(Ok(()), Err),
         }
+    }
+}
+
+/// Keeps in `failure` the first failure of a batch's writes, unless `error` is the batch's first
+/// `Unavailable`: an unavailable write, such as a release that may have applied unseen, leaves its
+/// key's outcome unknown, which the batch's answer must carry over any other failure, so that the
+/// caller sends the write again. A failure it replaces is logged at WARN, unless it is `SlowDown`,
+/// which only asks to retry. One comparison per failure, a second where `error` is `Unavailable`,
+/// and a third where it replaces one.
+fn keep_failure(failure: &mut Option<LockError>, error: LockError) {
+    match failure {
+        None => *failure = Some(error),
+        Some(kept) if error.is_unavailable() && !kept.is_unavailable() => {
+            let replaced = std::mem::replace(kept, error);
+            if !replaced.is_slow_down() {
+                warn!(
+                    error = ?replaced,
+                    "A causal lock write failed in a batch where another's outcome is unknown; \
+                     the batch fails as unavailable"
+                );
+            }
+        }
+        Some(_) => {}
     }
 }
 
@@ -1058,13 +1242,11 @@ fn lock_expiry(item: &Item) -> Result<Option<u64>, LockError> {
     number_of(required(item, EXPIRES_AT)?).map(Some)
 }
 
-/// The file a held item's `held` sort key names. The 48-byte key spills out of a blob's inline
-/// bytes, so each held item decoded with it allocates once for it.
-fn held_file(item: &Item) -> Result<Context, LockError> {
+/// The scope and the file a held item's `held` sort key names. The 48-byte key spills out of a
+/// blob's inline bytes, so each held item decoded with it allocates once for it.
+fn held_ids(item: &Item) -> Result<(Context, Context), LockError> {
     let sort = bytes_of::<48>(required(item, HELD_SK)?)?;
-    let mut file = [0u8; 16];
-    file.copy_from_slice(&sort[32..]);
-    Ok(Context::from(file))
+    Ok((Context::from(&sort[..16]), Context::from(&sort[32..])))
 }
 
 fn read_extensions(item: &Item) -> Result<Vec<String>, LockError> {
@@ -1343,9 +1525,11 @@ fn held_lock(
     let Some(holder) = read_live_lock(item, now)? else {
         return Ok(None);
     };
+    let (scope, file) = held_ids(item)?;
     Ok(Some(HeldLock {
         key: entry_key_of(item)?,
-        file: held_file(item)?,
+        scope,
+        file,
         holder,
     }))
 }
@@ -1390,21 +1574,103 @@ fn already_concluded(found: Option<&Item>, latest: &Latest) -> Result<bool, Lock
     Ok(found.get(HOLDER).is_none() && read_chain(found)? == Chain::Latest(*latest))
 }
 
-/// The lock of `repository` the reaper released, from the attributes [`REAPED_ATTRIBUTES`] names
-/// of the item the releasing write handed back as it was.
-fn reaped_lock(repository: RepositoryId, item: &Item) -> Result<ReapedLock, LockError> {
-    let owner = required(item, OWNER)?
-        .as_str()
-        .ok_or_else(|| LockError::internal("a lock's owner is not text"))?;
-    Ok(ReapedLock {
-        repository,
+/// `written`, the outcome of the write that ends a release, unless `unsure` says an attempt of the
+/// release's delete or removal was sent again after a failure that may have applied it, and
+/// `written` found no lock: a refusal, or a write that applied to an item without one. A lost
+/// attempt that released the lock leaves the writes after it finding none, as they find none where
+/// nothing was released, so that outcome fails with `Unavailable`, the key left for the caller to
+/// release again. A write that finds a lock releases it, as the request asks, and `written` stands:
+/// that lock is the one the lost attempt found, or one taken since that meets the same condition,
+/// held by the branch and for the user the write names, where it names them.
+fn known_release(written: Written, unsure: bool) -> Result<Written, LockError> {
+    let released = matches!(&written, Written::Applied(Some(item)) if item.get(HOLDER).is_some());
+    if unsure && !released {
+        return Err(Unavailable.into());
+    }
+    Ok(written)
+}
+
+/// `error`, the failure of a write of a release, unless `unsure` says an attempt of the release's
+/// delete or removal was sent again after a failure that may have applied it: then `Unavailable`,
+/// the key left for the caller to release again, as [`known_release`] decides of a write that
+/// found no lock, and `error` is logged, with `context`, where it isn't `Unavailable` itself.
+fn undecided_release(error: LockError, unsure: &AtomicBool, context: &'static str) -> LockError {
+    if !unsure.load(std::sync::atomic::Ordering::Relaxed) || error.is_unavailable() {
+        return error;
+    }
+    warn!(
+        context,
+        ?error,
+        "A release whose earlier attempt may have applied failed; answering unavailable"
+    );
+    Unavailable.into()
+}
+
+/// `update`, handing back what `attributes` names of the item as it was.
+fn handing_back_released(update: Update, attributes: ItemAttributes) -> Update {
+    Update {
+        return_values: ReturnValue::AllOld,
+        returned_attributes: attributes,
+        ..update
+    }
+}
+
+/// The lock a write that hands back the item as it was released, as `decode` reads it from that
+/// item: none where its condition refused it, or where the item it applied to carried no lock, as
+/// an item left bare by a release whose delete of it failed carries none. Every write that reaches
+/// here asks for the item as it was, so an applied write that hands back no item is an error.
+fn released_by(
+    written: Written,
+    decode: impl FnOnce(&Item) -> Result<ReleasedLock, LockError>,
+) -> Result<Option<ReleasedLock>, LockError> {
+    match written {
+        Written::Applied(Some(item)) if item.get(HOLDER).is_none() => Ok(None),
+        Written::Applied(Some(item)) => decode(&item).map(Some),
+        Written::Applied(None) => Err(LockError::internal(
+            "a release that applied handed back no item",
+        )),
+        Written::Refused(_) => Ok(None),
+    }
+}
+
+/// The lock of `file`, held for `owner`, that a write released, from the attributes the write
+/// handed back of the item as it was: the repository is the first 16 bytes of its `held`
+/// partition key.
+fn released_lock(item: &Item, owner: Arc<str>, file: Context) -> Result<ReleasedLock, LockError> {
+    let partition = bytes_of::<17>(required(item, HELD_PK)?)?;
+    Ok(ReleasedLock {
+        repository: Context::from(&partition[..16]).into(),
         branch: context_of(required(item, HOLDER)?)?,
-        owner: Arc::from(owner),
-        file: held_file(item)?,
+        owner,
+        file,
         node_id: number_of(required(item, NODE_ID)?)?,
         confirmed: confirmed_of(item)?,
         resolved_revision: hash_of(required(item, RESOLVED_REVISION)?)?,
     })
+}
+
+/// The user of the lock an item carries, read from the item, for a write not conditional on it.
+fn lock_owner(item: &Item) -> Result<&str, LockError> {
+    required(item, OWNER)?
+        .as_str()
+        .ok_or_else(|| LockError::internal("a lock's owner is not text"))
+}
+
+/// The user of the lock a call released last, which the next lock of the same user shares.
+#[derive(Default)]
+struct SharedOwner(Mutex<Option<Arc<str>>>);
+
+impl SharedOwner {
+    /// `name`, shared with the lock released before where its user is `name`, and otherwise
+    /// allocated and kept for the next. Costs a comparison of `name` per lock, and an allocation
+    /// per change of user.
+    fn of(&self, name: &str) -> Arc<str> {
+        let mut last = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        match &*last {
+            Some(owner) if **owner == *name => owner.clone(),
+            _ => last.insert(Arc::from(name)).clone(),
+        }
+    }
 }
 
 /// Whether the lock an item carries, read from the attributes [`EXPIRY_ATTRIBUTES`] names, still
@@ -1489,7 +1755,13 @@ impl DynamoDbCausalLockStore {
     async fn unreserve_one(&self, transaction: TransactionId, key: &Hash) -> Result<(), LockError> {
         let remove = remove_lock(UNRESERVE_CONDITION, unreserve_values(transaction));
         self.table
-            .remove_half(&key_item(key), &remove, is_bare, "cancelling a reservation")
+            .remove_half(
+                &key_item(key),
+                &remove,
+                is_bare,
+                "cancelling a reservation",
+                None,
+            )
             .await?
             .1
     }
@@ -1613,15 +1885,19 @@ impl DynamoDbCausalLockStore {
         Ok(renewed.then_some(expires_at))
     }
 
-    /// Releases `key`'s lock where `holder`, and `owner` where given, holds it. Whether it did. A
-    /// failed delete of the item the release left bare is logged rather than returned: the lock is
-    /// released, and a release resent after the failure finds no lock and reports the key refused.
+    /// Releases `entry`'s lock where `holder`, and `owner` where given, holds it. The lock released,
+    /// as the write that released it found it, where it released one. A failed delete of the item
+    /// the release left bare is logged rather than returned: the lock is released, and a release
+    /// resent after the failure finds no lock and reports the key refused. The lock reported carries
+    /// `owner` as its user where given, and otherwise the user the released item records, shared
+    /// through `shared` with the lock released before where it's the same user.
     async fn release_one(
         &self,
         holder: BranchId,
         owner: Option<&AttributeValue>,
-        key: &Hash,
-    ) -> Result<bool, LockError> {
+        shared: &SharedOwner,
+        entry: &FileKey,
+    ) -> Result<Option<ReleasedLock>, LockError> {
         let (delete, remove) = if owner.is_some() {
             (RELEASE_OWNER_DELETE, HELD_BY_OWNER)
         } else {
@@ -1629,8 +1905,8 @@ impl DynamoDbCausalLockStore {
         };
         let (released, deleted) = self
             .table
-            .delete_or_remove(
-                &key_item(key),
+            .delete_or_release(
+                &key_item(&entry.key),
                 guard(delete, ExprNames::new(), holder_values(holder, owner)),
                 |values| remove_lock(remove, values),
                 HOLDER_ATTRIBUTES,
@@ -1650,7 +1926,14 @@ impl DynamoDbCausalLockStore {
                 "Deleting the item a released causal lock left bare failed"
             );
         }
-        Ok(released)
+        let named = owner.and_then(AttributeValue::as_str);
+        released_by(released, |item| {
+            let owner = match named {
+                Some(name) => name,
+                None => lock_owner(item)?,
+            };
+            released_lock(item, shared.of(owner), entry.file)
+        })
     }
 
     async fn conclude_one(
@@ -1691,18 +1974,50 @@ impl DynamoDbCausalLockStore {
         Ok((!concluded).then_some(entry.key))
     }
 
-    async fn force_release_one(&self, key: &Hash) -> Result<(), LockError> {
-        self.table
-            .delete_or_remove(
-                &key_item(key),
-                guard(NO_CHAIN, ExprNames::new(), ExprValues::new()),
-                |values| remove_lock(HAS_LOCK, values),
-                LOCK_ATTRIBUTES,
-                |found| Ok(found.get(HOLDER).is_some()),
+    /// Releases `key`'s lock, whoever holds it. The lock released, as the write that released it
+    /// found it, where it released one, with the outcome of the delete of the item the release
+    /// left bare, whose failure leaves the lock released. The delete's condition also holds for an
+    /// absent item, which hands back nothing, and for an item left bare, which carries no lock.
+    /// Where `owner` is given, both writes are also conditioned on the lock's being held for that
+    /// user, so a lock held for another user is refused and left held, and an absent or bare item
+    /// is refused too.
+    async fn force_release_one(
+        &self,
+        entry: &FileKey,
+        owner: Option<&AttributeValue>,
+        shared: &SharedOwner,
+    ) -> Result<(Option<ReleasedLock>, Result<(), LockError>), LockError> {
+        let (delete, remove, values, refused) = match owner {
+            Some(owner) => (
+                OWNED_NO_CHAIN,
+                OWNED,
+                ExprValues::from_iter([(":owner", owner.clone())]),
+                HOLDER_ATTRIBUTES,
+            ),
+            None => (NO_CHAIN, HAS_LOCK, ExprValues::new(), LOCK_ATTRIBUTES),
+        };
+        let named = owner.and_then(AttributeValue::as_str);
+        let (written, deleted) = self
+            .table
+            .delete_or_release(
+                &key_item(&entry.key),
+                guard(delete, ExprNames::new(), values),
+                |values| remove_lock(remove, values),
+                refused,
+                |found| {
+                    Ok(found.get(HOLDER).is_some()
+                        && named.is_none_or(|owner| owner_is(found, owner)))
+                },
                 "force-releasing a lock",
             )
-            .await?
-            .1
+            .await?;
+        let released = match written {
+            Written::Applied(None) => None,
+            written => released_by(written, |item| {
+                released_lock(item, shared.of(lock_owner(item)?), entry.file)
+            })?,
+        };
+        Ok((released, deleted))
     }
 
     async fn clear_one(&self, key: &Hash) -> Result<(), LockError> {
@@ -1778,19 +2093,25 @@ impl DynamoDbCausalLockStore {
         Ok(())
     }
 
-    /// Releases the lock of `repository` under `key` where it still carries `transaction` and
-    /// has expired at `now`, as [`Table::delete_or_remove`] releases a half, with the delete and
-    /// the update that removes the lock each handing back the item as it was; the delete of the
-    /// item that update left bare asks for nothing back. The lock released, as the item handed
-    /// back carried it, where it released one, with the outcome of the delete of the item it left
-    /// bare, whose failure leaves the lock released.
+    /// Releases the lock under `key` where it still carries `transaction` and has expired at `now`,
+    /// with the delete and, where that is refused, the removal [`Table::delete_or_release`] makes,
+    /// without its check of a resent write ([`known_release`]): a reap whose delete applied in an
+    /// attempt it saw no answer to reports no lock, and sends no `resource_unlocked` for it. The
+    /// lock released, as the item handed back carried it, where it released one, with the outcome
+    /// of the delete of the item it left bare, whose failure leaves the lock released.
+    ///
+    /// Makes the two writes itself rather than through [`Table::delete_or_release`], which hands
+    /// back [`RELEASED_ATTRIBUTES`]: the reap reads the released lock's file from the `held` sort
+    /// key, which only [`REAPED_ATTRIBUTES`] names. Given the attributes to hand back, and its
+    /// closures, `delete_or_release` would make this future 528 bytes larger, for each of the
+    /// [`IN_FLIGHT`] reaps a sweep runs at once, and each release's 32 bytes larger.
     async fn reap_one(
         &self,
-        repository: RepositoryId,
         key: Hash,
         transaction: TransactionId,
         now: u64,
-    ) -> Result<(Option<ReapedLock>, Result<(), LockError>), LockError> {
+        shared: &SharedOwner,
+    ) -> Result<(Option<ReleasedLock>, Result<(), LockError>), LockError> {
         let values = ExprValues::from_iter([
             (":transaction", transaction_value(transaction)),
             (":now", AttributeValue::number(now)),
@@ -1810,26 +2131,19 @@ impl DynamoDbCausalLockStore {
             .await?
         {
             Written::Refused(Some(found)) if expired_under(&found, transaction, now)? => {
-                let remove = Update {
-                    return_values: ReturnValue::AllOld,
-                    returned_attributes: REAPED_ATTRIBUTES,
-                    ..remove_lock(REAP_REMOVE, guard.expression_values)
-                };
+                let remove = handing_back_released(
+                    remove_lock(REAP_REMOVE, guard.expression_values),
+                    REAPED_ATTRIBUTES,
+                );
                 self.table
-                    .remove_half(&key, &remove, only_lock, context)
+                    .remove_half(&key, &remove, only_lock, context, None)
                     .await?
             }
             written => (written, Ok(())),
         };
-        let released = match written {
-            Written::Applied(Some(released)) => Some(reaped_lock(repository, &released)?),
-            Written::Applied(None) => {
-                return Err(LockError::internal(
-                    "a reaper's release handed back no item",
-                ));
-            }
-            Written::Refused(_) => None,
-        };
+        let released = released_by(written, |item| {
+            released_lock(item, shared.of(lock_owner(item)?), held_ids(item)?.1)
+        })?;
         Ok((released, deleted))
     }
 
@@ -1849,6 +2163,7 @@ impl DynamoDbCausalLockStore {
             Some(&REAP_PROJECTION),
         ));
         let mut expired = Vec::new();
+        let shared = SharedOwner::default();
         loop {
             let Some(page) = pages.next().await else {
                 return Ok(());
@@ -1856,29 +2171,22 @@ impl DynamoDbCausalLockStore {
             for item in &page? {
                 expired.extend(expired_lock(item, now)?);
             }
-            let mut undeleted = None;
-            each_bounded(
+            each_bounded_checked(
                 expired.drain(..),
-                |(key, transaction)| self.reap_one(repository, key, transaction, now),
+                |(key, transaction)| self.reap_one(key, transaction, now, &shared),
                 |(released, deleted)| {
-                    if let Err(error) = deleted {
-                        undeleted.get_or_insert(error);
+                    if let Some(lock) = released {
+                        if lock.confirmed {
+                            reaped.expired += 1;
+                        } else {
+                            reaped.abandoned += 1;
+                        }
+                        reaped.released.push(lock);
                     }
-                    let Some(lock) = released else {
-                        return;
-                    };
-                    if lock.confirmed {
-                        reaped.expired += 1;
-                    } else {
-                        reaped.abandoned += 1;
-                    }
-                    reaped.released.push(lock);
+                    deleted
                 },
             )
             .await?;
-            if let Some(error) = undeleted {
-                return Err(error);
-            }
         }
     }
 
@@ -2134,25 +2442,28 @@ impl CausalLockStore for DynamoDbCausalLockStore {
 
     async fn release(
         &self,
-        holder: BranchId,
         owner: Option<&str>,
-        keys: &[Hash],
-    ) -> Result<Vec<Hash>, LockError> {
+        keys: &[(BranchId, FileKey)],
+        released: &mut Released,
+    ) -> Result<(), LockError> {
         self.metrics
             .timed(Operation::Release, async {
                 let owner = owner.map(AttributeValue::string);
                 let owner = owner.as_ref();
-                let mut refused = Vec::new();
+                let shared = SharedOwner::default();
+                let shared = &shared;
                 each_bounded(
                     keys,
-                    |key| async move {
-                        let released = self.release_one(holder, owner, key).await?;
-                        Ok((!released).then_some(*key))
+                    |(holder, entry)| async move {
+                        let lock = self.release_one(*holder, owner, shared, entry).await?;
+                        Ok(lock.ok_or(entry.key))
                     },
-                    |key| refused.extend(key),
+                    |lock| match lock {
+                        Ok(lock) => released.released.push(lock),
+                        Err(key) => released.refused.push(key),
+                    },
                 )
-                .await?;
-                Ok(refused)
+                .await
             })
             .await
     }
@@ -2181,12 +2492,27 @@ impl CausalLockStore for DynamoDbCausalLockStore {
             .await
     }
 
-    async fn force_release(&self, keys: &[Hash]) -> Result<(), LockError> {
+    async fn force_release(
+        &self,
+        keys: &[FileKey],
+        owner: Option<&str>,
+        released: &mut Vec<ReleasedLock>,
+    ) -> Result<(), LockError> {
         self.metrics
-            .timed(
-                Operation::ForceRelease,
-                each_bounded(keys, |key| self.force_release_one(key), |()| {}),
-            )
+            .timed(Operation::ForceRelease, async {
+                let shared = SharedOwner::default();
+                let owner = owner.map(AttributeValue::string);
+                let owner = owner.as_ref();
+                each_bounded_checked(
+                    keys,
+                    |entry| self.force_release_one(entry, owner, &shared),
+                    |(lock, deleted)| {
+                        released.extend(lock);
+                        deleted
+                    },
+                )
+                .await
+            })
             .await
     }
 

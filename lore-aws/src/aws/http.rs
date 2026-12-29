@@ -89,6 +89,9 @@ pub struct HttpResponse {
     pub status: StatusCode,
     pub headers: HeaderMap,
     pub body: Bytes,
+    /// Whether the client sent the request again after an attempt that got no answer, which the
+    /// service may have applied.
+    pub resent: bool,
 }
 
 impl HttpResponse {
@@ -484,6 +487,7 @@ impl HttpClient {
                     status,
                     headers,
                     body,
+                    resent: false,
                 }),
                 Ok(Err(error)) => Err(error),
                 // Only a panic in the dispatch task, or the net runtime shutting down: the task is

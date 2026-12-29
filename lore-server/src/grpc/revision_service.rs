@@ -32,6 +32,7 @@ use crate::grpc::handlers::revision_list;
 use crate::grpc::timeout_grpc;
 use crate::hooks::HookDispatcher;
 use crate::legacy::rpc::revision_service_server::RevisionService;
+use crate::lock::causal::CausalStore;
 
 #[derive(Clone)]
 pub struct RevisionListInstruments {
@@ -63,6 +64,8 @@ pub struct LoreRevisionService {
     acceleration: crate::grpc::server::RevisionListAcceleration,
     rpc_timeout: Duration,
     max_fragment_lookups_in_flight: NonZeroUsize,
+    /// The causal lock store, whose locks refuse a branch's archive.
+    causal: Option<CausalStore>,
 
     instrument_provider: RevisionServiceInstrumentProvider,
     revision_list_instruments: RevisionListInstruments,
@@ -81,6 +84,7 @@ impl LoreRevisionService {
         acceleration: crate::grpc::server::RevisionListAcceleration,
         rpc_timeout: Duration,
         max_fragment_lookups_in_flight: NonZeroUsize,
+        causal: Option<CausalStore>,
     ) -> Self {
         let instrument_provider = RevisionServiceInstrumentProvider {};
         let seconds_in_one_day = 86400f64;
@@ -114,6 +118,7 @@ impl LoreRevisionService {
             acceleration,
             rpc_timeout,
             max_fragment_lookups_in_flight,
+            causal,
             instrument_provider,
             revision_list_instruments,
         }
@@ -153,6 +158,7 @@ impl RevisionService for LoreRevisionService {
                 self.immutable_store.clone(),
                 self.mutable_store.clone(),
                 self.notification.clone(),
+                self.causal.as_ref(),
                 &self.hook_dispatcher,
                 &self.instrument_provider,
             ),

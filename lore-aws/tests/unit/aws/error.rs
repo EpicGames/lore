@@ -255,6 +255,7 @@ fn cancellation_reason_codes_map_to_their_meaning() {
 #[test]
 fn payload_accessors_answer_only_for_their_own_payload() {
     let with_item: ServiceError<DynamoErrorCode> = ServiceError {
+        resent: false,
         status: StatusCode::BAD_REQUEST,
         code: DynamoErrorCode::ConditionalCheckFailedException,
         message: None,
@@ -262,6 +263,7 @@ fn payload_accessors_answer_only_for_their_own_payload() {
         payload: ErrorPayload::Item(RefusedItem::of(&Item::new())),
     };
     let with_reasons: ServiceError<DynamoErrorCode> = ServiceError {
+        resent: false,
         status: StatusCode::BAD_REQUEST,
         code: DynamoErrorCode::TransactionCanceledException,
         message: None,
@@ -335,6 +337,7 @@ mod is_key_range_throttle {
 
     fn throttle(code: DynamoErrorCode, payload: ErrorPayload) -> ServiceError<DynamoErrorCode> {
         ServiceError {
+            resent: false,
             status: StatusCode::BAD_REQUEST,
             code,
             message: Some(ByteStr::from_static("slow down")),
@@ -439,6 +442,7 @@ fn dynamo_service_error(
     code: DynamoErrorCode,
 ) -> AwsCallError<DynamoErrorCode> {
     AwsCallError::service(ServiceError {
+        resent: false,
         status,
         code,
         message: None,
@@ -458,6 +462,7 @@ fn transient_failures_are_told_apart_as_unavailable_or_shed() {
         transient(&AwsCallError::<DynamoErrorCode>::Credentials {
             detail: "provider".to_owned(),
             transient: transient_provider,
+            resent: false,
         })
     };
 

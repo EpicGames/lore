@@ -47,6 +47,7 @@ const TABLE_NAME: &str = "locks-test";
 /// A failure carrying a service code and nothing else.
 fn service_failure(code: DynamoErrorCode) -> DynamoError {
     AwsError::Aws(AwsCallError::service(ServiceError {
+        resent: false,
         status: http::StatusCode::BAD_REQUEST,
         code,
         message: None,
@@ -58,6 +59,7 @@ fn service_failure(code: DynamoErrorCode) -> DynamoError {
 /// A cancelled transaction, with one reason per entry given.
 fn transaction_canceled(reasons: Vec<CancellationReason>) -> DynamoError {
     AwsError::Aws(AwsCallError::service(ServiceError {
+        resent: false,
         status: http::StatusCode::BAD_REQUEST,
         code: DynamoErrorCode::TransactionCanceledException,
         message: Some(ByteStr::from_static("exists")),
@@ -1386,6 +1388,7 @@ async fn a_shed_lock_release_backs_off() {
 const UNAVAILABLE_FAILURES: [fn() -> DynamoError; 3] = [
     || {
         AwsError::Aws(AwsCallError::service(ServiceError {
+            resent: false,
             status: http::StatusCode::INTERNAL_SERVER_ERROR,
             code: DynamoErrorCode::InternalServerError,
             message: None,

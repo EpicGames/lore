@@ -924,6 +924,7 @@ fn service_error<E: ServiceErrorCode>(
     payload: ErrorPayload,
 ) -> AwsError<AwsCallError<E>> {
     AwsError::Aws(AwsCallError::service(ServiceError {
+        resent: false,
         status,
         code,
         message: None,

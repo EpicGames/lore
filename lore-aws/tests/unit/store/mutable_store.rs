@@ -45,6 +45,7 @@ const MUTABLE_STORE_TABLE_NAME: &str = "mutable-store";
 /// A failure carrying a service code and no row.
 fn service_failure(code: DynamoErrorCode) -> DynamoError {
     AwsError::Aws(lore_aws::aws::error::AwsCallError::service(ServiceError {
+        resent: false,
         status: http::StatusCode::BAD_REQUEST,
         code,
         message: None,
@@ -69,6 +70,7 @@ fn refusals() -> [DynamoError; 2] {
 /// The failure a conditional put returns when it loses, carrying the row it lost against.
 fn conditional_check_failed(item: Option<Item>) -> DynamoError {
     AwsError::Aws(lore_aws::aws::error::AwsCallError::service(ServiceError {
+        resent: false,
         status: http::StatusCode::BAD_REQUEST,
         code: DynamoErrorCode::ConditionalCheckFailedException,
         message: None,

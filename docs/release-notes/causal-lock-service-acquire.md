@@ -16,7 +16,6 @@ type: feature
   An `Open.owner` longer than 256 bytes is refused with `INVALID_ARGUMENT`, so that a
   notification, which carries the owner, stays within what a subscriber decodes. Acquisitions are
   counted in the `lore.causal_lock` metrics `acquire.*` and `advisory.allowed`.
-  The service's other RPCs answer `UNIMPLEMENTED`.
 - `lore-server`: the settings `[environment.config] causal_locks`, which tells clients through
   `lore.environment.v1.Config` to use the causal lock service and defaults to false, and the
   `[server.grpc_public_services.causal_lock_service]` block, whose `max_acquire_entries` (32,000

@@ -27,6 +27,7 @@ use crate::grpc::revision::v1::branch_list::BranchListReads;
 use crate::grpc::revision::v1::branch_list::BranchListStream;
 use crate::grpc::timeout_grpc;
 use crate::hooks::HookDispatcher;
+use crate::lock::causal::CausalStore;
 
 #[derive(Clone)]
 struct ForwardedRevisionServiceInstrumentProvider;
@@ -48,9 +49,12 @@ pub struct LoreForwardedRevisionV1Service {
     rpc_timeout: Duration,
     branch_list_concurrency: NonZeroUsize,
     branch_list_reads: Arc<BranchListReads>,
+    /// The causal lock store, whose locks refuse a branch's archive.
+    causal: Option<CausalStore>,
 }
 
 impl LoreForwardedRevisionV1Service {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         immutable_store: Arc<dyn lore_storage::ImmutableStore>,
         mutable_store: Arc<dyn lore_storage::MutableStore>,
@@ -59,6 +63,7 @@ impl LoreForwardedRevisionV1Service {
         rpc_timeout: Duration,
         branch_list_concurrency: NonZeroUsize,
         branch_list_reads: Arc<BranchListReads>,
+        causal: Option<CausalStore>,
     ) -> Self {
         let instrument_provider = ForwardedRevisionServiceInstrumentProvider;
         Self {
@@ -69,6 +74,7 @@ impl LoreForwardedRevisionV1Service {
             rpc_timeout,
             branch_list_concurrency,
             branch_list_reads,
+            causal,
             instrument_provider,
         }
     }
@@ -105,6 +111,7 @@ impl ForwardedRevisionService for LoreForwardedRevisionV1Service {
                 self.immutable_store.clone(),
                 self.mutable_store.clone(),
                 self.notification.clone(),
+                self.causal.as_ref(),
                 &self.hook_dispatcher,
                 &self.instrument_provider,
             ),

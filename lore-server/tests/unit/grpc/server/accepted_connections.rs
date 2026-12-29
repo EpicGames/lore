@@ -55,6 +55,7 @@ async fn the_internal_server_sets_nodelay_on_a_connection_from_a_bound_listener(
             immutable,
             mutable,
             None,
+            None,
             Arc::new(lore_server::notification::local::NotificationSender::default()),
             Arc::new(HookDispatcher::empty()),
             RepositoryRegistry::Unregistered,

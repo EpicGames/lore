@@ -66,7 +66,8 @@ use lore_revision::lock::causal::Lease;
 use lore_revision::lock::causal::LockHolder;
 use lore_revision::lock::causal::Move;
 use lore_revision::lock::causal::Reaped;
-use lore_revision::lock::causal::ReapedLock;
+use lore_revision::lock::causal::Released;
+use lore_revision::lock::causal::ReleasedLock;
 use lore_revision::lock::causal::Reservation;
 use lore_revision::lock::causal::ReservationFailure;
 use lore_revision::lock::causal::Seed;
@@ -164,6 +165,7 @@ impl Recorder {
 
 fn service_failure(code: DynamoErrorCode, payload: ErrorPayload) -> DynamoError {
     AwsError::Aws(AwsCallError::service(ServiceError {
+        resent: false,
         status: http::StatusCode::BAD_REQUEST,
         code,
         message: None,
@@ -314,6 +316,7 @@ async fn a_reservation_takes_the_key_and_reads_its_chain_in_one_conditional_upda
         .withf(|_, _, update| returns_the_item_both_ways(update))
         .returning(move |_, _, _| {
             Ok(UpdateItemOutput {
+                resent: false,
                 attributes: Some(with_chain(entry_item(key), &latest())),
                 request_id: None,
             })
@@ -436,6 +439,7 @@ async fn a_shed_reservation_is_retried_on_the_ladder_until_the_table_applies_it(
             ));
         }
         Ok(UpdateItemOutput {
+            resent: false,
             attributes: Some(with_chain(entry_item(key), &latest())),
             request_id: None,
         })
@@ -457,6 +461,7 @@ async fn an_unreachable_table_makes_a_reservation_unavailable() {
     let failures: [fn() -> DynamoError; 3] = [
         || {
             AwsError::Aws(AwsCallError::service(ServiceError {
+                resent: false,
                 status: http::StatusCode::SERVICE_UNAVAILABLE,
                 code: DynamoErrorCode::ServiceUnavailable,
                 message: None,
@@ -1022,6 +1027,7 @@ async fn cancel_removes_the_lock_of_each_reservation_that_found_a_chain_with_one
         .returning(|_, key, _| {
             let key = key.clone();
             Ok(UpdateItemOutput {
+                resent: false,
                 attributes: Some(with_chain(key, &latest())),
                 request_id: None,
             })
@@ -1046,6 +1052,7 @@ async fn cancel_deletes_the_item_its_removal_left_bare() {
         .in_sequence(&mut writes)
         .returning(|_, key, _| {
             Ok(UpdateItemOutput {
+                resent: false,
                 attributes: Some(key.clone()),
                 request_id: None,
             })
@@ -1100,6 +1107,7 @@ async fn cancel_on_a_chain_written_since_removes_only_the_lock_and_leaves_anothe
         })
         .returning(move |_, _, _| {
             Ok(UpdateItemOutput {
+                resent: false,
                 attributes: Some(with_chain(entry_item(mine), &latest())),
                 request_id: None,
             })
@@ -1111,36 +1119,156 @@ async fn cancel_on_a_chain_written_since_removes_only_the_lock_and_leaves_anothe
         .expect("cancelling succeeds");
 }
 
-/// A release that removes the lock and finds the item left with neither half deletes the item.
+/// A release that removes the lock and finds the item left with neither half deletes the item,
+/// and reports the lock as the removal handed it back.
 #[tokio::test]
 async fn a_release_that_leaves_an_item_bare_deletes_it() {
-    let refused = release_leaving_a_bare_item(Ok(DeleteItemOutput::default()))
+    let (store, key, holder, lock) = leaving_a_bare_item(Ok(DeleteItemOutput::default()));
+    let mut released = Released::default();
+    store
+        .release(
+            Some("alice"),
+            &held_keys(holder, &[key], lock.file),
+            &mut released,
+        )
         .await
         .expect("releasing succeeds");
-    assert_eq!(refused, []);
+    assert_eq!(
+        released,
+        Released {
+            refused: Vec::new(),
+            released: vec![lock],
+        }
+    );
 }
 
 /// A release whose update removes the lock, and whose delete of the item the update left bare
-/// fails, reports the key released.
+/// fails, reports the lock released.
 #[tokio::test]
-async fn a_release_whose_bare_item_delete_fails_reports_the_key_released() {
-    let refused = release_leaving_a_bare_item(Err(service_failure(
-        DynamoErrorCode::ValidationException,
-        ErrorPayload::None,
-    )))
-    .await
-    .expect("releasing succeeds");
-    assert_eq!(refused, []);
+async fn a_release_whose_bare_item_delete_fails_reports_the_lock_released() {
+    let (store, key, holder, lock) = leaving_a_bare_item(Err(bare_delete_failure()));
+    let mut released = Released::default();
+    store
+        .release(
+            Some("alice"),
+            &held_keys(holder, &[key], lock.file),
+            &mut released,
+        )
+        .await
+        .expect("releasing succeeds");
+    assert_eq!(
+        released,
+        Released {
+            refused: Vec::new(),
+            released: vec![lock],
+        }
+    );
 }
 
-/// Releases a key whose delete a chain refuses and whose update leaves the item bare, the delete
-/// of the bare item answering `deleted`. What the release returns.
-async fn release_leaving_a_bare_item(
+/// A force-release whose update removes the lock, and whose delete of the item the update left
+/// bare fails, reports the lock released and fails.
+#[tokio::test]
+async fn a_force_release_whose_bare_item_delete_fails_reports_the_lock_and_fails() {
+    let (store, key, _, lock) = leaving_a_bare_item(Err(bare_delete_failure()));
+    let mut released = Vec::new();
+    store
+        .force_release(&file_keys(&[key], lock.file), None, &mut released)
+        .await
+        .expect_err("the failed delete fails the force-release");
+    assert_eq!(released, [lock]);
+}
+
+/// A force-release of more keys than run at once, whose first key's delete of the item its release
+/// left bare fails, reports that key's lock released, starts no write after the failure is seen,
+/// and fails with it.
+#[tokio::test]
+async fn a_force_release_whose_cleanup_fails_starts_no_further_write() {
+    let holder = lock(TransactionId::now(), true);
+    let keys = keys(IN_FLIGHT * 3);
+    let repository = RepositoryId::from([3; 16]);
+    let file = Context::from([0x1a; 16]);
+    let found = with_lock(with_chain(entry_item(Hash::default()), &latest()), &holder);
+    let removed = released_item(
+        entry_item(Hash::default()),
+        &holder,
+        repository,
+        Context::from([0xef; 16]),
+        file,
+    );
+    let started = Arc::new(AtomicUsize::new(0));
+    let counted = started.clone();
+    let cleanups = AtomicUsize::new(0);
+    let mut dynamodb = MockDynamoDb::default();
+    dynamodb
+        .expect_delete_item_conditional()
+        .returning(move |_, _, guard, _| {
+            if guard
+                .condition_expression
+                .starts_with("attribute_not_exists(holder)")
+            {
+                if cleanups.fetch_add(1, Ordering::Relaxed) == 0 {
+                    return Err(bare_delete_failure());
+                }
+                return Ok(DeleteItemOutput::default());
+            }
+            counted.fetch_add(1, Ordering::Relaxed);
+            Err(refused(Some(found.clone())))
+        });
+    dynamodb.expect_update_item().returning(move |_, _, _| {
+        Ok(UpdateItemOutput {
+            resent: false,
+            attributes: Some(removed.clone()),
+            request_id: None,
+        })
+    });
+    let mut released = Vec::new();
+    store(dynamodb)
+        .force_release(&file_keys(&keys, file), None, &mut released)
+        .await
+        .expect_err("the failed cleanup fails the force-release");
+    let started = started.load(Ordering::Relaxed);
+    assert!(started <= IN_FLIGHT + 1, "{started} writes started");
+    assert_eq!(
+        released,
+        vec![released_lock(repository, &holder, file); started]
+    );
+}
+
+/// A failure of the delete of an item a removal left bare that no retry clears.
+fn bare_delete_failure() -> DynamoError {
+    service_failure(DynamoErrorCode::ValidationException, ErrorPayload::None)
+}
+
+/// Each of `keys`, with `file` as the file it derives from.
+fn file_keys(keys: &[Hash], file: Context) -> Vec<FileKey> {
+    keys.iter().map(|key| FileKey { key: *key, file }).collect()
+}
+
+/// Each of `keys` with `file`, beside `holder`, as a release takes them.
+fn held_keys(holder: BranchId, keys: &[Hash], file: Context) -> Vec<(BranchId, FileKey)> {
+    keys.iter()
+        .map(|key| (holder, FileKey { key: *key, file }))
+        .collect()
+}
+
+/// A store over a key whose delete a chain refuses and whose update leaves the item bare, the
+/// delete of the bare item answering `deleted`: the store, the key, the lock's holder branch, and
+/// the lock the update releases.
+fn leaving_a_bare_item(
     deleted: Result<DeleteItemOutput, DynamoError>,
-) -> Result<Vec<Hash>, LockError> {
+) -> (DynamoDbCausalLockStore, Hash, BranchId, ReleasedLock) {
     let key: Hash = rand::random();
     let holder = lock(TransactionId::now(), true);
     let found = with_lock(with_chain(entry_item(key), &latest()), &holder);
+    let repository = RepositoryId::from([3; 16]);
+    let file = Context::from([0x1a; 16]);
+    let removed = released_item(
+        entry_item(key),
+        &holder,
+        repository,
+        Context::from([0xef; 16]),
+        file,
+    );
     let mut dynamodb = MockDynamoDb::default();
     let mut deletes = mockall::Sequence::new();
     dynamodb
@@ -1152,9 +1280,11 @@ async fn release_leaving_a_bare_item(
         .expect_update_item()
         .times(1)
         .in_sequence(&mut deletes)
+        .withf(|_, _, update| update.return_values == ReturnValue::AllOld)
         .returning(move |_, _, _| {
             Ok(UpdateItemOutput {
-                attributes: Some(entry_item(key)),
+                resent: false,
+                attributes: Some(removed.clone()),
                 request_id: None,
             })
         });
@@ -1169,10 +1299,244 @@ async fn release_leaving_a_bare_item(
                 .starts_with("attribute_not_exists(holder)")
         })
         .returning(move |_, _, _, _| deleted.take().expect("the bare item is deleted once"));
+    (
+        store(dynamodb),
+        key,
+        holder.branch,
+        released_lock(repository, &holder, file),
+    )
+}
 
-    store(dynamodb)
-        .release(holder.branch, Some("alice"), &[key])
+/// How a conditional delete of [`answering_deletes`] answers.
+#[derive(Clone, Copy)]
+enum Answer {
+    /// The delete applies, releasing the lock.
+    Applied,
+    /// A failure the write's back-off doesn't send again ([`bare_delete_failure`]).
+    Failed,
+    /// A credential failure with no earlier attempt sent, which a release reports as internal.
+    Internal,
+    /// A credential failure after an attempt that got no answer, which may have applied.
+    Uncertain,
+}
+
+/// A store whose conditional delete numbered `call`, counted from 1, answers as `answer(call)`
+/// says, handing back the item a release of `holder`'s lock finds where an applied delete asks for
+/// it: the store, the count of deletes that applied, and the lock each releases. Each delete
+/// answers at its first poll, so a batch receives the answers in the order it sends the deletes.
+fn answering_deletes(
+    answer: impl Fn(usize) -> Answer + Send + Sync + 'static,
+    holder: &LockHolder,
+) -> (DynamoDbCausalLockStore, Arc<AtomicUsize>, ReleasedLock) {
+    let repository = RepositoryId::from([3; 16]);
+    let file = Context::from([0x1a; 16]);
+    let removed = released_item(
+        entry_item(Hash::default()),
+        holder,
+        repository,
+        Context::from([0xef; 16]),
+        file,
+    );
+    let calls = AtomicUsize::new(0);
+    let applied = Arc::new(AtomicUsize::new(0));
+    let counted = applied.clone();
+    let mut dynamodb = MockDynamoDb::default();
+    dynamodb
+        .expect_delete_item_conditional()
+        .returning(move |_, _, _, returned| {
+            match answer(calls.fetch_add(1, Ordering::Relaxed) + 1) {
+                Answer::Applied => {
+                    counted.fetch_add(1, Ordering::Relaxed);
+                    Ok(DeleteItemOutput {
+                        attributes: returned.is_some().then(|| removed.clone()),
+                        ..Default::default()
+                    })
+                }
+                Answer::Failed => Err(bare_delete_failure()),
+                answer @ (Answer::Internal | Answer::Uncertain) => {
+                    Err(AwsError::Aws(AwsCallError::Credentials {
+                        detail: "no provider".to_owned(),
+                        transient: false,
+                        resent: matches!(answer, Answer::Uncertain),
+                    }))
+                }
+            }
+        });
+    (
+        store(dynamodb),
+        applied,
+        released_lock(repository, holder, file),
+    )
+}
+
+/// [`answering_deletes`], where the delete numbered `failing` fails and every other applies.
+fn failing_the_delete(
+    failing: usize,
+    holder: &LockHolder,
+) -> (DynamoDbCausalLockStore, Arc<AtomicUsize>, ReleasedLock) {
+    answering_deletes(
+        move |call| {
+            if call == failing {
+                Answer::Failed
+            } else {
+                Answer::Applied
+            }
+        },
+        holder,
+    )
+}
+
+/// [`answering_deletes`], answering `answers` in turn, for a batch of as many keys.
+fn answering_in_turn(
+    answers: [Answer; 3],
+    holder: &LockHolder,
+) -> (DynamoDbCausalLockStore, Vec<Hash>, ReleasedLock) {
+    let (store, _, lock) = answering_deletes(move |call| answers[call - 1], holder);
+    (store, keys(answers.len()), lock)
+}
+
+/// A release whose batch fails first with an internal failure, then with a write that may have
+/// applied, beside one that applies, fails as unavailable, so that the caller sends it again, and
+/// reports the lock the applied write released.
+#[tokio::test]
+async fn a_release_whose_batch_meets_an_uncertain_write_after_a_failure_is_unavailable() {
+    let holder = lock(TransactionId::now(), true);
+    let (store, keys, lock) = answering_in_turn(
+        [Answer::Internal, Answer::Uncertain, Answer::Applied],
+        &holder,
+    );
+    let mut released = Released::default();
+    let error = store
+        .release(
+            Some("alice"),
+            &held_keys(holder.branch, &keys, lock.file),
+            &mut released,
+        )
         .await
+        .expect_err("the failed writes fail the release");
+    assert!(error.is_unavailable(), "{error:?}");
+    assert_eq!(
+        released,
+        Released {
+            refused: Vec::new(),
+            released: vec![lock],
+        }
+    );
+}
+
+/// A force-release whose batch fails first with an internal failure, then with a write that may
+/// have applied, beside one that applies, fails as unavailable and reports the lock the applied
+/// write released.
+#[tokio::test]
+async fn a_force_release_whose_batch_meets_an_uncertain_write_after_a_failure_is_unavailable() {
+    let holder = lock(TransactionId::now(), true);
+    let (store, keys, lock) = answering_in_turn(
+        [Answer::Internal, Answer::Uncertain, Answer::Applied],
+        &holder,
+    );
+    let mut released = Vec::new();
+    let error = store
+        .force_release(&file_keys(&keys, lock.file), None, &mut released)
+        .await
+        .expect_err("the failed writes fail the force-release");
+    assert!(error.is_unavailable(), "{error:?}");
+    assert_eq!(released, vec![lock]);
+}
+
+/// A release whose batch fails with an internal failure after a write that may have applied stays
+/// unavailable.
+#[tokio::test]
+async fn a_release_whose_batch_fails_after_an_uncertain_write_stays_unavailable() {
+    let holder = lock(TransactionId::now(), true);
+    let (store, keys, lock) = answering_in_turn(
+        [Answer::Uncertain, Answer::Internal, Answer::Applied],
+        &holder,
+    );
+    let mut released = Released::default();
+    let error = store
+        .release(
+            Some("alice"),
+            &held_keys(holder.branch, &keys, lock.file),
+            &mut released,
+        )
+        .await
+        .expect_err("the failed writes fail the release");
+    assert!(error.is_unavailable(), "{error:?}");
+    assert_eq!(released.released, vec![lock]);
+}
+
+/// A release whose write of a later key fails reports, beside the failure, each lock its earlier
+/// writes released, and starts no write after the failure.
+#[tokio::test]
+async fn a_release_failing_on_a_later_key_reports_what_it_released_before() {
+    let holder = lock(TransactionId::now(), true);
+    let keys = keys(IN_FLIGHT * 3);
+    let (store, applied, lock) = failing_the_delete(IN_FLIGHT + 3, &holder);
+    let mut released = Released::default();
+    store
+        .release(
+            Some("alice"),
+            &held_keys(holder.branch, &keys, lock.file),
+            &mut released,
+        )
+        .await
+        .expect_err("the failed write fails the release");
+    let applied = applied.load(Ordering::Relaxed);
+    assert!(
+        (IN_FLIGHT + 2..keys.len() - 1).contains(&applied),
+        "{applied} deletes applied"
+    );
+    assert_eq!(
+        released,
+        Released {
+            refused: Vec::new(),
+            released: vec![lock; applied],
+        }
+    );
+}
+
+/// A force-release whose write of a later key fails reports, beside the failure, each lock its
+/// earlier writes released, and starts no write after the failure.
+#[tokio::test]
+async fn a_force_release_failing_on_a_later_key_reports_what_it_released_before() {
+    let holder = lock(TransactionId::now(), true);
+    let keys = keys(IN_FLIGHT * 3);
+    let (store, applied, lock) = failing_the_delete(IN_FLIGHT + 3, &holder);
+    let mut released = Vec::new();
+    store
+        .force_release(&file_keys(&keys, lock.file), None, &mut released)
+        .await
+        .expect_err("the failed write fails the force-release");
+    let applied = applied.load(Ordering::Relaxed);
+    assert!(
+        (IN_FLIGHT + 2..keys.len() - 1).contains(&applied),
+        "{applied} deletes applied"
+    );
+    assert_eq!(released, vec![lock; applied]);
+}
+
+/// A force-release whose delete applies to an item a release left bare, as a release whose own
+/// delete of it failed leaves it, deletes the item and reports no lock.
+#[tokio::test]
+async fn a_force_release_of_a_bare_item_deletes_it_and_reports_no_lock() {
+    let key: Hash = rand::random();
+    let bare = entry_item(key);
+    let mut dynamodb = MockDynamoDb::default();
+    dynamodb
+        .expect_delete_item_conditional()
+        .times(1)
+        .returning(move |_, _, _, _| {
+            Ok(DeleteItemOutput {
+                attributes: Some(bare.clone()),
+                ..Default::default()
+            })
+        });
+    let mut released = Vec::new();
+    store(dynamodb)
+        .force_release(&file_keys(&[key], Context::default()), None, &mut released)
+        .await
+        .expect("force-releasing succeeds");
+    assert_eq!(released, []);
 }
 
 /// A release refused for another holder writes nothing more, and returns the key.
@@ -1189,11 +1553,369 @@ async fn a_release_refused_for_another_holder_writes_nothing_more() {
         .times(1)
         .returning(move |_, _, _, _| Err(refused(Some(found.clone()))));
 
-    let refused = store(dynamodb)
-        .release(BranchId::from([9; 16]), None, &[key])
+    let mut released = Released::default();
+    store(dynamodb)
+        .release(
+            None,
+            &held_keys(BranchId::from([9; 16]), &[key], Context::default()),
+            &mut released,
+        )
         .await
         .expect("releasing succeeds");
-    assert_eq!(refused, [key]);
+    assert_eq!(
+        released,
+        Released {
+            refused: vec![key],
+            released: Vec::new(),
+        }
+    );
+}
+
+/// `failure`, a service error, as the answer to a request the client sent again after an attempt
+/// that got no answer.
+fn resent(mut failure: DynamoError) -> DynamoError {
+    if let AwsError::Aws(AwsCallError::Service(error)) = &mut failure {
+        error.resent = true;
+    }
+    failure
+}
+
+/// A release whose delete may have applied in an attempt it doesn't see the answer to, one the
+/// client sent again after it got no answer or one that failed as unavailable and that the store's
+/// back-off sends again, fails as unavailable with the key neither released nor refused where its
+/// last attempt finds no lock, and reports the lock where that attempt releases it. Paused time,
+/// so the ladder isn't slept through.
+#[tokio::test(start_paused = true)]
+async fn a_release_that_may_have_applied_unseen_reports_only_a_lock_it_finds() {
+    let holder = lock(TransactionId::now(), true);
+    let repository = RepositoryId::from([3; 16]);
+    let file = Context::from([0x1a; 16]);
+    let removed = released_item(
+        entry_item(Hash::default()),
+        &holder,
+        repository,
+        Context::from([0xef; 16]),
+        file,
+    );
+    let unavailable = || Err(AwsError::Aws(AwsCallError::Timeout));
+    let cases: [(Vec<Result<DeleteItemOutput, DynamoError>>, bool); 3] = [
+        (vec![Err(resent(refused(None)))], false),
+        (vec![unavailable(), Err(refused(None))], false),
+        (
+            vec![
+                unavailable(),
+                Ok(DeleteItemOutput {
+                    attributes: Some(removed),
+                    ..Default::default()
+                }),
+            ],
+            true,
+        ),
+    ];
+    for (answers, releases) in cases {
+        let attempts = answers.len();
+        let mut answers = answers.into_iter();
+        let mut dynamodb = MockDynamoDb::default();
+        dynamodb
+            .expect_delete_item_conditional()
+            .times(attempts)
+            .returning(move |_, _, _, _| answers.next().expect("each attempt is answered"));
+        let mut released = Released::default();
+        let outcome = store(dynamodb)
+            .release(
+                Some("alice"),
+                &held_keys(holder.branch, &[rand::random()], file),
+                &mut released,
+            )
+            .await;
+        if releases {
+            outcome.expect("the release that finds the lock succeeds");
+            assert_eq!(
+                released.released,
+                [released_lock(repository, &holder, file)]
+            );
+        } else {
+            assert!(
+                outcome.as_ref().is_err_and(LockError::is_unavailable),
+                "{outcome:?}"
+            );
+            assert_eq!(released, Released::default());
+        }
+        assert!(released.refused.is_empty());
+    }
+}
+
+/// A release whose delete was sent again after an attempt that got no answer, and whose resend
+/// then failed to refresh its credentials, may have applied: it fails as unavailable with the key
+/// neither released nor refused. A credential failure with no earlier attempt sent stays the
+/// failure it is.
+#[tokio::test]
+async fn a_release_whose_resend_cant_refresh_its_credentials_is_unavailable() {
+    let holder = lock(TransactionId::now(), true);
+    for resent in [true, false] {
+        let mut dynamodb = MockDynamoDb::default();
+        dynamodb
+            .expect_delete_item_conditional()
+            .times(1)
+            .returning(move |_, _, _, _| {
+                Err(AwsError::Aws(AwsCallError::Credentials {
+                    detail: "no provider".to_owned(),
+                    transient: false,
+                    resent,
+                }))
+            });
+        let mut released = Released::default();
+        let outcome = store(dynamodb)
+            .release(
+                Some("alice"),
+                &held_keys(holder.branch, &[rand::random()], Context::from([0x1a; 16])),
+                &mut released,
+            )
+            .await;
+        let error = outcome.expect_err("a release that can't sign fails");
+        assert_eq!(error.is_unavailable(), resent, "resent {resent}: {error:?}");
+        assert_eq!(error.is_internal(), !resent, "resent {resent}: {error:?}");
+        assert_eq!(released, Released::default(), "resent {resent}");
+    }
+}
+
+/// A release whose delete or removal may have applied in an attempt it doesn't see the answer to,
+/// and whose later attempts are only throttled until the store's ladder runs out, fails as
+/// unavailable with the key neither released nor refused; a release that was never unsure keeps
+/// its throttling as `SlowDown`. Paused time, so the ladder isn't slept through.
+#[tokio::test(start_paused = true)]
+async fn a_release_that_may_have_applied_then_is_only_throttled_is_unavailable() {
+    #[derive(Clone, Copy, Debug)]
+    enum Unsure {
+        Delete,
+        DeleteBeforeRemoval,
+        Removal,
+        Never,
+    }
+    let throttled = || {
+        service_failure(
+            DynamoErrorCode::ProvisionedThroughputExceededException,
+            ErrorPayload::None,
+        )
+    };
+    let timeout = || AwsError::Aws(AwsCallError::Timeout);
+    let holder = lock(TransactionId::now(), true);
+    let key: Hash = rand::random();
+    let found = with_lock(with_chain(entry_item(key), &latest()), &holder);
+    for unsure in [
+        Unsure::Delete,
+        Unsure::DeleteBeforeRemoval,
+        Unsure::Removal,
+        Unsure::Never,
+    ] {
+        let found = found.clone();
+        let deletes = AtomicUsize::new(0);
+        let updates = AtomicUsize::new(0);
+        let mut dynamodb = MockDynamoDb::default();
+        dynamodb
+            .expect_delete_item_conditional()
+            .returning(move |_, _, _, _| {
+                if deletes.fetch_add(1, Ordering::Relaxed) > 0 {
+                    return Err(throttled());
+                }
+                match unsure {
+                    Unsure::Delete => Err(timeout()),
+                    Unsure::DeleteBeforeRemoval => Err(resent(refused(Some(found.clone())))),
+                    Unsure::Removal => Err(refused(Some(found.clone()))),
+                    Unsure::Never => Err(throttled()),
+                }
+            });
+        dynamodb.expect_update_item().returning(move |_, _, _| {
+            if matches!(unsure, Unsure::Removal) && updates.fetch_add(1, Ordering::Relaxed) == 0 {
+                return Err(timeout());
+            }
+            Err(throttled())
+        });
+        let mut released = Released::default();
+        let outcome = store(dynamodb)
+            .release(
+                Some("alice"),
+                &held_keys(holder.branch, &[key], Context::from([0x1a; 16])),
+                &mut released,
+            )
+            .await;
+        if matches!(unsure, Unsure::Never) {
+            assert!(
+                matches!(outcome, Err(LockError::SlowDown(_))),
+                "{unsure:?}: {outcome:?}"
+            );
+        } else {
+            assert!(
+                outcome.as_ref().is_err_and(LockError::is_unavailable),
+                "{unsure:?}: {outcome:?}"
+            );
+        }
+        assert_eq!(released, Released::default(), "{unsure:?}");
+    }
+}
+
+/// A release whose write the table answered with a reply that can't be decoded may have applied:
+/// the direct delete, and the removal of the lock from an item that keeps its chain, each fail as
+/// unavailable with the key neither released nor refused.
+#[tokio::test]
+async fn a_release_whose_write_reply_cant_be_decoded_is_unavailable() {
+    let undecodable = || {
+        AwsError::Aws(AwsCallError::Transport(TransportError::Protocol(
+            "a truncated reply".to_string(),
+        )))
+    };
+    let holder = lock(TransactionId::now(), true);
+    let key: Hash = rand::random();
+    let found = with_lock(with_chain(entry_item(key), &latest()), &holder);
+    for removes in [false, true] {
+        let found = found.clone();
+        let mut dynamodb = MockDynamoDb::default();
+        dynamodb
+            .expect_delete_item_conditional()
+            .times(1)
+            .returning(move |_, _, _, _| {
+                if removes {
+                    Err(refused(Some(found.clone())))
+                } else {
+                    Err(undecodable())
+                }
+            });
+        dynamodb
+            .expect_update_item()
+            .times(usize::from(removes))
+            .returning(move |_, _, _| Err(undecodable()));
+        let mut released = Released::default();
+        let outcome = store(dynamodb)
+            .release(
+                Some("alice"),
+                &held_keys(holder.branch, &[key], Context::from([0x1a; 16])),
+                &mut released,
+            )
+            .await;
+        assert!(
+            outcome.as_ref().is_err_and(LockError::is_unavailable),
+            "removes {removes}: {outcome:?}"
+        );
+        assert_eq!(released, Released::default(), "removes {removes}");
+    }
+}
+
+/// A release whose delete may have applied in an attempt it doesn't see the answer to, sent again
+/// and refused on an item that carries a chain and a lock its guard accepts, then whose removal of
+/// that lock is refused, fails as unavailable with the key neither released nor refused: the
+/// delete may have released the caller's lock before another took the item, so the removal's
+/// refusal says nothing of it.
+#[tokio::test]
+async fn a_release_resent_onto_a_chain_item_whose_removal_is_refused_stays_undecided() {
+    let key: Hash = rand::random();
+    let holder = lock(TransactionId::now(), true);
+    let found = with_lock(with_chain(entry_item(key), &latest()), &holder);
+    let mut dynamodb = MockDynamoDb::default();
+    dynamodb
+        .expect_delete_item_conditional()
+        .times(1)
+        .returning(move |_, _, _, _| Err(resent(refused(Some(found.clone())))));
+    dynamodb
+        .expect_update_item()
+        .times(1)
+        .returning(|_, _, _| Err(refused(None)));
+    let mut released = Released::default();
+    let outcome = store(dynamodb)
+        .release(
+            Some("alice"),
+            &held_keys(holder.branch, &[key], Context::from([0x1a; 16])),
+            &mut released,
+        )
+        .await;
+    assert!(
+        outcome.as_ref().is_err_and(LockError::is_unavailable),
+        "{outcome:?}"
+    );
+    assert_eq!(released, Released::default());
+}
+
+/// A force-release whose delete may have applied in an attempt it doesn't see the answer to, sent
+/// again and refused on an item that carries a chain and a lock, then whose removal of that lock is
+/// refused, fails as unavailable with no lock reported.
+#[tokio::test]
+async fn a_force_release_resent_onto_a_chain_item_whose_removal_is_refused_stays_undecided() {
+    let key: Hash = rand::random();
+    let holder = lock(TransactionId::now(), true);
+    let found = with_lock(with_chain(entry_item(key), &latest()), &holder);
+    let mut dynamodb = MockDynamoDb::default();
+    dynamodb
+        .expect_delete_item_conditional()
+        .times(1)
+        .returning(move |_, _, _, _| Err(resent(refused(Some(found.clone())))));
+    dynamodb
+        .expect_update_item()
+        .times(1)
+        .returning(|_, _, _| Err(refused(None)));
+    let mut released = Vec::new();
+    let outcome = store(dynamodb)
+        .force_release(
+            &file_keys(&[key], Context::from([0x1a; 16])),
+            None,
+            &mut released,
+        )
+        .await;
+    assert!(
+        outcome.as_ref().is_err_and(LockError::is_unavailable),
+        "{outcome:?}"
+    );
+    assert!(released.is_empty());
+}
+
+/// A force-release naming an owner, of a lock on an item that also carries a chain, removes the
+/// lock with an update conditioned on that user after the delete conditioned on that user is
+/// refused, and leaves a lock held for another user alone, with no write after that delete.
+#[tokio::test]
+async fn a_force_release_naming_an_owner_removes_only_that_user_s_lock_from_a_chain_item() {
+    let key: Hash = rand::random();
+    let holder = lock(TransactionId::now(), true);
+    let found = with_lock(with_chain(entry_item(key), &latest()), &holder);
+    let repository = RepositoryId::from([3; 16]);
+    let file = Context::from([0x1a; 16]);
+    let removed = with_chain(
+        released_item(
+            entry_item(key),
+            &holder,
+            repository,
+            Context::from([0xef; 16]),
+            file,
+        ),
+        &latest(),
+    );
+    for (owner, releases) in [("alice", true), ("bob", false)] {
+        let found = found.clone();
+        let removed = removed.clone();
+        let mut dynamodb = MockDynamoDb::default();
+        dynamodb
+            .expect_delete_item_conditional()
+            .times(1)
+            .withf(|_, _, guard, _| guard.condition_expression.starts_with("owner_id = :owner"))
+            .returning(move |_, _, _, _| Err(refused(Some(found.clone()))));
+        dynamodb
+            .expect_update_item()
+            .times(usize::from(releases))
+            .withf(|_, _, update| update.condition == Some("owner_id = :owner"))
+            .returning(move |_, _, _| {
+                Ok(UpdateItemOutput {
+                    attributes: Some(removed.clone()),
+                    ..Default::default()
+                })
+            });
+        let mut released = Vec::new();
+        store(dynamodb)
+            .force_release(&file_keys(&[key], file), Some(owner), &mut released)
+            .await
+            .expect("force-releasing succeeds");
+        let expected = match releases {
+            true => vec![released_lock(repository, &holder, file)],
+            false => Vec::new(),
+        };
+        assert_eq!(released, expected, "{owner}");
+    }
 }
 
 /// A move writes each key with its own conditional update, and returns the keys whose update was
@@ -1381,21 +2103,48 @@ async fn a_resent_move_counts_as_moved() {
     assert_eq!(not_moved, []);
 }
 
-/// A forced release and a clear each delete every item with one conditional delete.
+/// A forced release and a clear each delete every item with one conditional delete, and the
+/// forced release reports each lock as its delete handed it back.
 #[tokio::test]
 async fn force_release_and_clear_delete_each_item_with_its_own_conditional_delete() {
     let released = keys(40);
+    let holder = lock(TransactionId::now(), true);
+    let repository = RepositoryId::from([3; 16]);
+    let file = Context::from([0x1a; 16]);
+    let removed = released_item(
+        entry_item(Hash::default()),
+        &holder,
+        repository,
+        Context::from([0xef; 16]),
+        file,
+    );
     let mut dynamodb = MockDynamoDb::default();
     dynamodb
         .expect_delete_item_conditional()
         .times(released.len() * 2)
-        .returning(|_, _, _, _| Ok(DeleteItemOutput::default()));
+        .returning(move |_, _, _, returned| {
+            Ok(DeleteItemOutput {
+                attributes: returned.is_some().then(|| removed.clone()),
+                ..Default::default()
+            })
+        });
     let store = store(dynamodb);
 
+    let mut reported = Vec::new();
     store
-        .force_release(&released)
+        .force_release(&file_keys(&released, file), None, &mut reported)
         .await
         .expect("force-releasing succeeds");
+    assert_eq!(
+        reported,
+        vec![released_lock(repository, &holder, file); released.len()]
+    );
+    assert!(
+        reported
+            .iter()
+            .all(|lock| Arc::ptr_eq(&lock.owner, &reported[0].owner)),
+        "the locks of one owner share its name"
+    );
     store
         .clear_latest(RepositoryId::default(), Context::from([2; 16]), &released)
         .await
@@ -1440,10 +2189,21 @@ async fn seeding_and_marking_write_each_key_with_its_own_conditional_update() {
         .expect("marking succeeds");
 }
 
-/// `item` as the reaper's release hands it back: carrying `lock` on `file` of `scope`, with its
-/// sort key.
-fn released_item(item: Item, lock: &LockHolder, scope: Context, file: Context) -> Item {
+/// `item` as a release hands it back: carrying `lock` on `file` of `scope` in `repository`, with
+/// its `held` keys.
+fn released_item(
+    item: Item,
+    lock: &LockHolder,
+    repository: RepositoryId,
+    scope: Context,
+    file: Context,
+) -> Item {
     let mut item = with_lock(item, lock);
+    attribute(
+        &mut item,
+        HELD_PK,
+        AttributeValue::blob(partition(repository.data(), 0)),
+    );
     attribute(
         &mut item,
         HELD_SK,
@@ -1452,9 +2212,9 @@ fn released_item(item: Item, lock: &LockHolder, scope: Context, file: Context) -
     item
 }
 
-/// What a reap reports of `lock`, released in `repository` on `file`.
-fn reaped_lock(repository: RepositoryId, lock: &LockHolder, file: Context) -> ReapedLock {
-    ReapedLock {
+/// What a release reports of `lock`, released in `repository` on `file`.
+fn released_lock(repository: RepositoryId, lock: &LockHolder, file: Context) -> ReleasedLock {
+    ReleasedLock {
         repository,
         branch: lock.branch,
         owner: lock.owner.clone(),
@@ -1484,7 +2244,13 @@ async fn a_reap_skips_a_repository_that_fails_and_reaps_the_next() {
     attribute(&mut row, HELD_PK, AttributeValue::blob(&held_shard));
     let read = with_lock(entry_item(key), &expired);
     let file = Context::from([0x1a; 16]);
-    let released = released_item(entry_item(key), &expired, Context::from([0xef; 16]), file);
+    let released = released_item(
+        entry_item(key),
+        &expired,
+        reaped,
+        Context::from([0xef; 16]),
+        file,
+    );
     let mut dynamodb = MockDynamoDb::default();
     let failing_prefix = *failing.data();
     dynamodb
@@ -1514,6 +2280,7 @@ async fn a_reap_skips_a_repository_that_fails_and_reaps_the_next() {
         .withf(|_, _, _, returned| returned.is_some())
         .returning(move |_, _, _, _| {
             Ok(DeleteItemOutput {
+                resent: false,
                 attributes: Some(released.clone()),
                 request_id: None,
             })
@@ -1532,11 +2299,60 @@ async fn a_reap_skips_a_repository_that_fails_and_reaps_the_next() {
             abandoned: 0,
             expired: 1,
             failed: 1,
-            released: vec![reaped_lock(reaped, &expired, file)],
+            released: vec![released_lock(reaped, &expired, file)],
         }
     );
     assert_eq!(recorder.latency_samples("reap", "error"), 1);
     assert_eq!(recorder.latency_samples("reap", "ok"), 0);
+}
+
+/// A reap whose delete applies but hands back no item, which no item the reaper's condition holds
+/// for answers, reports no lock and counts the repository failed.
+#[tokio::test]
+async fn a_reap_whose_release_hands_back_no_item_fails_the_repository() {
+    let repository = RepositoryId::from([2; 16]);
+    let mut key = [9u8; 32];
+    key[31] = 5;
+    let key = Hash::from(key);
+    let held_shard = partition(repository.data(), 5);
+    let expired = LockHolder {
+        expires_at: NOW - 1,
+        ..lock(TransactionId::now(), true)
+    };
+    let mut row = entry_item(key);
+    attribute(&mut row, HELD_PK, AttributeValue::blob(&held_shard));
+    let read = with_lock(entry_item(key), &expired);
+    let mut dynamodb = MockDynamoDb::default();
+    dynamodb
+        .expect_query_page::<HeldQuery>()
+        .returning(move |_, query, _| {
+            Ok(if query.partition.as_slice() == held_shard {
+                QueryOutput {
+                    items: Some(vec![row.clone()]),
+                    ..QueryOutput::default()
+                }
+            } else {
+                QueryOutput::default()
+            })
+        });
+    dynamodb
+        .expect_batch_get_item()
+        .times(1)
+        .returning(move |_, _, _, _| Ok(vec![read.clone()]));
+    dynamodb
+        .expect_delete_item_conditional()
+        .times(1)
+        .returning(|_, _, _, _| Ok(DeleteItemOutput::default()));
+
+    assert_eq!(
+        store(dynamodb).reap(&[repository]).await,
+        Reaped {
+            abandoned: 0,
+            expired: 0,
+            failed: 1,
+            released: Vec::new(),
+        }
+    );
 }
 
 /// The reaper reads only the key, the expiry and the transaction of each lock the `held` index
@@ -1563,7 +2379,13 @@ async fn the_reaper_reads_three_attributes_of_each_listed_lock() {
         AttributeValue::blob(abandoned.transaction.as_bytes()),
     );
     let file = Context::from([0x1a; 16]);
-    let released = released_item(entry_item(key), &abandoned, Context::from([0xef; 16]), file);
+    let released = released_item(
+        entry_item(key),
+        &abandoned,
+        repository,
+        Context::from([0xef; 16]),
+        file,
+    );
     let mut dynamodb = MockDynamoDb::default();
     dynamodb
         .expect_query_page::<HeldQuery>()
@@ -1585,6 +2407,7 @@ async fn the_reaper_reads_three_attributes_of_each_listed_lock() {
         .times(1)
         .returning(move |_, _, _, _| {
             Ok(DeleteItemOutput {
+                resent: false,
                 attributes: Some(released.clone()),
                 request_id: None,
             })
@@ -1598,9 +2421,77 @@ async fn the_reaper_reads_three_attributes_of_each_listed_lock() {
             abandoned: 1,
             expired: 0,
             failed: 0,
-            released: vec![reaped_lock(repository, &abandoned, file)],
+            released: vec![released_lock(repository, &abandoned, file)],
         }
     );
+}
+
+/// A reap of expired locks of one owner reports them sharing the owner's name.
+#[tokio::test]
+async fn a_reap_reports_the_locks_of_one_owner_sharing_its_name() {
+    let repository = RepositoryId::from([2; 16]);
+    let held_shard = partition(repository.data(), 5);
+    let abandoned = LockHolder {
+        expires_at: NOW - 1,
+        ..lock(TransactionId::now(), false)
+    };
+    let file = Context::from([0x1a; 16]);
+    let (mut rows, mut reads) = (Vec::new(), Vec::new());
+    for first in [1u8, 2] {
+        let mut key = [9u8; 32];
+        key[0] = first;
+        key[31] = 5;
+        let key = Hash::from(key);
+        let mut row = entry_item(key);
+        attribute(&mut row, HELD_PK, AttributeValue::blob(&held_shard));
+        rows.push(row);
+        let mut read = entry_item(key);
+        attribute(&mut read, "expires_at", AttributeValue::number(NOW - 1));
+        attribute(
+            &mut read,
+            "transaction",
+            AttributeValue::blob(abandoned.transaction.as_bytes()),
+        );
+        reads.push(read);
+    }
+    let released = released_item(
+        entry_item(Hash::default()),
+        &abandoned,
+        repository,
+        Context::from([0xef; 16]),
+        file,
+    );
+    let mut dynamodb = MockDynamoDb::default();
+    dynamodb
+        .expect_query_page::<HeldQuery>()
+        .returning(move |_, query, _| {
+            Ok(QueryOutput {
+                items: (query.partition.as_slice() == held_shard).then(|| rows.clone()),
+                ..QueryOutput::default()
+            })
+        });
+    dynamodb
+        .expect_batch_get_item()
+        .times(1)
+        .returning(move |_, _, _, _| Ok(reads.clone()));
+    dynamodb
+        .expect_delete_item_conditional()
+        .times(2)
+        .returning(move |_, _, _, _| {
+            Ok(DeleteItemOutput {
+                resent: false,
+                attributes: Some(released.clone()),
+                request_id: None,
+            })
+        });
+
+    let reaped = store(dynamodb).reap(&[repository]).await;
+
+    assert_eq!(reaped.released.len(), 2, "{reaped:?}");
+    assert!(Arc::ptr_eq(
+        &reaped.released[0].owner,
+        &reaped.released[1].owner
+    ));
 }
 
 /// A reap of an expired lock on an item with a chain, whose delete the chain refuses, removes the
@@ -1689,7 +2580,13 @@ fn reap_refused_by_a_chain() -> RefusedReap {
         ..lock(TransactionId::now(), true)
     };
     let file = Context::from([0x1a; 16]);
-    let released = released_item(entry_item(key), &expired, Context::from([0xef; 16]), file);
+    let released = released_item(
+        entry_item(key),
+        &expired,
+        repository,
+        Context::from([0xef; 16]),
+        file,
+    );
     let refusal = with_chain(released.clone(), &latest());
     let read = with_lock(entry_item(key), &expired);
     let mut writes = mockall::Sequence::new();
@@ -1736,6 +2633,7 @@ impl RefusedReap {
             })
             .returning(move |_, _, _| {
                 Ok(UpdateItemOutput {
+                    resent: false,
                     attributes: Some(found.clone()),
                     request_id: None,
                 })
@@ -1753,7 +2651,7 @@ impl RefusedReap {
                 abandoned: 0,
                 expired: 1,
                 failed,
-                released: vec![reaped_lock(self.repository, &self.expired, self.file)],
+                released: vec![released_lock(self.repository, &self.expired, self.file)],
             }
         );
     }
@@ -1958,6 +2856,36 @@ async fn each_bounded_starts_no_write_after_a_failure() {
     assert!(matches!(outcome, Err(LockError::Internal(_))));
     assert_eq!(started.get(), IN_FLIGHT);
     assert_eq!(finished, IN_FLIGHT - 1);
+}
+
+/// A batch whose write found unavailable fails after another's was throttled answers
+/// `Unavailable`, which leaves the release's outcome for its key unknown, not the earlier
+/// `SlowDown`, and still hands every acknowledged write to its caller.
+#[tokio::test]
+async fn each_bounded_answers_unavailable_over_an_earlier_slow_down() {
+    let mut acknowledged = Vec::new();
+
+    let outcome = each_bounded(
+        0..3,
+        |index| async move {
+            match index {
+                0 => Err(lore_base::error::SlowDown.into()),
+                1 => {
+                    tokio::task::yield_now().await;
+                    Err(lore_base::error::Unavailable.into())
+                }
+                _ => Ok(index),
+            }
+        },
+        |index| acknowledged.push(index),
+    )
+    .await;
+
+    assert!(
+        outcome.as_ref().is_err_and(LockError::is_unavailable),
+        "{outcome:?}"
+    );
+    assert_eq!(acknowledged, [2]);
 }
 
 /// A shard listed across several index pages lists every page, each request resuming from the

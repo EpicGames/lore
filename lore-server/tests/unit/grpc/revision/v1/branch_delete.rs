@@ -109,6 +109,7 @@ mod direct_handling {
                 immutable_store.clone(),
                 mutable_store.clone(),
                 notification_sender.clone(),
+                None,
                 &None, /* no forwarded requests */
                 &hook_dispatcher,
                 &instrument_provider,
@@ -175,6 +176,7 @@ mod direct_handling {
                 immutable_store.clone(),
                 mutable_store.clone(),
                 notification_sender.clone(),
+                None,
                 &None, /* no forwarded requests */
                 &Arc::new(HookDispatcher::empty()),
                 &instrument_provider,
@@ -246,6 +248,7 @@ mod direct_handling {
                     immutable_store.clone(),
                     gated.clone(),
                     notification_sender.clone(),
+                    None,
                     &None, /* no forwarded requests */
                     &hook_dispatcher,
                     &instrument_provider,
@@ -312,6 +315,7 @@ mod direct_handling {
                 immutable_store.clone(),
                 mutable_store.clone(),
                 notification_sender.clone(),
+                None,
                 &None, /* no forwarded requests */
                 &hook_dispatcher,
                 &instrument_provider,
@@ -326,6 +330,7 @@ mod direct_handling {
                 immutable_store.clone(),
                 mutable_store.clone(),
                 notification_sender.clone(),
+                None,
                 &None, /* no forwarded requests */
                 &hook_dispatcher,
                 &instrument_provider,
@@ -358,6 +363,7 @@ mod direct_handling {
                 immutable_store.clone(),
                 mutable_store.clone(),
                 notification_sender.clone(),
+                None,
                 &None, /* no forwarded requests */
                 &hook_dispatcher,
                 &instrument_provider,
@@ -397,6 +403,7 @@ mod direct_handling {
                 immutable_store.clone(),
                 mutable_store.clone(),
                 notification_sender.clone(),
+                None,
                 &None, /* no forwarded requests */
                 &hook_dispatcher,
                 &instrument_provider,
@@ -440,6 +447,7 @@ mod direct_handling {
                 immutable_store.clone(),
                 mutable_store.clone(),
                 notification_sender.clone(),
+                None,
                 &None, /* no forwarded requests */
                 &hook_dispatcher,
                 &instrument_provider,
@@ -481,6 +489,7 @@ mod direct_handling {
                 immutable_store.clone(),
                 mutable_store.clone(),
                 notification_sender.clone(),
+                None,
                 &None, /* no forwarded requests */
                 &hook_dispatcher,
                 &instrument_provider,
@@ -523,6 +532,7 @@ mod direct_handling {
                 immutable_store.clone(),
                 mutable_store.clone(),
                 notification_sender.clone(),
+                None,
                 &None, /* no forwarded requests */
                 &hook_dispatcher,
                 &instrument_provider,
@@ -568,6 +578,7 @@ mod direct_handling {
                 immutable_store.clone(),
                 mutable_store.clone(),
                 notification_sender.clone(),
+                None,
                 &None, /* no forwarded requests */
                 &hook_dispatcher,
                 &instrument_provider,
@@ -734,6 +745,7 @@ mod forwarded_request {
                 immutable_store,
                 mutable_store,
                 notification_sender,
+                None,
                 &Some(forwarded_requests as Arc<dyn ForwardedRequests>),
                 &hook_dispatcher,
                 &instrument_provider,
@@ -775,6 +787,7 @@ mod forwarded_request {
                 immutable_store,
                 mutable_store,
                 Arc::new(MockNotificationSender::new()),
+                None,
                 &Some(Arc::clone(&forwarded_requests) as Arc<dyn ForwardedRequests>),
                 &Arc::new(HookDispatcher::empty()),
                 &TestInstrumentProvider {},
@@ -817,6 +830,7 @@ mod forwarded_request {
                 immutable_store,
                 mutable_store,
                 notification_sender,
+                None,
                 &Some(forwarded_requests as Arc<dyn ForwardedRequests>),
                 &hook_dispatcher,
                 &instrument_provider,
@@ -852,6 +866,7 @@ mod forwarded_request {
                 immutable_store,
                 mutable_store,
                 notification_sender,
+                None,
                 &Some(forwarded_requests as Arc<dyn ForwardedRequests>),
                 &hook_dispatcher,
                 &instrument_provider,
@@ -901,6 +916,7 @@ mod forwarded_request {
                 immutable_store,
                 mutable_store,
                 notification_sender,
+                None,
                 &Some(forwarded_requests as Arc<dyn ForwardedRequests>),
                 &hook_dispatcher,
                 &instrument_provider,
@@ -962,6 +978,7 @@ mod forwarded_request {
                 immutable_store,
                 mutable_store,
                 notification_sender,
+                None,
                 &Some(forwarded_requests as Arc<dyn ForwardedRequests>),
                 &hook_dispatcher,
                 &instrument_provider,

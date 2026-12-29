@@ -545,11 +545,22 @@ impl ::prost::Name for QueryResponse {
         "/lore.lock.v1.QueryResponse".into()
     }
 }
-/// Locks to release whoever holds them: the locks on `file_ids` in the scope
-/// `scope_id`, or every lock `owner` holds in the repository. A request that
-/// sets `owner` with `file_ids` or `scope_id`, sets `file_ids` without
-/// `scope_id`, or sets neither `file_ids` nor `owner`, fails with
-/// `INVALID_ARGUMENT`.
+/// Locks to release whoever holds them, in one of two forms:
+///
+/// * The locks on `file_ids` in the scope `scope_id`. Where `branch` is set, a
+///   file's lock is released only while that branch holds it; where `owner` is
+///   set, only while it is held for that user; with both, only while both hold.
+///   A lock that fails a condition stays held and is left out of every answer.
+///   Each condition is part of the store's write that releases the lock.
+/// * Every lock `owner` holds in the repository, with neither `file_ids` nor
+///   `scope_id` nor `branch` set.
+///
+/// A request that sets `branch` without `file_ids` fails with
+/// `INVALID_ARGUMENT`, a reason of `ERROR_REASON_MISSING_REQUIRED_FIELD` and an
+/// `ErrorInfo` field of `file_ids`; one whose `branch` isn't 16 bytes, with a
+/// reason of `ERROR_REASON_INVALID_FORMAT` and a field of `branch`. A request
+/// that sets `scope_id` without `file_ids`, sets `file_ids` without `scope_id`,
+/// or sets neither `file_ids` nor `owner`, fails with `INVALID_ARGUMENT`.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct ForceReleaseRequest {
     /// The 16-byte id of the scope of `file_ids`.
@@ -558,9 +569,14 @@ pub struct ForceReleaseRequest {
     /// The 16-byte id of each file whose lock to release.
     #[prost(bytes = "bytes", repeated, tag = "2")]
     pub file_ids: ::prost::alloc::vec::Vec<::prost::bytes::Bytes>,
-    /// A user, to release every lock they hold in the repository.
+    /// A user: with `file_ids`, to release only the locks held for them; alone,
+    /// to release every lock they hold in the repository.
     #[prost(string, tag = "3")]
     pub owner: ::prost::alloc::string::String,
+    /// The 16-byte id of a branch, to release only the locks on `file_ids` it
+    /// holds.
+    #[prost(bytes = "bytes", tag = "4")]
+    pub branch: ::prost::bytes::Bytes,
 }
 impl ::prost::Name for ForceReleaseRequest {
     const NAME: &'static str = "ForceReleaseRequest";
@@ -849,12 +865,17 @@ pub mod causal_lock_service_client {
         /// `ReleaseResponse` for each entry of each request, as the server releases
         /// it, not necessarily in request order, so an answered entry is final.
         /// `UNAVAILABLE` can follow entries already released: a client resends only
-        /// the entries it got no answer for. `Renew` and `ForceRelease` are safe to
-        /// repeat whole. A stream whose first request leaves `ReleaseRequest.branch`
-        /// empty fails with `INVALID_ARGUMENT`, a reason of
-        /// `ERROR_REASON_MISSING_REQUIRED_FIELD` and an `ErrorInfo` field of
-        /// `branch`. A later request that names a branch other than the first
-        /// request's ends the stream with `INVALID_ARGUMENT` and no reason.
+        /// the entries it got no answer for. The server leaves an entry unanswered
+        /// where the store lost the answer to a release and its resend found no lock,
+        /// so the release may have applied; a resend of an entry whose lock is gone
+        /// answers `released` false, the state the client asked for. A release whose
+        /// answer the store lost may send no `resource_unlocked`, as at any server
+        /// failure. `Renew` and `ForceRelease` are safe to repeat whole. A stream
+        /// whose first request leaves `ReleaseRequest.branch` empty fails with
+        /// `INVALID_ARGUMENT`, a reason of `ERROR_REASON_MISSING_REQUIRED_FIELD` and
+        /// an `ErrorInfo` field of `branch`. A later request that names a branch
+        /// other than the first request's ends the stream with `INVALID_ARGUMENT` and
+        /// no reason.
         pub async fn release(
             &mut self,
             request: impl tonic::IntoStreamingRequest<Message = super::ReleaseRequest>,
@@ -935,12 +956,18 @@ pub mod causal_lock_service_client {
                 .insert(GrpcMethod::new("lore.lock.v1.CausalLockService", "Query"));
             self.inner.server_streaming(req, path, codec).await
         }
-        /// Release locks whoever holds them: files in one scope, or every lock one
-        /// user holds in the repository. Needs `Owner` or `Admin`. Answers a
-        /// `ForceReleaseResponse` for each batch of locks the server releases, as it
-        /// releases them. A batch holds at most the server's batch size of locks, all
-        /// in one scope, so a scope's locks can span several batches. The server
-        /// starts a new batch where a batch is full or the scope changes.
+        /// Release locks whoever holds them: files in one scope, each only while the
+        /// branch and the user the request names, where it names them, hold it, or
+        /// every lock one user holds in the repository. Needs `Owner` or `Admin`.
+        /// Answers a `ForceReleaseResponse` for each batch of locks the server
+        /// releases, as it releases them. The server reads the locks to release in
+        /// windows of at most its batch size and answers each window scope by scope,
+        /// so an answer holds at most the batch size of one scope's locks, and a
+        /// scope's locks can span several answers. Where the store lost the answer to
+        /// a release and its resend found no lock, so the release may have applied,
+        /// the stream ends with `UNAVAILABLE` and that lock in no answer; a client
+        /// repeats the request, which releases what is held there then, and such a
+        /// release may send no `resource_unlocked`.
         pub async fn force_release(
             &mut self,
             request: impl tonic::IntoRequest<super::ForceReleaseRequest>,
@@ -1046,12 +1073,17 @@ pub mod causal_lock_service_server {
         /// `ReleaseResponse` for each entry of each request, as the server releases
         /// it, not necessarily in request order, so an answered entry is final.
         /// `UNAVAILABLE` can follow entries already released: a client resends only
-        /// the entries it got no answer for. `Renew` and `ForceRelease` are safe to
-        /// repeat whole. A stream whose first request leaves `ReleaseRequest.branch`
-        /// empty fails with `INVALID_ARGUMENT`, a reason of
-        /// `ERROR_REASON_MISSING_REQUIRED_FIELD` and an `ErrorInfo` field of
-        /// `branch`. A later request that names a branch other than the first
-        /// request's ends the stream with `INVALID_ARGUMENT` and no reason.
+        /// the entries it got no answer for. The server leaves an entry unanswered
+        /// where the store lost the answer to a release and its resend found no lock,
+        /// so the release may have applied; a resend of an entry whose lock is gone
+        /// answers `released` false, the state the client asked for. A release whose
+        /// answer the store lost may send no `resource_unlocked`, as at any server
+        /// failure. `Renew` and `ForceRelease` are safe to repeat whole. A stream
+        /// whose first request leaves `ReleaseRequest.branch` empty fails with
+        /// `INVALID_ARGUMENT`, a reason of `ERROR_REASON_MISSING_REQUIRED_FIELD` and
+        /// an `ErrorInfo` field of `branch`. A later request that names a branch
+        /// other than the first request's ends the stream with `INVALID_ARGUMENT` and
+        /// no reason.
         async fn release(
             &self,
             request: tonic::Request<tonic::Streaming<super::ReleaseRequest>>,
@@ -1090,12 +1122,18 @@ pub mod causal_lock_service_server {
             >
             + std::marker::Send
             + 'static;
-        /// Release locks whoever holds them: files in one scope, or every lock one
-        /// user holds in the repository. Needs `Owner` or `Admin`. Answers a
-        /// `ForceReleaseResponse` for each batch of locks the server releases, as it
-        /// releases them. A batch holds at most the server's batch size of locks, all
-        /// in one scope, so a scope's locks can span several batches. The server
-        /// starts a new batch where a batch is full or the scope changes.
+        /// Release locks whoever holds them: files in one scope, each only while the
+        /// branch and the user the request names, where it names them, hold it, or
+        /// every lock one user holds in the repository. Needs `Owner` or `Admin`.
+        /// Answers a `ForceReleaseResponse` for each batch of locks the server
+        /// releases, as it releases them. The server reads the locks to release in
+        /// windows of at most its batch size and answers each window scope by scope,
+        /// so an answer holds at most the batch size of one scope's locks, and a
+        /// scope's locks can span several answers. Where the store lost the answer to
+        /// a release and its resend found no lock, so the release may have applied,
+        /// the stream ends with `UNAVAILABLE` and that lock in no answer; a client
+        /// repeats the request, which releases what is held there then, and such a
+        /// release may send no `resource_unlocked`.
         async fn force_release(
             &self,
             request: tonic::Request<super::ForceReleaseRequest>,

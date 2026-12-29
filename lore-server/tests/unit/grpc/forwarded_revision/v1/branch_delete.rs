@@ -149,6 +149,7 @@ async fn missing_user_id_returns_internal_error() {
             immutable_store,
             mutable_store,
             notification_sender,
+            None,
             &hook_dispatcher,
             &instrument_provider,
         )
@@ -195,6 +196,7 @@ mod base_branch_delete_handler {
                 immutable_store,
                 mutable_store,
                 notification_sender,
+                None,
                 &hook_dispatcher,
                 &instrument_provider,
             )
@@ -228,6 +230,7 @@ mod base_branch_delete_handler {
                 immutable_store,
                 mutable_store,
                 notification_sender,
+                None,
                 &hook_dispatcher,
                 &instrument_provider,
             )
@@ -283,6 +286,7 @@ async fn the_hooks_see_the_original_client_user_agent() {
             immutable_store,
             mutable_store,
             notification_sender,
+            None,
             &hook_dispatcher,
             &TestInstrumentProvider {},
         )

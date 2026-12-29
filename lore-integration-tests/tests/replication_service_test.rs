@@ -156,6 +156,7 @@ mod replication_service_tests {
                 immutable,
                 mutable,
                 None,
+                None,
                 notification,
                 hooks,
                 lore_server::authnz::repository_registry::RepositoryRegistry::Unregistered,

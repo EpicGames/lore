@@ -16,11 +16,13 @@ use super::Harness;
 use super::Scene;
 use super::holder;
 use super::random_context;
+use super::release;
 use super::reservation;
 use super::reserve;
 use crate::lock::LockError;
 use crate::lock::causal::CausalLockStore;
 use crate::lock::causal::Chain;
+use crate::lock::causal::FileKey;
 use crate::lock::causal::Reservation;
 use crate::lock::causal::ReservationFailure;
 use crate::lock::causal::TransactionId;
@@ -303,11 +305,17 @@ async fn complete(
         assert_settled_by_tiebreak(&delivered);
         let held: Vec<(Hash, bool)> = transaction.held(entries).map(|(_, held)| held).collect();
         if held.len() == entries.len() {
+            let files: Vec<FileKey> = entries
+                .iter()
+                .map(|entry| FileKey {
+                    key: entry.key,
+                    file: entry.file,
+                })
+                .collect();
             let entries: Vec<(Hash, Option<Hash>)> =
                 held.iter().map(|(key, _)| (*key, None)).collect();
-            let keys: Vec<Hash> = held.iter().map(|(key, _)| *key).collect();
             store.0.confirm(id, &entries).await.unwrap();
-            store.0.release(holder, Some(ALICE), &keys).await.unwrap();
+            release(store.0, holder, Some(ALICE), &files).await;
             return;
         }
         cancel(store, &mut transaction, entries).await.unwrap();

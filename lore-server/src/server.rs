@@ -705,6 +705,7 @@ async fn launch_grpc_internal_server(
     immutable_store: Arc<dyn ImmutableStore>,
     mutable_store: Arc<dyn MutableStore>,
     lock_store: Option<Arc<dyn LockStore>>,
+    causal: Option<CausalStore>,
     notification_sender: Arc<dyn NotificationSender>,
     hook_dispatcher: Arc<HookDispatcher>,
     jwt_verifier: Option<JwtVerifier>,
@@ -744,6 +745,7 @@ async fn launch_grpc_internal_server(
             immutable_store,
             mutable_store,
             lock_store,
+            causal,
             notification_sender,
             hook_dispatcher,
             repository_registry,
@@ -2637,6 +2639,7 @@ async fn async_main(settings: (Settings, StringHash), config: ServerConfig) -> R
                 let immutable_store = immutable_store.clone();
                 let mutable_store = mutable_store.clone();
                 let lock_store = lock_stores.legacy.clone();
+                let causal = lock_stores.causal.clone();
                 let notification_sender = notification.clone();
                 let hook_dispatcher = hook_dispatcher.clone();
                 let jwt_verifier = jwt_verifier.clone();
@@ -2650,6 +2653,7 @@ async fn async_main(settings: (Settings, StringHash), config: ServerConfig) -> R
                     immutable_store,
                     mutable_store,
                     lock_store,
+                    causal,
                     notification_sender,
                     hook_dispatcher,
                     jwt_verifier,

@@ -43,6 +43,7 @@ use crate::authnz::repository_authorizer::RepositoryAuthorizer;
 use crate::grpc::forwarded_requests::ForwardedRequests;
 use crate::grpc::timeout_grpc;
 use crate::hooks::HookDispatcher;
+use crate::lock::causal::CausalStore;
 
 type BranchListStream =
     Pin<Box<dyn Stream<Item = Result<BranchListResponse, Status>> + Send + 'static>>;
@@ -86,6 +87,8 @@ pub struct LoreRevisionV1Service {
     branch_list_concurrency: NonZeroUsize,
     branch_list_reads: Arc<BranchListReads>,
     max_fragment_lookups_in_flight: NonZeroUsize,
+    /// The causal lock store, whose locks refuse a branch's archive.
+    causal: Option<CausalStore>,
     instrument_provider: RevisionServiceInstrumentProvider,
     revision_list_instruments: RevisionListInstruments,
 }
@@ -106,6 +109,7 @@ impl LoreRevisionV1Service {
         branch_list_concurrency: NonZeroUsize,
         branch_list_reads: Arc<BranchListReads>,
         max_fragment_lookups_in_flight: NonZeroUsize,
+        causal: Option<CausalStore>,
     ) -> Self {
         let instrument_provider = RevisionServiceInstrumentProvider;
         let seconds_in_one_day = 86400f64;
@@ -142,6 +146,7 @@ impl LoreRevisionV1Service {
             branch_list_concurrency,
             branch_list_reads,
             max_fragment_lookups_in_flight,
+            causal,
             instrument_provider,
             revision_list_instruments,
         }
@@ -202,6 +207,7 @@ impl RevisionService for LoreRevisionV1Service {
                 self.immutable_store.clone(),
                 self.mutable_store.clone(),
                 self.notification.clone(),
+                self.causal.as_ref(),
                 &self.forwarded_requests,
                 &self.hook_dispatcher,
                 &self.instrument_provider,

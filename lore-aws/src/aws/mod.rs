@@ -202,6 +202,11 @@ impl ClientCore {
     /// describes. So does one the limit kept
     /// queued until too little of the budget was left and that then ran out of it, reported as
     /// [`TransportError::ConnectionLimitTimeout`].
+    ///
+    /// The answer to a request it sent again after an attempt that got no answer says so: a
+    /// response that keeps the record ([`HasStatus::mark_resent`]), a service error's `resent`, and
+    /// a credential failure's `resent`. A request that can't be built or signed after one is
+    /// reported as [`operation_failure`] describes.
     async fn dispatch<P, D, B>(&self, mut build: B) -> Result<D::Output, AwsCallError<P::Code>>
     where
         P: ServiceProtocol,
@@ -209,12 +214,13 @@ impl ClientCore {
         B: FnMut() -> HttpRequest,
     {
         let mut budget = RetryBudget::new(self.timeout);
+        let mut resent = false;
         let mut skew_corrected = false;
         let mut credentials_refreshed = false;
 
         // Credentials before the first build, so no request is held across an await and the
         // future does not carry one.
-        let mut credentials = self.credentials_within::<P::Code>(&budget).await?;
+        let mut credentials = self.credentials_within::<P::Code>(&budget, false).await?;
         let mut request = build();
 
         let mut digest: HexDigest = [0u8; 64];
@@ -262,7 +268,11 @@ impl ClientCore {
                     )
                 })
                 .map_err(|error| {
-                    AwsCallError::Transport(TransportError::Build(error.to_string()))
+                    operation_failure(
+                        AwsCallError::Transport(TransportError::Build(error.to_string())),
+                        budget.attempts(),
+                        resent,
+                    )
                 })?;
 
             let attempt = HttpRequest {
@@ -274,10 +284,18 @@ impl ClientCore {
             };
 
             let failure = match D::send(&self.http, attempt, timeout, budget.deadline()).await {
-                Ok(response) if response.status().is_success() => return Ok(response),
+                Ok(mut response) if response.status().is_success() => {
+                    if resent {
+                        response.mark_resent();
+                    }
+                    return Ok(response);
+                }
                 Ok(response) => {
-                    let ErrorWithDate { error, server_date } =
-                        response.into_service_error::<P>().await;
+                    let ErrorWithDate {
+                        mut error,
+                        server_date,
+                    } = response.into_service_error::<P>().await;
+                    error.resent = resent;
 
                     // A rejected signature is often a drifting clock rather than a wrong secret.
                     // The service told us its own time in the response; adopt it, and sign once
@@ -331,7 +349,7 @@ impl ClientCore {
                 );
 
                 if !resend {
-                    return Err(operation_failure(failure, budget.attempts()));
+                    return Err(operation_failure(failure, budget.attempts(), resent));
                 }
 
                 if !budget.wait().await {
@@ -346,9 +364,10 @@ impl ClientCore {
                         failure
                     });
                 }
+                resent = true;
             }
 
-            credentials = self.credentials_within::<P::Code>(&budget).await?;
+            credentials = self.credentials_within::<P::Code>(&budget, resent).await?;
             request = build();
         }
     }
@@ -359,10 +378,13 @@ impl ClientCore {
     /// time, and the two have to agree: on a skewed host the raw clock can call credentials fresh
     /// that the service will reject as expired.
     ///
-    /// Credentials that need no refresh are served without arming a timer.
+    /// Credentials that need no refresh are served without arming a timer. A refresh that fails
+    /// marks its error `resent` where `resent` says an earlier attempt of the operation got no
+    /// answer, so a caller still learns that attempt may have applied.
     async fn credentials_within<C>(
         &self,
         budget: &RetryBudget,
+        resent: bool,
     ) -> Result<Arc<Credentials>, AwsCallError<C>> {
         let now = self.skew.now();
         if let Some(credentials) = self.credentials.fresh_enough(now) {
@@ -378,6 +400,7 @@ impl ClientCore {
             Ok(Err(error)) => Err(AwsCallError::Credentials {
                 transient: error.is_transient(),
                 detail: error.to_string(),
+                resent,
             }),
             Err(_elapsed) => Err(AwsCallError::Timeout),
         }
@@ -397,15 +420,25 @@ impl ClientCore {
     }
 }
 
-/// What an operation that will not be resent fails with, after `attempts` attempts.
+/// What an operation that will not be resent fails with, after `attempts` attempts, `resent`
+/// saying whether one was sent again after an attempt that got no answer.
 ///
 /// A request the connection limit held back was never sent. When an earlier attempt of the same
 /// operation was, that one may have been applied, so the operation is reported as a timeout rather
-/// than as never sent.
+/// than as never sent. So is a request that couldn't be built or signed after a resend, which
+/// leaves the attempt that got no answer unknown; its failure is logged.
 #[lore_macro::test_pub]
-fn operation_failure<C>(failure: AwsCallError<C>, attempts: u32) -> AwsCallError<C> {
+fn operation_failure<C>(failure: AwsCallError<C>, attempts: u32, resent: bool) -> AwsCallError<C> {
     match failure {
         AwsCallError::Transport(TransportError::ConnectionLimit) if attempts > 1 => {
+            AwsCallError::Timeout
+        }
+        AwsCallError::Transport(TransportError::Build(detail)) if resent => {
+            warn!(
+                detail,
+                "An AWS request sent again after an attempt that got no answer couldn't be \
+                 built; reporting a timeout"
+            );
             AwsCallError::Timeout
         }
         failure => failure,
@@ -473,6 +506,10 @@ pub trait HasStatus: Sized {
     /// Consume a failed response into its error.
     fn into_service_error<P: ServiceProtocol>(self)
     -> impl Future<Output = ErrorWithDate<P::Code>>;
+
+    /// Records that the client sent the request again after an attempt that got no answer. A
+    /// response that keeps no such record ignores it.
+    fn mark_resent(&mut self) {}
 }
 
 /// A service error plus the response's `Date`, which clock-skew correction needs.
@@ -484,6 +521,10 @@ pub struct ErrorWithDate<E> {
 impl HasStatus for HttpResponse {
     fn status(&self) -> ::http::StatusCode {
         self.status
+    }
+
+    fn mark_resent(&mut self) {
+        self.resent = true;
     }
 
     async fn into_service_error<P: ServiceProtocol>(self) -> ErrorWithDate<P::Code> {
@@ -525,6 +566,7 @@ impl HasStatus for HttpStream {
             status,
             headers,
             body,
+            resent: false,
         };
         let error = P::parse_error(&response);
         let server_date = server_date_for(&error, || response.header("date"));

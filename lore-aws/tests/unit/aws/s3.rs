@@ -195,6 +195,7 @@ fn error_response(status: u16, body: &str, request_id: Option<&str>) -> HttpResp
     }
 
     HttpResponse {
+        resent: false,
         status: StatusCode::from_u16(status).unwrap(),
         headers,
         body: Bytes::copy_from_slice(body.as_bytes()),
@@ -333,6 +334,7 @@ fn expired_credentials_are_recognised_under_either_spelling() {
 #[test]
 fn a_body_that_is_not_utf8_falls_back_to_the_status() {
     let response = HttpResponse {
+        resent: false,
         status: StatusCode::SERVICE_UNAVAILABLE,
         headers: HeaderMap::new(),
         body: Bytes::from_static(&[0xff, 0xfe, 0x00]),
@@ -588,6 +590,7 @@ fn versions_of_takes_one_key_out_of_a_prefix_listing() {
 #[test]
 fn overload_classification_matches_what_the_stores_back_off_on() {
     let throttled: AwsCallError<S3ErrorCode> = AwsCallError::service(ServiceError {
+        resent: false,
         status: StatusCode::SERVICE_UNAVAILABLE,
         code: S3ErrorCode::SlowDown,
         message: None,
@@ -595,6 +598,7 @@ fn overload_classification_matches_what_the_stores_back_off_on() {
         payload: ErrorPayload::None,
     });
     let missing: AwsCallError<S3ErrorCode> = AwsCallError::service(ServiceError {
+        resent: false,
         status: StatusCode::NOT_FOUND,
         code: S3ErrorCode::NoSuchKey,
         message: None,
@@ -608,10 +612,12 @@ fn overload_classification_matches_what_the_stores_back_off_on() {
     assert!(!is_overloaded(&AwsCallError::<S3ErrorCode>::Credentials {
         detail: "none".into(),
         transient: false,
+        resent: false,
     }));
     assert!(is_overloaded(&AwsCallError::<S3ErrorCode>::Credentials {
         detail: "throttled".into(),
         transient: true,
+        resent: false,
     }));
 }
 
@@ -629,6 +635,7 @@ fn a_shedding_status_is_backed_off_under_any_code() {
         StatusCode::TOO_MANY_REQUESTS,
     ] {
         let error: AwsCallError<S3ErrorCode> = AwsCallError::service(ServiceError {
+            resent: false,
             status,
             code: S3ErrorCode::Other(ByteStr::from_static("BackendBusy")),
             message: None,
@@ -640,6 +647,7 @@ fn a_shedding_status_is_backed_off_under_any_code() {
     }
 
     let rejected: AwsCallError<S3ErrorCode> = AwsCallError::service(ServiceError {
+        resent: false,
         status: StatusCode::BAD_REQUEST,
         code: S3ErrorCode::Other(ByteStr::from_static("MalformedXML")),
         message: None,

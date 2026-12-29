@@ -149,6 +149,7 @@ async fn sends_delete_notification_for_deleted_branch() {
             immutable_store.clone(),
             mutable_store.clone(),
             notification_sender.clone(),
+            None,
             &hook_dispatcher,
             &instrument_provider,
         )
@@ -185,6 +186,7 @@ async fn no_delete_notification_for_branch_not_exists() {
             immutable_store.clone(),
             mutable_store.clone(),
             notification_sender.clone(),
+            None,
             &hook_dispatcher,
             &instrument_provider,
         )
@@ -235,6 +237,7 @@ async fn no_delete_notification_for_branch_delete_errors() {
             immutable_store.clone(),
             mutable_store.clone(),
             notification_sender.clone(),
+            None,
             &hook_dispatcher,
             &instrument_provider,
         )
@@ -287,6 +290,7 @@ async fn a_cancelled_request_leaves_the_branch_and_sends_no_notification() {
                 immutable_store.clone(),
                 mutable_store.clone(),
                 notification_sender.clone(),
+                None,
                 &hook_dispatcher,
                 &instrument_provider,
             ),
@@ -367,6 +371,7 @@ async fn a_dropped_delete_settles_a_stopped_restore() {
                 immutable_store.clone(),
                 gated.clone(),
                 notification_sender.clone(),
+                None,
                 &hook_dispatcher,
                 &instrument_provider,
             ),

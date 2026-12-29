@@ -1,11 +1,11 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
 //! `lore.lock.v1.CausalLockService`, the causal lock service: its `Acquire` stream, which runs
-//! one lock transaction against the causal lock store. Its other RPCs answer `UNIMPLEMENTED`.
+//! one lock transaction against the causal lock store, and the RPCs that renew, release, report,
+//! list and force-release the store's locks.
 
 use std::num::NonZeroU32;
 use std::num::NonZeroUsize;
-use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -28,7 +28,22 @@ use crate::authnz::repository_authorizer::RepositoryAuthorizer;
 use crate::lock::causal::CausalStore;
 
 pub mod acquire;
+pub(crate) mod archive;
+mod fields;
+mod force_release;
 pub mod metrics;
+mod query;
+mod release;
+mod renew;
+mod status;
+#[cfg(not(feature = "test-util"))]
+pub(crate) mod unlocked;
+#[cfg(feature = "test-util")]
+pub mod unlocked;
+
+#[cfg(feature = "test-util")]
+pub use fields::BATCH;
+pub use fields::ResponseStream;
 
 /// The most entries one `Acquire` stream takes by default: a stream that declares more at `Open`,
 /// or sends an entry past it, fails with `RESOURCE_EXHAUSTED` and `ERROR_REASON_ENTRY_CAP`,
@@ -96,6 +111,10 @@ pub(crate) struct Shared {
     /// and before it confirms.
     pub(crate) shutdown: CancellationToken,
     pub(crate) metrics: metrics::AcquireMetrics,
+    /// `lock.force_released`: the locks `ForceRelease` released.
+    pub(crate) force_released: opentelemetry::metrics::Counter<u64>,
+    /// `lock.renewed`: the locks `Renew` renewed, with the `source` `renew`.
+    pub(crate) renewed: opentelemetry::metrics::Counter<u64>,
     #[cfg(feature = "test-util")]
     pub(crate) probe: test_util::AcquireProbe,
 }
@@ -158,6 +177,8 @@ impl LoreCausalLockService {
                 limits,
                 shutdown: parts.shutdown,
                 metrics: metrics::AcquireMetrics::new(provider),
+                force_released: provider.counter("lock.force_released"),
+                renewed: provider.counter("lock.renewed"),
                 #[cfg(feature = "test-util")]
                 probe: test_util::AcquireProbe::default(),
             }),
@@ -175,25 +196,52 @@ impl LoreCausalLockService {
     {
         acquire::handler(self.shared.clone(), request).await
     }
-}
 
-/// The response stream of an RPC the service doesn't serve yet.
-type Unserved<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send>>;
+    /// [`CausalLockService::renew`] over any stream of requests, as a test drives it.
+    #[lore_macro::test_pub]
+    pub(crate) async fn renew_from<S>(
+        &self,
+        request: Request<S>,
+    ) -> Result<Response<ResponseStream<lock_v1::RenewResponse>>, Status>
+    where
+        S: Stream<Item = Result<lock_v1::RenewRequest, Status>> + Send + 'static,
+    {
+        renew::handler(self.shared.clone(), request).await
+    }
 
-fn unimplemented(rpc: &str) -> Status {
-    Status::unimplemented(format!(
-        "lore.lock.v1.CausalLockService/{rpc} is not served"
-    ))
+    /// [`CausalLockService::release`] over any stream of requests, as a test drives it.
+    #[lore_macro::test_pub]
+    pub(crate) async fn release_from<S>(
+        &self,
+        request: Request<S>,
+    ) -> Result<Response<ResponseStream<lock_v1::ReleaseResponse>>, Status>
+    where
+        S: Stream<Item = Result<lock_v1::ReleaseRequest, Status>> + Send + 'static,
+    {
+        release::handler(self.shared.clone(), request).await
+    }
+
+    /// [`CausalLockService::status`] over any stream of requests, as a test drives it.
+    #[lore_macro::test_pub]
+    pub(crate) async fn status_from<S>(
+        &self,
+        request: Request<S>,
+    ) -> Result<Response<ResponseStream<lock_v1::StatusResponse>>, Status>
+    where
+        S: Stream<Item = Result<lock_v1::StatusRequest, Status>> + Send + 'static,
+    {
+        status::handler(self.shared.clone(), request).await
+    }
 }
 
 #[tonic::async_trait]
 impl CausalLockService for LoreCausalLockService {
     type AcquireStream = acquire::AcquireStream;
-    type RenewStream = Unserved<lock_v1::RenewResponse>;
-    type ReleaseStream = Unserved<lock_v1::ReleaseResponse>;
-    type StatusStream = Unserved<lock_v1::StatusResponse>;
-    type QueryStream = Unserved<lock_v1::QueryResponse>;
-    type ForceReleaseStream = Unserved<lock_v1::ForceReleaseResponse>;
+    type RenewStream = ResponseStream<lock_v1::RenewResponse>;
+    type ReleaseStream = ResponseStream<lock_v1::ReleaseResponse>;
+    type StatusStream = ResponseStream<lock_v1::StatusResponse>;
+    type QueryStream = ResponseStream<lock_v1::QueryResponse>;
+    type ForceReleaseStream = ResponseStream<lock_v1::ForceReleaseResponse>;
 
     #[tracing::instrument(name = "CausalLockService::acquire", skip_all)]
     async fn acquire(
@@ -203,39 +251,44 @@ impl CausalLockService for LoreCausalLockService {
         self.acquire_from(request).await
     }
 
+    #[tracing::instrument(name = "CausalLockService::renew", skip_all)]
     async fn renew(
         &self,
-        _request: Request<Streaming<lock_v1::RenewRequest>>,
+        request: Request<Streaming<lock_v1::RenewRequest>>,
     ) -> Result<Response<Self::RenewStream>, Status> {
-        Err(unimplemented("Renew"))
+        self.renew_from(request).await
     }
 
+    #[tracing::instrument(name = "CausalLockService::release", skip_all)]
     async fn release(
         &self,
-        _request: Request<Streaming<lock_v1::ReleaseRequest>>,
+        request: Request<Streaming<lock_v1::ReleaseRequest>>,
     ) -> Result<Response<Self::ReleaseStream>, Status> {
-        Err(unimplemented("Release"))
+        self.release_from(request).await
     }
 
+    #[tracing::instrument(name = "CausalLockService::status", skip_all)]
     async fn status(
         &self,
-        _request: Request<Streaming<lock_v1::StatusRequest>>,
+        request: Request<Streaming<lock_v1::StatusRequest>>,
     ) -> Result<Response<Self::StatusStream>, Status> {
-        Err(unimplemented("Status"))
+        self.status_from(request).await
     }
 
+    #[tracing::instrument(name = "CausalLockService::query", skip_all)]
     async fn query(
         &self,
-        _request: Request<lock_v1::QueryRequest>,
+        request: Request<lock_v1::QueryRequest>,
     ) -> Result<Response<Self::QueryStream>, Status> {
-        Err(unimplemented("Query"))
+        query::handler(self.shared.clone(), request).await
     }
 
+    #[tracing::instrument(name = "CausalLockService::force_release", skip_all)]
     async fn force_release(
         &self,
-        _request: Request<lock_v1::ForceReleaseRequest>,
+        request: Request<lock_v1::ForceReleaseRequest>,
     ) -> Result<Response<Self::ForceReleaseStream>, Status> {
-        Err(unimplemented("ForceRelease"))
+        force_release::handler(self.shared.clone(), request).await
     }
 }
 

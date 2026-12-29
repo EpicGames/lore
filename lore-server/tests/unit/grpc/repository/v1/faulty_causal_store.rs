@@ -1,7 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
-//! A causal lock store whose scope index fails, lags, or runs a step of the test, or whose
-//! reservations, confirms or cancels take a while or fail, when a test arms it.
+//! A causal lock store whose scope index fails, lags, or runs a step of the test, whose
+//! reservations, confirms or cancels take a while or fail, whose releases fail or run a step of
+//! the test, or whose listing of held locks runs a step of the test, when a test arms it.
 
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -21,11 +22,14 @@ use lore_revision::lock::causal::Chain;
 use lore_revision::lock::causal::Conclusion;
 use lore_revision::lock::causal::FileKey;
 use lore_revision::lock::causal::HeldFilter;
+use lore_revision::lock::causal::HeldLock;
 use lore_revision::lock::causal::HeldStream;
 use lore_revision::lock::causal::KeyStream;
 use lore_revision::lock::causal::LockHolder;
 use lore_revision::lock::causal::Move;
 use lore_revision::lock::causal::Reaped;
+use lore_revision::lock::causal::Released;
+use lore_revision::lock::causal::ReleasedLock;
 use lore_revision::lock::causal::Reservation;
 use lore_revision::lock::causal::ReservationFailure;
 use lore_revision::lock::causal::Seed;
@@ -74,6 +78,8 @@ pub(crate) enum Fault {
     BeforeReserve(Step),
     /// [`CausalLockStore::reserve_one`] fails with the error `error` makes.
     ReserveFails(fn() -> LockError),
+    /// [`CausalLockStore::held`] fails with the error `error` makes.
+    HeldFails(fn() -> LockError),
     /// [`CausalLockStore::reserve_one`] of `key`, or of every key where `key` is `None`, forwards,
     /// then takes `delay`, as a store's retries of a write it keeps shedding do, and fails with
     /// `SlowDown`, as a write the store applied and then shed does.
@@ -85,6 +91,25 @@ pub(crate) enum Fault {
     SlowCancel(Duration),
     /// [`CausalLockStore::cancel`] fails once, while the flag is still set.
     CancelFailsOnce(AtomicBool),
+    /// [`CausalLockStore::release`] and [`CausalLockStore::force_release`] forward their first
+    /// `allowed` keys, counted in `forwarded`, and a call that reaches past them forwards the keys
+    /// before it, reports what the wrapped store released of them, and fails as unavailable, as
+    /// a store whose write of a later key fails does.
+    ReleaseFails {
+        allowed: usize,
+        forwarded: AtomicUsize,
+    },
+    /// [`CausalLockStore::held`] runs the step on each call, after the wrapped store answers it.
+    AfterHeld(Step),
+    /// [`CausalLockStore::held`] lists the wrapped store's locks one holder branch after another
+    /// in turn, as a listing that merges an index's shards names them, rather than branch by
+    /// branch.
+    InterleavedHeld,
+    /// [`CausalLockStore::release`] runs the step on each call, after the wrapped store answers it.
+    AfterRelease(Step),
+    /// [`CausalLockStore::release`] forwards, then the function changes what the call reports, as
+    /// a store whose writes raced another call's on the same keys reports it.
+    ReleaseReports(fn(&mut Released)),
     /// [`CausalLockStore::cancel`] records the keys of each call, and fails the second.
     CancelFailsSecond(std::sync::Mutex<Vec<Vec<Hash>>>),
     /// [`CausalLockStore::confirm`] confirms the first key it is given, then fails with
@@ -135,6 +160,26 @@ impl FaultyCausalStore {
             Fault::SlowReserve { completed, .. } => completed.load(Ordering::Relaxed),
             _ => 0,
         }
+    }
+}
+
+impl FaultyCausalStore {
+    /// The keys of `keys` a release forwards under [`Fault::ReleaseFails`], with the failure the
+    /// call answers once the wrapped store has released them: all of `keys` and no failure under
+    /// any other fault, or while `keys` stays within the keys allowed.
+    fn forwarded<'k, K>(&self, keys: &'k [K]) -> (&'k [K], Result<(), LockError>) {
+        let Fault::ReleaseFails { allowed, forwarded } = &self.fault else {
+            return (keys, Ok(()));
+        };
+        let before = forwarded.fetch_add(keys.len(), Ordering::Relaxed);
+        let within = allowed.saturating_sub(before);
+        if keys.len() <= within {
+            return (keys, Ok(()));
+        }
+        (
+            &keys[..within],
+            Err(LockError::from(lore_base::error::Unavailable)),
+        )
     }
 }
 
@@ -261,11 +306,18 @@ impl CausalLockStore for FaultyCausalStore {
 
     async fn release(
         &self,
-        holder: BranchId,
         owner: Option<&str>,
-        keys: &[Hash],
-    ) -> Result<Vec<Hash>, LockError> {
-        self.inner.release(holder, owner, keys).await
+        keys: &[(BranchId, FileKey)],
+        released: &mut Released,
+    ) -> Result<(), LockError> {
+        let (keys, failed) = self.forwarded(keys);
+        let outcome = self.inner.release(owner, keys, released).await;
+        match &self.fault {
+            Fault::AfterRelease(step) => step().await,
+            Fault::ReleaseReports(report) => report(released),
+            _ => {}
+        }
+        outcome.and(failed)
     }
 
     async fn conclude(
@@ -281,8 +333,17 @@ impl CausalLockStore for FaultyCausalStore {
             .await
     }
 
-    async fn force_release(&self, keys: &[Hash]) -> Result<(), LockError> {
-        self.inner.force_release(keys).await
+    async fn force_release(
+        &self,
+        keys: &[FileKey],
+        owner: Option<&str>,
+        released: &mut Vec<ReleasedLock>,
+    ) -> Result<(), LockError> {
+        let (keys, failed) = self.forwarded(keys);
+        self.inner
+            .force_release(keys, owner, released)
+            .await
+            .and(failed)
     }
 
     async fn holders(&self, keys: &[Hash]) -> Result<Vec<Option<LockHolder>>, LockError> {
@@ -294,7 +355,16 @@ impl CausalLockStore for FaultyCausalStore {
         repository: RepositoryId,
         filter: HeldFilter,
     ) -> Result<HeldStream, LockError> {
-        self.inner.held(repository, filter).await
+        if let Fault::HeldFails(error) = &self.fault {
+            return Err(error());
+        }
+        let held = self.inner.held(repository, filter).await;
+        match &self.fault {
+            Fault::AfterHeld(step) => step().await,
+            Fault::InterleavedHeld => return Ok(interleaved(held?).await),
+            _ => {}
+        }
+        held
     }
 
     async fn latest(
@@ -320,10 +390,16 @@ impl CausalLockStore for FaultyCausalStore {
             | Fault::SlowReserve { .. }
             | Fault::BeforeReserve(_)
             | Fault::ReserveFails(_)
+            | Fault::HeldFails(_)
             | Fault::ReserveShedAfter { .. }
             | Fault::ReserveAppliesThenFails(_)
             | Fault::SlowCancel(_)
             | Fault::CancelFailsOnce(_)
+            | Fault::ReleaseFails { .. }
+            | Fault::AfterHeld(_)
+            | Fault::InterleavedHeld
+            | Fault::AfterRelease(_)
+            | Fault::ReleaseReports(_)
             | Fault::CancelFailsSecond(_)
             | Fault::ConfirmFailsAfterOne => {}
         }
@@ -387,10 +463,16 @@ impl CausalLockStore for FaultyCausalStore {
             | Fault::SlowReserve { .. }
             | Fault::BeforeReserve(_)
             | Fault::ReserveFails(_)
+            | Fault::HeldFails(_)
             | Fault::ReserveShedAfter { .. }
             | Fault::ReserveAppliesThenFails(_)
             | Fault::SlowCancel(_)
             | Fault::CancelFailsOnce(_)
+            | Fault::ReleaseFails { .. }
+            | Fault::AfterHeld(_)
+            | Fault::InterleavedHeld
+            | Fault::AfterRelease(_)
+            | Fault::ReleaseReports(_)
             | Fault::CancelFailsSecond(_)
             | Fault::ConfirmFailsAfterOne => {
                 return self.inner.scope_entries(repository, scope).await;
@@ -418,4 +500,27 @@ impl CausalLockStore for FaultyCausalStore {
     async fn reap(&self, repositories: &[RepositoryId]) -> Reaped {
         self.inner.reap(repositories).await
     }
+}
+
+/// The locks `held` lists, one holder branch after another in turn.
+async fn interleaved(held: HeldStream) -> HeldStream {
+    let mut branches: Vec<Vec<Result<HeldLock, LockError>>> = Vec::new();
+    let mut names: Vec<BranchId> = Vec::new();
+    for lock in held.collect::<Vec<_>>().await {
+        let branch = lock
+            .as_ref()
+            .map_or(BranchId::default(), |lock| lock.holder.branch);
+        if let Some(at) = names.iter().position(|name| *name == branch) {
+            branches[at].push(lock);
+        } else {
+            names.push(branch);
+            branches.push(vec![lock]);
+        }
+    }
+    let mut turns: Vec<_> = branches.into_iter().map(Vec::into_iter).collect();
+    let mut locks = Vec::new();
+    while !turns.is_empty() {
+        turns.retain_mut(|turn| turn.next().map(|lock| locks.push(lock)).is_some());
+    }
+    futures::stream::iter(locks).boxed()
 }

@@ -88,6 +88,13 @@ impl TransactionId {
     pub fn as_bytes(&self) -> &[u8; 16] {
         &self.0
     }
+
+    /// The Unix time in milliseconds at which the transaction opened: the id's first 6 bytes.
+    pub fn millis(&self) -> u64 {
+        let mut time = [0u8; 8];
+        time[2..].copy_from_slice(&self.0[..6]);
+        u64::from_be_bytes(time)
+    }
 }
 
 /// How long the store keeps locks it grants, in milliseconds from the operation that sets the
@@ -368,6 +375,8 @@ pub enum HeldRange {
 pub struct HeldLock {
     /// The entry key.
     pub key: Hash,
+    /// The scope the key derives from.
+    pub scope: Context,
     /// The file id the key derives from.
     pub file: Context,
     /// The lock.
@@ -392,12 +401,13 @@ pub struct Reaped {
     pub failed: u64,
     /// Each lock released, in no set order: one per reservation `abandoned` counts and per lock
     /// `expired` counts. Empty, with nothing allocated, when nothing was released.
-    pub released: Vec<ReapedLock>,
+    pub released: Vec<ReleasedLock>,
 }
 
-/// A lock [`CausalLockStore::reap`] released, as the item it released carried it.
+/// A lock [`CausalLockStore::release`], [`CausalLockStore::force_release`] or
+/// [`CausalLockStore::reap`] released, as the item it released carried it.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ReapedLock {
+pub struct ReleasedLock {
     /// The repository the lock was in.
     pub repository: RepositoryId,
     /// The branch that held it.
@@ -408,10 +418,19 @@ pub struct ReapedLock {
     pub file: Context,
     /// The file's node at the holder branch, at `resolved_revision`.
     pub node_id: NodeID,
-    /// Whether the lock was confirmed, rather than an abandoned reservation.
+    /// Whether the lock was confirmed, rather than a reservation.
     pub confirmed: bool,
     /// The revision `node_id` was resolved against.
     pub resolved_revision: Hash,
+}
+
+/// What [`CausalLockStore::release`] did with its keys.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Released {
+    /// The keys whose condition failed. Empty, with nothing allocated, when none failed.
+    pub refused: Vec<Hash>,
+    /// Each lock released, in no set order. Empty, with nothing allocated, when none was.
+    pub released: Vec<ReleasedLock>,
 }
 
 /// The held locks [`CausalLockStore::held`] lists.
@@ -431,11 +450,11 @@ pub type KeyStream = BoxStream<'static, Result<Hash, LockError>>;
 /// [`Self::confirm_moves`] and [`Self::renew`] refuse it. An item left with no lock, no chain and
 /// no pending mark is deleted, unless that delete fails after the write that emptied the item
 /// applied. The empty item then stays: [`Self::release`] reports the key released,
-/// [`Self::reap`] reports the lock released and counts its repository failed, and
-/// [`Self::cancel`], [`Self::force_release`] and [`Self::clear_latest`] return the failure. No
-/// listing returns the empty item, though [`Self::count`] counts it, and the file's next lock
-/// reuses it. Each call that completes records one `store.latency` sample through
-/// [`metrics::CausalLockMetrics`].
+/// [`Self::reap`] reports the lock released and counts its repository failed,
+/// [`Self::force_release`] reports the lock released and returns the failure, and
+/// [`Self::cancel`] and [`Self::clear_latest`] return the failure. No listing returns the empty
+/// item, though [`Self::count`] counts it, and the file's next lock reuses it. Each call that
+/// completes records one `store.latency` sample through [`metrics::CausalLockMetrics`].
 ///
 /// A store reports a failure a retry can clear as [`LockError::SlowDown`] where the store shed the
 /// call under load, and as [`LockError::Unavailable`] where it couldn't be reached, didn't answer
@@ -539,22 +558,28 @@ pub trait CausalLockStore: Send + Sync {
     ) -> Result<Vec<Option<u64>>, LockError>;
 
     /// Releases each key's lock, reserved or confirmed, expired or not, conditional on the
-    /// holder branch and, when `owner` is given, on the user. Keeps the chain.
+    /// holder branch beside the key and, when `owner` is given, on the user. Keeps the chain. Each
+    /// key comes with its file id, which each lock released carries.
     ///
-    /// Returns the keys whose condition failed: those holding no lock, and those whose lock
-    /// another branch, or another user where `owner` is given, holds. Per key, one conditional
-    /// delete where the item carries nothing else, and otherwise that refused delete and an
-    /// update that removes the lock; where the chain or the mark was cleared between the two, so
-    /// the update left the item bare, a delete conditional on its being bare follows. Where that
-    /// last delete fails, the key is reported released and the empty item stays.
-    /// A store that resends a write whose answer it lost reports a key that write released as
-    /// refused.
+    /// Adds to `released` the keys whose condition failed, those holding no lock and those whose
+    /// lock another branch, or another user where `owner` is given, holds, and each lock released
+    /// as the write that released it found it, which allocates only where a key is added. A call
+    /// that fails partway has added every key whose write the store answered before the failure:
+    /// it starts no write after the failure, and lets those in flight end. Per key, one
+    /// conditional delete where the item carries nothing else, and otherwise that refused delete
+    /// and an update that removes the lock, each handing back the item as it was, at no capacity
+    /// beyond the write's; where the chain or the mark was cleared between the two, so the update
+    /// left the item bare, a delete conditional on its being bare follows. Where that last delete
+    /// fails, the key is reported released and the empty item stays.
+    /// A store that resends a write whose answer it lost, where the resend finds no lock to
+    /// release, can't tell a lost write that released the lock from one that found none: it adds
+    /// the key to neither list and fails the call with `Unavailable`, the key's outcome unknown.
     async fn release(
         &self,
-        holder: BranchId,
         owner: Option<&str>,
-        keys: &[Hash],
-    ) -> Result<Vec<Hash>, LockError>;
+        keys: &[(BranchId, FileKey)],
+        released: &mut Released,
+    ) -> Result<(), LockError>;
 
     /// Writes each entry's latest entry, clearing a pending mark, and releases its lock in one
     /// write per key, conditional on the lock being confirmed and held by `holder` for `owner`
@@ -575,13 +600,30 @@ pub trait CausalLockStore: Send + Sync {
         entries: &[Conclusion],
     ) -> Result<Vec<Hash>, LockError>;
 
-    /// Releases each key's lock without a holder check. Keeps the chain.
+    /// Releases each key's lock, reserved or confirmed, expired or not, without a holder check.
+    /// Keeps the chain. Each key comes with its file id, which each lock released carries. Adds to
+    /// `released` each lock released as the write that released it found
+    /// it, which allocates only for a lock released, also where the call fails partway, as
+    /// [`Self::release`] does.
     ///
     /// Per key, one conditional delete where the item carries no chain and no pending mark, and
     /// otherwise, where it carries a lock, that refused delete and an update that removes the
-    /// lock; where the chain or the mark was cleared between the two, so the update left the item
-    /// bare, a delete conditional on its being bare follows.
-    async fn force_release(&self, keys: &[Hash]) -> Result<(), LockError>;
+    /// lock, each handing back the item as it was; where the chain or the mark was cleared between
+    /// the two, so the update left the item bare, a delete conditional on its being bare follows.
+    /// Where that last delete fails, the lock is reported released, and the call fails once the
+    /// writes of its other keys end. A store that resends a write whose answer it lost, where the
+    /// resend finds no lock, leaves the key out of what it reports and fails the call with
+    /// `Unavailable`, as [`Self::release`] does.
+    ///
+    /// Where `owner` is given, releases a key's lock only while it is held for that user, as one
+    /// condition of the same write: a lock held for another user is left held and out of what it
+    /// reports.
+    async fn force_release(
+        &self,
+        keys: &[FileKey],
+        owner: Option<&str>,
+        released: &mut Vec<ReleasedLock>,
+    ) -> Result<(), LockError>;
 
     /// Each key's unexpired lock, reserved or confirmed, absent where unheld.
     async fn holders(&self, keys: &[Hash]) -> Result<Vec<Option<LockHolder>>, LockError>;

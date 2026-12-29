@@ -12,6 +12,7 @@ use lore_revision::lock::causal::FileKey;
 use lore_revision::lock::causal::Kept;
 use lore_revision::lock::causal::Latest;
 use lore_revision::lock::causal::Lease;
+use lore_revision::lock::causal::Released;
 use lore_revision::lock::causal::Reservation;
 use lore_revision::lock::causal::ReservationFailure;
 use lore_revision::lock::causal::Seed;
@@ -137,7 +138,10 @@ async fn the_local_count_is_every_item_in_the_map() {
     store.mark_backfill_complete(repository).await.unwrap();
     assert_eq!(store.count().await.unwrap(), 4);
 
-    store.release(branch, None, &[locked.key]).await.unwrap();
+    store
+        .release(None, &[(branch, locked)], &mut Released::default())
+        .await
+        .unwrap();
     assert_eq!(store.count().await.unwrap(), 3);
 }
 

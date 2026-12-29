@@ -125,10 +125,10 @@ pub type AcquireStream =
 /// of its entries: each entry's index with one holder, its branch and owner.
 type LegacyHolders = Vec<(usize, (BranchId, String))>;
 
-/// The responses a stream queues for its client before it waits for the client to take them, one
-/// of them the place kept for the status a failed stream ends with.
+/// The responses a stream queues for its client before it waits for the client to take them. An
+/// `Acquire` stream keeps one of them for the status it ends with where it fails.
 #[lore_macro::test_pub]
-const RESPONSES: usize = 64;
+pub(super) const RESPONSES: usize = 64;
 
 /// The most entries a round takes from the client before it reserves them: the client's
 /// entries already received, up to this many, so that the reservations of a round overlap in
@@ -367,7 +367,7 @@ fn entry_cap_refusal(cap: u32) -> Status {
 }
 
 /// A failed read of the stream, by the kind of failure that decides its status.
-trait ReadFailure: std::fmt::Display + std::fmt::Debug {
+pub(super) trait ReadFailure: std::fmt::Display + std::fmt::Debug {
     /// Whether the read stopped at the call's cancel.
     fn cancelled(&self) -> bool;
     /// Whether the store shed the read.
@@ -408,18 +408,18 @@ impl ReadFailure for branch::BranchError {
 /// The status a failed read fails the stream with: a cancel as `CANCELLED`, a shed read as
 /// `RESOURCE_EXHAUSTED`, a bug as `INTERNAL`, and any other failure, such as a store that can't
 /// be reached, as retryable `UNAVAILABLE`, each of the last two logged.
-fn read_status(error: &impl ReadFailure) -> Status {
+pub(super) fn read_status(error: &impl ReadFailure) -> Status {
     if error.cancelled() {
         Status::cancelled(error.to_string())
     } else if error.shed() {
         Status::resource_exhausted(error.to_string())
     } else if error.bug() {
-        warn!(?error, "A lock acquisition's read failed");
+        warn!(?error, "A causal lock request's read failed");
         Status::internal(error.to_string())
     } else {
         warn!(
             ?error,
-            "A lock acquisition's read failed, answered as unavailable"
+            "A causal lock request's read failed, answered as unavailable"
         );
         Status::unavailable(error.to_string())
     }
@@ -455,7 +455,7 @@ async fn branch_metadata(
 }
 
 /// `INVALID_ARGUMENT` with an `ErrorInfo` of `reason` about the request field `field`.
-fn malformed(reason: ErrorReason, field: &str, message: String) -> Status {
+pub(super) fn malformed(reason: ErrorReason, field: &str, message: String) -> Status {
     refusal(
         Code::InvalidArgument,
         reason,
@@ -467,7 +467,7 @@ fn malformed(reason: ErrorReason, field: &str, message: String) -> Status {
 /// The 16-byte id `bytes` holds, refused with `INVALID_ARGUMENT` naming `field`: with
 /// `ERROR_REASON_MISSING_REQUIRED_FIELD` where it is empty, and `ERROR_REASON_INVALID_FORMAT`
 /// where it is of another length.
-fn context_field(bytes: &[u8], field: &str) -> Result<Context, Status> {
+pub(super) fn context_field(bytes: &[u8], field: &str) -> Result<Context, Status> {
     match bytes.len() {
         0 => Err(malformed(
             ErrorReason::MissingRequiredField,
@@ -570,7 +570,7 @@ type ClientState = tokio::sync::OnceCell<Option<Arc<State>>>;
 
 /// The node `node` of `state` where it is the file `file`, and `None` where the state holds
 /// another node there, none, or one the store no longer holds.
-async fn file_node(
+pub(super) async fn file_node(
     state: &State,
     repository: &Arc<RepositoryContext>,
     node: NodeID,
@@ -588,7 +588,7 @@ async fn file_node(
 
 /// The state of `revision`, with its tree read so that its block count is known, or `None`
 /// where the store no longer holds it.
-async fn read_state(
+pub(super) async fn read_state(
     repository: &Arc<RepositoryContext>,
     revision: Hash,
 ) -> Result<Option<Arc<State>>, Status> {

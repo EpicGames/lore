@@ -32,7 +32,8 @@ use lore_revision::lock::causal::Lease;
 use lore_revision::lock::causal::LockHolder;
 use lore_revision::lock::causal::Move;
 use lore_revision::lock::causal::Reaped;
-use lore_revision::lock::causal::ReapedLock;
+use lore_revision::lock::causal::Released;
+use lore_revision::lock::causal::ReleasedLock;
 use lore_revision::lock::causal::Reservation;
 use lore_revision::lock::causal::ReservationConflict;
 use lore_revision::lock::causal::ReservationFailure;
@@ -107,6 +108,22 @@ enum ChainState {
 struct LockHalf {
     file: Context,
     holder: LockHolder,
+}
+
+impl LockHalf {
+    /// The lock, released from a row of `repository`, as a release reports it.
+    fn released(self, repository: RepositoryId) -> ReleasedLock {
+        let LockHalf { file, holder } = self;
+        ReleasedLock {
+            repository,
+            branch: holder.branch,
+            owner: holder.owner,
+            file,
+            node_id: holder.node_id,
+            confirmed: holder.confirmed,
+            resolved_revision: holder.resolved_revision,
+        }
+    }
 }
 
 /// What the index lists a row for: the branch that holds its lock, expired or not, and whether
@@ -490,6 +507,7 @@ impl LocalCausalLockStore {
         }
         Some(HeldLock {
             key,
+            scope: row.scope,
             file: lock.file,
             holder: lock.holder.clone(),
         })
@@ -642,30 +660,25 @@ impl LocalCausalLockStore {
     }
 
     /// [`CausalLockStore::release`], without a boxed future.
-    pub fn release(
-        &self,
-        holder: BranchId,
-        owner: Option<&str>,
-        keys: &[Hash],
-    ) -> impl Future<Output = Result<Vec<Hash>, LockError>> + Send {
+    pub fn release<'a>(
+        &'a self,
+        owner: Option<&'a str>,
+        keys: &'a [(BranchId, FileKey)],
+        released: &'a mut Released,
+    ) -> impl Future<Output = Result<(), LockError>> + Send + 'a {
         self.metrics.timed(Operation::Release, async move {
-            let mut refused = Vec::new();
-            for key in keys {
-                let released = self.change_row(*key, |row| {
-                    let held = row
-                        .lock
-                        .as_ref()
-                        .is_some_and(|lock| held_by(&lock.holder, holder, owner));
-                    if held {
-                        row.lock = None;
-                    }
-                    held
+            for &(holder, FileKey { key, .. }) in keys {
+                let lock = self.change_row(key, |row| {
+                    row.lock
+                        .take_if(|lock| held_by(&lock.holder, holder, owner))
+                        .map(|lock| (*lock).released(row.repository))
                 });
-                if released != Some(true) {
-                    refused.push(*key);
+                match lock.flatten() {
+                    Some(lock) => released.released.push(lock),
+                    None => released.refused.push(key),
                 }
             }
-            Ok(refused)
+            Ok(())
         })
     }
 
@@ -703,14 +716,22 @@ impl LocalCausalLockStore {
         })
     }
 
-    /// [`CausalLockStore::force_release`], without a boxed future.
-    pub fn force_release(
-        &self,
-        keys: &[Hash],
-    ) -> impl Future<Output = Result<(), LockError>> + Send {
+    /// [`CausalLockStore::force_release`], without a boxed future: the owner check is made under
+    /// the item's lock.
+    pub fn force_release<'a>(
+        &'a self,
+        keys: &'a [FileKey],
+        owner: Option<&'a str>,
+        released: &'a mut Vec<ReleasedLock>,
+    ) -> impl Future<Output = Result<(), LockError>> + Send + 'a {
         self.metrics.timed(Operation::ForceRelease, async move {
-            for key in keys {
-                self.change_row(*key, |row| row.lock = None);
+            for FileKey { key, .. } in keys {
+                let lock = self.change_row(*key, |row| {
+                    row.lock
+                        .take_if(|lock| owner.is_none_or(|owner| *lock.holder.owner == *owner))
+                        .map(|lock| (*lock).released(row.repository))
+                });
+                released.extend(lock.flatten());
             }
             Ok(())
         })
@@ -952,16 +973,7 @@ impl LocalCausalLockStore {
                     } else {
                         reaped.abandoned += 1;
                     }
-                    let LockHalf { file, holder } = *lock;
-                    reaped.released.push(ReapedLock {
-                        repository: row.repository,
-                        branch: holder.branch,
-                        owner: holder.owner,
-                        file,
-                        node_id: holder.node_id,
-                        confirmed: holder.confirmed,
-                        resolved_revision: holder.resolved_revision,
-                    });
+                    reaped.released.push((*lock).released(row.repository));
                 });
             }
         }
@@ -1030,11 +1042,11 @@ impl CausalLockStore for LocalCausalLockStore {
 
     async fn release(
         &self,
-        holder: BranchId,
         owner: Option<&str>,
-        keys: &[Hash],
-    ) -> Result<Vec<Hash>, LockError> {
-        LocalCausalLockStore::release(self, holder, owner, keys).await
+        keys: &[(BranchId, FileKey)],
+        released: &mut Released,
+    ) -> Result<(), LockError> {
+        LocalCausalLockStore::release(self, owner, keys, released).await
     }
 
     async fn conclude(
@@ -1048,8 +1060,13 @@ impl CausalLockStore for LocalCausalLockStore {
         LocalCausalLockStore::conclude(self, repository, scope, holder, owner, entries).await
     }
 
-    async fn force_release(&self, keys: &[Hash]) -> Result<(), LockError> {
-        LocalCausalLockStore::force_release(self, keys).await
+    async fn force_release(
+        &self,
+        keys: &[FileKey],
+        owner: Option<&str>,
+        released: &mut Vec<ReleasedLock>,
+    ) -> Result<(), LockError> {
+        LocalCausalLockStore::force_release(self, keys, owner, released).await
     }
 
     async fn holders(&self, keys: &[Hash]) -> Result<Vec<Option<LockHolder>>, LockError> {
@@ -1198,13 +1215,13 @@ impl CausalStore {
     /// [`CausalLockStore::release`].
     pub fn release<'a>(
         &'a self,
-        holder: BranchId,
         owner: Option<&'a str>,
-        keys: &'a [Hash],
-    ) -> impl Future<Output = Result<Vec<Hash>, LockError>> + Send + 'a {
+        keys: &'a [(BranchId, FileKey)],
+        released: &'a mut Released,
+    ) -> impl Future<Output = Result<(), LockError>> + Send + 'a {
         match self {
-            Self::Local(store) => Either::Left(store.release(holder, owner, keys)),
-            Self::Plugin(store) => Either::Right(store.release(holder, owner, keys)),
+            Self::Local(store) => Either::Left(store.release(owner, keys, released)),
+            Self::Plugin(store) => Either::Right(store.release(owner, keys, released)),
         }
     }
 
@@ -1230,11 +1247,13 @@ impl CausalStore {
     /// [`CausalLockStore::force_release`].
     pub fn force_release<'a>(
         &'a self,
-        keys: &'a [Hash],
+        keys: &'a [FileKey],
+        owner: Option<&'a str>,
+        released: &'a mut Vec<ReleasedLock>,
     ) -> impl Future<Output = Result<(), LockError>> + Send + 'a {
         match self {
-            Self::Local(store) => Either::Left(store.force_release(keys)),
-            Self::Plugin(store) => Either::Right(store.force_release(keys)),
+            Self::Local(store) => Either::Left(store.force_release(keys, owner, released)),
+            Self::Plugin(store) => Either::Right(store.force_release(keys, owner, released)),
         }
     }
 

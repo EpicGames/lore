@@ -29,6 +29,7 @@ use lore_revision::link::LinkFlags;
 use lore_revision::lock::LockStore;
 use lore_revision::lock::causal::CausalLockStore;
 use lore_revision::lock::causal::Clock;
+use lore_revision::lock::causal::FileKey;
 use lore_revision::lock::causal::Kept;
 use lore_revision::lock::causal::Latest;
 use lore_revision::lock::causal::Lease;
@@ -90,6 +91,9 @@ use crate::notification::testing::MockNotificationSender;
 use crate::store::test_support::store_repository_metadata;
 use crate::store::test_support::test_store_create;
 use crate::util::shared_read::Recorder;
+
+mod service;
+mod unlocked;
 
 /// How long a test waits for the stream's next answer.
 const ANSWER_WAIT: Duration = Duration::from_secs(30);
@@ -247,6 +251,14 @@ impl Fixture {
 
     fn key(&self, file: Context) -> Hash {
         entry_key(self.repository, self.scope(), file)
+    }
+
+    /// The entry key of `file` in the fixture's scope, with the file.
+    fn file_key(&self, file: Context) -> FileKey {
+        FileKey {
+            key: self.key(file),
+            file,
+        }
     }
 
     async fn create_branch(&self, name: &str) -> BranchId {

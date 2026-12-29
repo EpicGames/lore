@@ -5,6 +5,7 @@ use std::sync::Arc;
 use lore_base::runtime::LORE_CONTEXT;
 use lore_proto::BranchDeleteRequest;
 use lore_proto::BranchDeleteResponse;
+use lore_revision::branch::BranchError;
 use lore_revision::lore::BranchId;
 use lore_revision::notification::NotificationSender;
 use lore_revision::repository::RepositoryContext;
@@ -22,6 +23,7 @@ use crate::authnz::repository_authorizer::Action;
 use crate::authnz::repository_authorizer::RepositoryAuthorizer;
 use crate::grpc::BranchWriteFollowUp;
 use crate::grpc::FilterSlowDownExt;
+use crate::grpc::causal_lock::archive::refuse_while_locked;
 use crate::grpc::check_request_cancelled;
 use crate::grpc::delete_branch_detached;
 use crate::grpc::extract_correlation_id;
@@ -33,8 +35,10 @@ use crate::grpc::require_action;
 use crate::hooks::HookContext;
 use crate::hooks::HookDispatcher;
 use crate::hooks::HookPoint;
+use crate::lock::causal::CausalStore;
 use crate::util::setup_execution;
 
+#[allow(clippy::too_many_arguments)]
 #[tracing::instrument(name = "BranchDelete::handle", skip_all)]
 pub async fn handler(
     request: Request<BranchDeleteRequest>,
@@ -42,6 +46,7 @@ pub async fn handler(
     immutable_store: Arc<dyn lore_storage::ImmutableStore>,
     mutable_store: Arc<dyn lore_storage::MutableStore>,
     notification_sender: Arc<dyn NotificationSender>,
+    causal: Option<&CausalStore>,
     hook_dispatcher: &Arc<HookDispatcher>,
     instrument_provider: &(impl InstrumentProvider + Clone + Send + 'static),
 ) -> Result<Response<BranchDeleteResponse>, Status> {
@@ -73,6 +78,7 @@ pub async fn handler(
             .branch(branch)
             .build();
 
+        refuse_while_locked(causal, repository.clone(), branch, None, refused).await?;
         hook_dispatcher
             .dispatch_pre(HookPoint::BranchDelete, &hook_ctx)
             .await
@@ -100,15 +106,19 @@ pub async fn handler(
                 info!({BRANCH_ID} = %branch, "Failed to delete branch - does not exist");
                 Ok(Response::new(BranchDeleteResponse {}))
             }
-            Err(err) if err.is_delete_protected() => {
-                info!({BRANCH_ID} = %branch, "Failed to delete branch - DeleteProtected");
-                Err(Status::failed_precondition("Branch is delete protected"))
-            }
-            Err(err) => {
-                warn!({BRANCH_ID} = %branch, error = ?err, "Failed to delete branch");
-                Err(Status::internal(err.to_string()))
-            }
+            Err(err) => Err(refused(branch, err)),
         }
     })
     .await
+}
+
+/// The status a delete of `branch` answers where its archive fails with `err`, other than for a
+/// branch that doesn't exist.
+fn refused(branch: BranchId, err: BranchError) -> Status {
+    if err.is_delete_protected() {
+        info!({BRANCH_ID} = %branch, "Failed to delete branch - DeleteProtected");
+        return Status::failed_precondition("Branch is delete protected");
+    }
+    warn!({BRANCH_ID} = %branch, error = ?err, "Failed to delete branch");
+    Status::internal(err.to_string())
 }

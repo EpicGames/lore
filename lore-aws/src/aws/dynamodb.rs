@@ -85,6 +85,7 @@ impl ServiceProtocol for DynamoProtocol {
             message: parsed.message,
             request_id,
             payload: parsed.payload,
+            resent: false,
         }
     }
 }
@@ -675,6 +676,9 @@ pub struct BatchGetItemOutput {
 pub struct UpdateItemOutput {
     pub attributes: Option<Item>,
     pub request_id: Option<ByteStr>,
+    /// Whether the client sent the write again after an attempt that got no answer, which the
+    /// table may have applied.
+    pub resent: bool,
 }
 
 /// What `DescribeTable` answers, reduced to what Lore reads.
@@ -914,10 +918,12 @@ impl DynamoClient {
             )
             .await?;
         let request_id = self.request_id(&response);
+        let resent = response.resent;
         let Some(keep) = returned else {
             return Ok(DeleteItemOutput {
                 attributes: None,
                 request_id,
+                resent,
             });
         };
 
@@ -925,6 +931,7 @@ impl DynamoClient {
             UpdateItemSeed { arena, keep }.deserialize(deserializer)
         })?;
         output.request_id = request_id;
+        output.resent = resent;
 
         Ok(output)
     }
@@ -940,6 +947,7 @@ impl DynamoClient {
             .call(Operation::UpdateItem, update_item_body(table, key, update))
             .await?;
         let request_id = self.request_id(&response);
+        let resent = response.resent;
 
         let mut output: UpdateItemOutput = parse(response.body, |deserializer, arena| {
             UpdateItemSeed {
@@ -949,6 +957,7 @@ impl DynamoClient {
             .deserialize(deserializer)
         })?;
         output.request_id = request_id;
+        output.resent = resent;
 
         Ok(output)
     }

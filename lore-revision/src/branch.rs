@@ -3421,7 +3421,7 @@ async fn restore_record(
 
 /// The name a restore of the branch `metadata` describes has recorded as the one it claims, as
 /// [`RESTORING`] holds it: a restore in progress, or one that stopped.
-pub(crate) fn restoring(metadata: &Metadata) -> Option<&str> {
+pub fn restoring(metadata: &Metadata) -> Option<&str> {
     metadata.get_string(RESTORING).ok()
 }
 
@@ -5109,10 +5109,57 @@ fn archive_loop(
     }
 }
 
+/// The name an archive's refusal of `branch`, whose metadata is `metadata`, names: its name, or its
+/// ID where it has none.
+fn refused_name(branch: BranchId, metadata: &Metadata) -> String {
+    match name(metadata).unwrap_or_default() {
+        "" => branch.to_string(),
+        named => named.to_string(),
+    }
+}
+
+/// Refuses, as [`archive_local`] does, to archive `branch` where its metadata, `metadata`, marks it
+/// protected ([`DeleteProtected`]) or records no branch point ([`DeleteDefault`]). Reads nothing:
+/// a check of two fields of the metadata the caller holds.
+pub fn refuse_unarchivable(branch: BranchId, metadata: &Metadata) -> Result<(), BranchError> {
+    if protected(metadata) {
+        return Err(BranchError::from(DeleteProtected {
+            branch: refused_name(branch, metadata),
+        }));
+    }
+    if stack(metadata).is_empty() {
+        return Err(BranchError::from(DeleteDefault {
+            branch: refused_name(branch, metadata),
+        }));
+    }
+    Ok(())
+}
+
+/// Refuses, as [`archive_local`] does, to archive `branch`, whose metadata is `metadata`, where it
+/// is the repository's default branch ([`DeleteDefault`]). Reads the repository's metadata pointer
+/// and its blob; a failed read refuses nothing, as the archive's check doesn't.
+pub async fn refuse_default(
+    repository: &Arc<RepositoryContext>,
+    branch: BranchId,
+    metadata: &Metadata,
+) -> Result<(), BranchError> {
+    if let Ok(repository_metadata) = repository::metadata_hash(repository.clone()).await
+        && let Ok(repository_metadata) =
+            repository::metadata(repository.clone(), repository_metadata).await
+        && repository_metadata.default_branch == branch
+    {
+        return Err(BranchError::from(DeleteDefault {
+            branch: refused_name(branch, metadata),
+        }));
+    }
+    Ok(())
+}
+
 /// The metadata of `branch`, as [`load_local_or_remote`] reads it, with its hash and whether the
-/// read was local, where [`archive_local`] may archive the branch. A protected branch, the default
-/// branch and one without a branch point are refused. A refusal of the read passes on; metadata
-/// that can't be read otherwise, or holds no name, fails with [`BranchNotFound`] naming the branch.
+/// read was local, where [`archive_local`] may archive the branch. A protected branch and one
+/// without a branch point are refused ([`refuse_unarchivable`]), then the default branch
+/// ([`refuse_default`]). A refusal of the read passes on; metadata that can't be read otherwise, or
+/// holds no name, fails with [`BranchNotFound`] naming the branch.
 async fn archivable_metadata(
     repository: &Arc<RepositoryContext>,
     branch: BranchId,
@@ -5135,28 +5182,9 @@ async fn archivable_metadata(
     let branch_metadata = load_metadata(repository.clone(), read)
         .await
         .map_err(unreadable)?;
-    let branch_name = name(&branch_metadata).unwrap_or_default();
-    let display = if branch_name.is_empty() {
-        branch.to_string()
-    } else {
-        branch_name.to_string()
-    };
-
-    if protected(&branch_metadata) {
-        return Err(BranchError::from(DeleteProtected { branch: display }));
-    }
-    if let Ok(repository_metadata) = repository::metadata_hash(repository.clone()).await
-        && let Ok(repository_metadata) =
-            repository::metadata(repository.clone(), repository_metadata).await
-        && repository_metadata.default_branch == branch
-    {
-        return Err(BranchError::from(DeleteDefault { branch: display }));
-    }
-    if stack(&branch_metadata).is_empty() {
-        return Err(BranchError::from(DeleteDefault { branch: display }));
-    }
-
-    if branch_name.is_empty() {
+    refuse_unarchivable(branch, &branch_metadata)?;
+    refuse_default(repository, branch, &branch_metadata).await?;
+    if name(&branch_metadata).unwrap_or_default().is_empty() {
         return Err(BranchError::from(BranchNotFound {
             branch: branch.to_string(),
         }));

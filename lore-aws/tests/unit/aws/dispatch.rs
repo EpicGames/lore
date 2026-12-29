@@ -38,6 +38,7 @@ use lore_aws::aws::item::AttributeValue;
 use lore_aws::aws::item::ByteStr;
 use lore_aws::aws::item::Item;
 use lore_aws::aws::json::ItemAttributes;
+use lore_aws::aws::operation_failure;
 use lore_aws::aws::sign::SignScratch;
 use lore_aws::aws::sign::SigningContext;
 use lore_aws::aws::sign::SigningKeyCache;
@@ -464,7 +465,7 @@ async fn a_credential_failure_never_reaches_the_network() {
         .expect_err("no credentials, no call");
 
     assert!(
-        matches!(error, AwsCallError::Credentials { .. }),
+        matches!(error, AwsCallError::Credentials { resent: false, .. }),
         "unexpected failure: {error:?}"
     );
     assert_eq!(
@@ -472,6 +473,115 @@ async fn a_credential_failure_never_reaches_the_network() {
         0,
         "an unsigned request must never be sent"
     );
+}
+
+/// A request that can't be built or signed sent nothing; after a resend, the attempt that got no
+/// answer may have applied, so the operation reports a timeout, and otherwise the build failure.
+#[test]
+fn a_build_failure_after_a_resend_is_a_timeout() {
+    let build = || AwsCallError::<DynamoErrorCode>::Transport(TransportError::Build("bad".into()));
+    assert!(matches!(
+        operation_failure(build(), 2, true),
+        AwsCallError::Timeout
+    ));
+    assert!(matches!(
+        operation_failure(build(), 2, false),
+        AwsCallError::Transport(TransportError::Build(_))
+    ));
+}
+
+/// A provider that hands out credentials once and then fails, as a provider that answered does.
+#[derive(Debug, Default)]
+struct FailsAfterFirst {
+    issued: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl ProvideCredentials for FailsAfterFirst {
+    async fn provide(&self) -> Result<Credentials, CredentialsError> {
+        if self.issued.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return Err(CredentialsError::NoProvider);
+        }
+        Ok(Credentials::new(
+            "AKIDONCE",
+            "secret-for-tests",
+            None,
+            Some(UtcDateTime::now() + SignedDuration::hours(1)),
+        ))
+    }
+
+    fn name(&self) -> &'static str {
+        "fails after first"
+    }
+}
+
+/// A request sent again after an attempt that got no answer, which the service then refuses for
+/// expired credentials that can't be refreshed, fails with the credential error marked as sent
+/// again, so the caller still learns the first attempt may have applied.
+#[tokio::test]
+async fn a_credential_failure_after_a_resend_says_the_request_was_resent() {
+    let server = StubServer::start(vec![
+        StubResponse::hangup(),
+        StubResponse::dynamo_error(400, "ExpiredTokenException"),
+    ])
+    .await;
+    let client = client_with_credentials(
+        &server,
+        Duration::from_secs(5),
+        Arc::new(FailsAfterFirst::default()),
+    );
+
+    let error = client
+        .get_item("fragments", &key(), true)
+        .await
+        .expect_err("credentials that can't be refreshed cannot succeed");
+
+    assert!(
+        matches!(
+            error,
+            AwsCallError::Credentials {
+                transient: false,
+                resent: true,
+                ..
+            }
+        ),
+        "unexpected failure: {error:?}"
+    );
+    assert_eq!(server.request_count(), 2);
+}
+
+/// A request whose answered attempt the service refuses for expired credentials that can't be
+/// refreshed fails with the credential error not marked as sent again: no attempt went unanswered.
+#[tokio::test]
+async fn a_credential_failure_after_an_answered_attempt_is_not_marked_resent() {
+    let server = StubServer::start(vec![StubResponse::dynamo_error(
+        400,
+        "ExpiredTokenException",
+    )])
+    .await;
+    let client = client_with_credentials(
+        &server,
+        Duration::from_secs(5),
+        Arc::new(FailsAfterFirst::default()),
+    );
+
+    let error = client
+        .get_item("fragments", &key(), true)
+        .await
+        .expect_err("credentials that can't be refreshed cannot succeed");
+
+    assert!(
+        matches!(
+            error,
+            AwsCallError::Credentials {
+                transient: false,
+                resent: false,
+                ..
+            }
+        ),
+        "unexpected failure: {error:?}"
+    );
+    assert_eq!(server.request_count(), 1);
 }
 
 /// The load-shedding path: a 200 that leaves keys unprocessed, read end to end.

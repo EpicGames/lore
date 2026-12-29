@@ -23,15 +23,19 @@ mod causal_lock_store_tests {
     use lore_base::runtime::LORE_CONTEXT;
     use lore_base::types::Context;
     use lore_base::types::Hash;
+    use lore_proto::lore::lock::v1::QueryRequest;
+    use lore_proto::lore::lock::v1::causal_lock_service_server::CausalLockService;
     use lore_revision::lock::causal::CausalLockStore;
     use lore_revision::lock::causal::Chain;
     use lore_revision::lock::causal::Clock;
     use lore_revision::lock::causal::Conclusion;
+    use lore_revision::lock::causal::FileKey;
     use lore_revision::lock::causal::Kept;
     use lore_revision::lock::causal::Latest;
     use lore_revision::lock::causal::Lease;
     use lore_revision::lock::causal::Move;
     use lore_revision::lock::causal::OffProtocol;
+    use lore_revision::lock::causal::Released;
     use lore_revision::lock::causal::Reservation;
     use lore_revision::lock::causal::Seed;
     use lore_revision::lock::causal::TransactionId;
@@ -43,11 +47,17 @@ mod causal_lock_store_tests {
     use lore_revision::repository::RepositoryContext;
     use lore_revision::scope;
     use lore_revision::state::allow_all_repositories;
+    use lore_server::authnz::repository_authorizer::AllowAllRepositoryAuthorizer;
+    use lore_server::grpc::causal_lock::AcquireLimits;
+    use lore_server::grpc::causal_lock::CausalLockServiceParts;
+    use lore_server::grpc::causal_lock::DEFAULT_MAX_ACQUIRE_STREAMS;
+    use lore_server::grpc::causal_lock::LoreCausalLockService;
     use lore_server::grpc::repository::v1::scope_purge::clear_entries;
     use lore_server::lock::causal::CausalStore;
     use lore_server::plugins::LockStorePluginFactory;
     use lore_server::plugins::aws::AwsLockStorePluginFactory;
     use lore_storage::test_util::retry_store_calls_once;
+    use tokio_util::task::AbortOnDropHandle;
 
     use crate::common::aws_common::CAUSAL_LOCKS_TABLE_NAME;
     use crate::common::aws_common::DYNAMODB_ENDPOINT;
@@ -358,6 +368,20 @@ mod causal_lock_store_tests {
 
     /// A server context of a repository of its own over in-memory stores.
     async fn server_repository() -> Arc<RepositoryContext> {
+        let (immutable, mutable) = in_memory_stores().await;
+        Arc::new(RepositoryContext::new_server_context(
+            immutable,
+            mutable,
+            RepositoryId::from(uuid::Uuid::new_v4()),
+            allow_all_repositories(),
+        ))
+    }
+
+    /// An in-memory immutable store, and an in-memory mutable store over it.
+    async fn in_memory_stores() -> (
+        Arc<dyn lore_storage::ImmutableStore>,
+        Arc<dyn lore_storage::MutableStore>,
+    ) {
         let immutable = lore_storage::local::immutable_store::create(
             None::<&str>,
             lore_storage::local::immutable_store::ImmutableStoreCreateOptions::none(),
@@ -373,12 +397,7 @@ mod causal_lock_store_tests {
         )
         .await
         .expect("an in-memory mutable store");
-        Arc::new(RepositoryContext::new_server_context(
-            immutable,
-            mutable,
-            RepositoryId::from(uuid::Uuid::new_v4()),
-            allow_all_repositories(),
-        ))
+        (immutable, mutable)
     }
 
     /// A purge's clear of a scope on `DynamoDB`, whose `scope` index is eventually consistent,
@@ -391,7 +410,7 @@ mod causal_lock_store_tests {
     -> Result<(), Box<dyn Error>> {
         let table = fresh_table("causal-purge").await?;
         let store = CausalStore::Plugin(Arc::new(DynamoDbCausalLockStore::new(
-            dynamodb_setup(Vec::new()).await?,
+            client().await?,
             table.as_str(),
             LEASE,
             Clock::system(),
@@ -567,6 +586,194 @@ mod causal_lock_store_tests {
         Ok(())
     }
 
+    /// A proxy in front of `DynamoDB` Local that loses the response to the first request whose
+    /// target is `target`: it forwards the request, which the table applies, and then nothing
+    /// more back on that connection, so the client's attempt times out and the store sends it
+    /// again. The proxy's endpoint, and the handle of the task that serves it, which stops the
+    /// proxy and every connection it relays when dropped.
+    async fn losing_proxy(target: &'static str) -> (String, AbortOnDropHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let armed = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let serving = lore_base::lore_spawn!(async move {
+            let mut relays = tokio::task::JoinSet::new();
+            while let Ok((client, _)) = listener.accept().await {
+                while relays.try_join_next().is_some() {}
+                lore_base::lore_spawn!(relays, relay(client, armed.clone(), target));
+            }
+        });
+        (format!("http://{address}"), AbortOnDropHandle::new(serving))
+    }
+
+    /// Relays `client`'s connection to `DynamoDB` Local, and stops relaying the table's answers
+    /// once it forwards a request naming `target` while `armed`, which it then disarms.
+    async fn relay(
+        client: tokio::net::TcpStream,
+        armed: Arc<std::sync::atomic::AtomicBool>,
+        target: &'static str,
+    ) {
+        use std::sync::atomic::Ordering;
+
+        use tokio::io::AsyncReadExt;
+        use tokio::io::AsyncWriteExt;
+
+        let Ok(table) =
+            tokio::net::TcpStream::connect(DYNAMODB_ENDPOINT.trim_start_matches("http://")).await
+        else {
+            return;
+        };
+        let (mut from_client, mut to_client) = client.into_split();
+        let (mut from_table, mut to_table) = table.into_split();
+        let lost = std::sync::atomic::AtomicBool::new(false);
+        let requests = async {
+            let mut buffer = vec![0u8; 64 * 1024];
+            while let Ok(read) = from_client.read(&mut buffer).await {
+                if read == 0 {
+                    break;
+                }
+                let request = &buffer[..read];
+                if request
+                    .windows(target.len())
+                    .any(|window| window == target.as_bytes())
+                    && armed.swap(false, Ordering::SeqCst)
+                {
+                    lost.store(true, Ordering::SeqCst);
+                }
+                if to_table.write_all(request).await.is_err() {
+                    return;
+                }
+            }
+            let _ = to_table.shutdown().await;
+        };
+        let answers = async {
+            let mut buffer = vec![0u8; 64 * 1024];
+            while let Ok(read) = from_table.read(&mut buffer).await {
+                if read == 0 {
+                    return;
+                }
+                if !lost.load(Ordering::SeqCst)
+                    && to_client.write_all(&buffer[..read]).await.is_err()
+                {
+                    return;
+                }
+            }
+        };
+        tokio::join!(requests, answers);
+    }
+
+    /// The table, a store over it, and a store over it whose client goes through a proxy that
+    /// loses the response to the first request naming `target` ([`losing_proxy`]), each attempt
+    /// timing out after a second, with the handle that keeps the proxy serving.
+    async fn losing_stores(
+        prefix: &str,
+        target: &'static str,
+    ) -> Result<
+        (
+            DynamoDbCausalLockStore,
+            DynamoDbCausalLockStore,
+            AbortOnDropHandle<()>,
+        ),
+        Box<dyn Error>,
+    > {
+        let table = fresh_table(prefix).await?;
+        let store = |dynamodb| {
+            DynamoDbCausalLockStore::new(
+                dynamodb,
+                table.as_str(),
+                LEASE,
+                Clock::system(),
+                CausalLockMetrics::new(&CausalLockInstrumentProvider),
+            )
+        };
+        let (endpoint, proxy) = losing_proxy(target).await;
+        let losing = dynamodb_client_with_unprocessed_keys_retry(
+            endpoint,
+            Vec::new(),
+            None,
+            Some(Duration::from_secs(1)),
+        )
+        .await?;
+        Ok((store(client().await?), store(losing), proxy))
+    }
+
+    /// A lock of `branch` for `owner` on a fresh file of a fresh repository and scope in `store`,
+    /// on an item that also carries a chain where `chain` is set.
+    async fn held_file(
+        store: &DynamoDbCausalLockStore,
+        branch: Context,
+        owner: &str,
+        chain: bool,
+    ) -> Result<FileKey, Box<dyn Error>> {
+        let (repository, scope, file) = (
+            RepositoryId::from(uuid::Uuid::new_v4()),
+            random_context(),
+            random_context(),
+        );
+        if chain {
+            let latest = Latest {
+                revision: Hash::from([1; 32]),
+                content: Hash::from([2; 32]),
+                deleted: None,
+                off_protocol: None,
+                kept: Kept::No,
+            };
+            let key = entry_key(repository, scope, file);
+            store
+                .set_if_absent(repository, scope, &[Seed { key, file, latest }])
+                .await?;
+        }
+        let (transaction, key) = reserve_file(store, repository, scope, branch, owner, file).await;
+        confirm_file(store, transaction, key).await;
+        Ok(FileKey { key, file })
+    }
+
+    /// A release whose write the table applies but whose response is lost, so that the store's
+    /// resend finds no lock, leaves the key neither released nor refused and fails as
+    /// unavailable, for the delete of an item that carries only the lock and for the removal of
+    /// the lock from an item that also carries a chain; the lock is gone.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_release_whose_response_is_lost_leaves_its_key_undecided()
+    -> Result<(), Box<dyn Error>> {
+        for (target, chain) in [("DeleteItem", false), ("UpdateItem", true)] {
+            let (store, losing, _proxy) = losing_stores("causal-lost-release", target).await?;
+            let branch = random_context();
+            let entry = held_file(&store, branch, "alice", chain).await?;
+            let mut released = Released::default();
+
+            let error = losing
+                .release(Some("alice"), &[(branch, entry)], &mut released)
+                .await
+                .expect_err("the release's outcome is unknown");
+
+            assert!(error.is_unavailable(), "{target}: {error:?}");
+            assert!(released.released.is_empty(), "{target}");
+            assert!(released.refused.is_empty(), "{target}");
+            assert_eq!(store.holders(&[entry.key]).await?, [None], "{target}");
+        }
+        Ok(())
+    }
+
+    /// A force-release whose delete the table applies but whose response is lost, which the
+    /// store's resend applies again to the absent item, fails as unavailable rather than ending
+    /// without the lock it released.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_force_release_whose_response_is_lost_fails_as_unavailable()
+    -> Result<(), Box<dyn Error>> {
+        let (store, losing, _proxy) = losing_stores("causal-lost-force", "DeleteItem").await?;
+        let entry = held_file(&store, random_context(), "alice", false).await?;
+        let mut released = Vec::new();
+
+        let error = losing
+            .force_release(&[entry], None, &mut released)
+            .await
+            .expect_err("the force-release's outcome is unknown");
+
+        assert!(error.is_unavailable(), "{error:?}");
+        assert!(released.is_empty());
+        assert_eq!(store.holders(&[entry.key]).await?, [None]);
+        Ok(())
+    }
+
     /// One acquisition through the causal lock service's `Acquire` stream, over a store on its
     /// own table: every entry is granted, and the confirm leaves each file locked, confirmed, by
     /// the branch under the stream's transaction.
@@ -718,5 +925,342 @@ mod causal_lock_store_tests {
                 Ok(())
             })
             .await
+    }
+
+    /// The held files `query` selects, listed through the causal lock service over `service`'s
+    /// store, sorted, with the scope each answer names.
+    async fn query_files(
+        service: &LoreCausalLockService,
+        repository: RepositoryId,
+        query: QueryRequest,
+    ) -> Result<Vec<(Context, Context)>, Box<dyn Error>> {
+        use futures::StreamExt;
+
+        let mut request = tonic::Request::new(query);
+        request.metadata_mut().insert_bin(
+            lore_transport::grpc::REPOSITORY_ID_KEY,
+            tonic::metadata::BinaryMetadataValue::from_bytes(repository.data()),
+        );
+        let mut answers = service.query(request).await?.into_inner();
+        let mut files = Vec::new();
+        while let Some(answer) = answers.next().await {
+            let answer = answer?;
+            files.push((
+                Context::from(&answer.file_id[..]),
+                Context::from(&answer.scope_id[..]),
+            ));
+        }
+        files.sort();
+        Ok(files)
+    }
+
+    /// A `DynamoDB` causal lock store over a fresh table named after `prefix`.
+    async fn fresh_store(prefix: &str) -> Result<Arc<DynamoDbCausalLockStore>, Box<dyn Error>> {
+        let table = fresh_table(prefix).await?;
+        Ok(Arc::new(DynamoDbCausalLockStore::new(
+            client().await?,
+            table.as_str(),
+            LEASE,
+            Clock::system(),
+            CausalLockMetrics::new(&CausalLockInstrumentProvider),
+        )))
+    }
+
+    /// Reserves `file` of `scope` in `repository` in `store`, for `branch` and `owner`. The
+    /// reservation's transaction and the file's entry key.
+    async fn reserve_file(
+        store: &DynamoDbCausalLockStore,
+        repository: RepositoryId,
+        scope: Context,
+        branch: Context,
+        owner: &str,
+        file: Context,
+    ) -> (TransactionId, Hash) {
+        let key = entry_key(repository, scope, file);
+        let transaction = TransactionId::now();
+        store
+            .reserve_one(
+                transaction,
+                branch,
+                &Arc::from(owner),
+                repository,
+                scope,
+                &Reservation {
+                    key,
+                    file,
+                    granted_content: None,
+                    node_id: 4,
+                    resolved_revision: Hash::from([5; 32]),
+                },
+            )
+            .await
+            .expect("the file reserves");
+        (transaction, key)
+    }
+
+    /// Confirms the reservation of `key` under `transaction` in `store`.
+    async fn confirm_file(store: &DynamoDbCausalLockStore, transaction: TransactionId, key: Hash) {
+        assert_eq!(
+            store
+                .confirm(transaction, &[(key, None)])
+                .await
+                .expect("the confirm runs"),
+            []
+        );
+    }
+
+    /// The causal lock service over `store`, in-memory immutable and mutable stores, and
+    /// `authorizer`.
+    async fn service_over(
+        store: &Arc<DynamoDbCausalLockStore>,
+        authorizer: Arc<dyn lore_server::authnz::repository_authorizer::RepositoryAuthorizer>,
+    ) -> LoreCausalLockService {
+        let (immutable_store, mutable_store) = in_memory_stores().await;
+        LoreCausalLockService::new(
+            CausalLockServiceParts {
+                immutable_store,
+                mutable_store,
+                causal: CausalStore::Plugin(store.clone()),
+                legacy: None,
+                notification: Arc::new(
+                    lore_server::notification::local::NotificationSender::default(),
+                ),
+                authorizer,
+                shutdown: Default::default(),
+            },
+            DEFAULT_MAX_ACQUIRE_STREAMS,
+            AcquireLimits::default(),
+        )
+    }
+
+    /// A `Query` naming a scope lists, through the `held` index on `DynamoDB`, the held locks of
+    /// that scope in the request's repository, each naming the scope: not another scope's, not a
+    /// reservation, and not a lock of the same scope id in another repository. A `Query` naming
+    /// nothing lists the repository's held locks.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_query_lists_one_scope_s_held_locks_through_the_held_index()
+    -> Result<(), Box<dyn Error>> {
+        let store = fresh_store("causal-query").await?;
+        let repository = RepositoryId::from(uuid::Uuid::new_v4());
+        let elsewhere = RepositoryId::from(uuid::Uuid::new_v4());
+        let [listed_scope, other_scope, branch] = std::array::from_fn(|_| random_context());
+        let lock = async |repository: RepositoryId, scope: Context, confirm: bool| {
+            let file = random_context();
+            let (transaction, key) =
+                reserve_file(&store, repository, scope, branch, "alice", file).await;
+            if confirm {
+                confirm_file(&store, transaction, key).await;
+            }
+            file
+        };
+        let mut in_scope = Vec::new();
+        for _ in 0..3 {
+            in_scope.push((lock(repository, listed_scope, true).await, listed_scope));
+        }
+        let in_other = (lock(repository, other_scope, true).await, other_scope);
+        lock(repository, listed_scope, false).await;
+        lock(elsewhere, listed_scope, true).await;
+        in_scope.sort();
+
+        let service = service_over(&store, Arc::new(AllowAllRepositoryAuthorizer)).await;
+        let by_scope = QueryRequest {
+            scope_id: listed_scope.data().to_vec().into(),
+            ..Default::default()
+        };
+        assert_eq!(query_files(&service, repository, by_scope).await?, in_scope);
+        let mut everything = in_scope.clone();
+        everything.push(in_other);
+        everything.sort();
+        assert_eq!(
+            query_files(&service, repository, QueryRequest::default()).await?,
+            everything
+        );
+        Ok(())
+    }
+
+    /// The files a force-release through `service` of `request`, in `repository`, answers
+    /// released, sorted.
+    async fn force_released_files(
+        service: &lore_server::grpc::causal_lock::LoreCausalLockService,
+        repository: RepositoryId,
+        request: lore_proto::lore::lock::v1::ForceReleaseRequest,
+    ) -> Result<Vec<Context>, Box<dyn Error>> {
+        use futures::StreamExt;
+        use lore_server::auth::jwt::AuthorizationToken;
+        use lore_server::authnz::repository_authorizer::RawToken;
+
+        let mut request = tonic::Request::new(request);
+        request.metadata_mut().insert_bin(
+            lore_transport::grpc::REPOSITORY_ID_KEY,
+            tonic::metadata::BinaryMetadataValue::from_bytes(repository.data()),
+        );
+        request.extensions_mut().insert(AuthorizationToken {
+            user_id: "admin".into(),
+            ..Default::default()
+        });
+        request
+            .extensions_mut()
+            .insert(RawToken("raw.jwt".to_string()));
+        let mut answers = service.force_release(request).await?.into_inner();
+        let mut released = Vec::new();
+        while let Some(answer) = answers.next().await {
+            released.extend(answer?.file_ids.iter().map(|file| Context::from(&file[..])));
+        }
+        released.sort();
+        Ok(released)
+    }
+
+    /// A force-release of file ids on `DynamoDB` that names a branch releases a file's lock only
+    /// while that branch holds it, one that names an owner only while it is held for that user,
+    /// and one that names both only while both hold: each lock that fails its condition stays held
+    /// and is in no answer.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_force_release_of_file_ids_releases_only_what_its_branch_and_owner_hold()
+    -> Result<(), Box<dyn Error>> {
+        use lore_proto::lore::lock::v1::ForceReleaseRequest;
+        use lore_server::authnz::global_grants_authorizer::GlobalGrantsAuthorizer;
+        use lore_server::authnz::repository_authorizer::Action;
+
+        let store = fresh_store("causal-force-files").await?;
+        let repository = RepositoryId::from(uuid::Uuid::new_v4());
+        let [scope, branch, other] = std::array::from_fn(|_| random_context());
+        let lock = async |branch: Context, owner: &str| {
+            let file = random_context();
+            let (transaction, key) =
+                reserve_file(&store, repository, scope, branch, owner, file).await;
+            confirm_file(&store, transaction, key).await;
+            (file, key)
+        };
+        let service = service_over(
+            &store,
+            Arc::new(GlobalGrantsAuthorizer::new(None, vec![Action::Admin])),
+        )
+        .await;
+        let request =
+            |files: &[Context], owner: &str, branch: Option<Context>| ForceReleaseRequest {
+                scope_id: bytes::Bytes::copy_from_slice(scope.data()),
+                file_ids: files
+                    .iter()
+                    .map(|file| bytes::Bytes::copy_from_slice(file.data()))
+                    .collect(),
+                owner: owner.into(),
+                branch: branch
+                    .map_or_default(|branch| bytes::Bytes::copy_from_slice(branch.data())),
+            };
+
+        let (mine, _) = lock(branch, "alice").await;
+        let (moved, moved_key) = lock(other, "alice").await;
+        let released = force_released_files(
+            &service,
+            repository,
+            request(&[mine, moved], "", Some(branch)),
+        )
+        .await?;
+        assert_eq!(released, [mine]);
+        assert_eq!(
+            store.holders(&[moved_key]).await?[0]
+                .as_ref()
+                .map(|holder| holder.branch),
+            Some(other)
+        );
+
+        for branch in [None, Some(branch)] {
+            let (alice, _) = lock(branch.unwrap_or(other), "alice").await;
+            let (bob, bob_key) = lock(branch.unwrap_or(other), "bob").await;
+            let released = force_released_files(
+                &service,
+                repository,
+                request(&[alice, bob], "alice", branch),
+            )
+            .await?;
+            assert_eq!(released, [alice], "{branch:?}");
+            assert_eq!(
+                store.holders(&[bob_key]).await?[0]
+                    .as_ref()
+                    .map(|holder| holder.owner.to_string())
+                    .as_deref(),
+                Some("bob"),
+                "{branch:?}"
+            );
+        }
+        Ok(())
+    }
+
+    /// An owner-wide `ForceRelease` on `DynamoDB`, whose `held` listing comes in no set order of
+    /// scope, releases every lock the user holds and none of another user's, and answers one
+    /// scope a message: the user's locks in two scopes come back as two answers, each naming its
+    /// scope, the file held in both scopes once in each.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_owner_wide_force_release_answers_one_scope_a_message() -> Result<(), Box<dyn Error>>
+    {
+        use futures::StreamExt;
+        use lore_proto::lore::lock::v1::ForceReleaseRequest;
+        use lore_server::auth::jwt::AuthorizationToken;
+        use lore_server::authnz::global_grants_authorizer::GlobalGrantsAuthorizer;
+        use lore_server::authnz::repository_authorizer::Action;
+        use lore_server::authnz::repository_authorizer::RawToken;
+
+        let store = fresh_store("causal-force").await?;
+        let repository = RepositoryId::from(uuid::Uuid::new_v4());
+        let [first, second, branch] = std::array::from_fn(|_| random_context());
+        let lock = async |scope: Context, owner: &str, file: Context| {
+            let (transaction, key) =
+                reserve_file(&store, repository, scope, branch, owner, file).await;
+            confirm_file(&store, transaction, key).await;
+            key
+        };
+        let shared_file = random_context();
+        let mut expected = Vec::new();
+        for scope in [first, second] {
+            let mut files = vec![shared_file];
+            files.extend((0..20).map(|_| random_context()));
+            for file in &files {
+                lock(scope, "alice", *file).await;
+            }
+            files.sort();
+            expected.push((scope, files));
+        }
+        expected.sort();
+        let kept = lock(first, "bob", random_context()).await;
+
+        let service = service_over(
+            &store,
+            Arc::new(GlobalGrantsAuthorizer::new(None, vec![Action::Admin])),
+        )
+        .await;
+        let mut request = tonic::Request::new(ForceReleaseRequest {
+            owner: "alice".into(),
+            ..Default::default()
+        });
+        request.metadata_mut().insert_bin(
+            lore_transport::grpc::REPOSITORY_ID_KEY,
+            tonic::metadata::BinaryMetadataValue::from_bytes(repository.data()),
+        );
+        request.extensions_mut().insert(AuthorizationToken {
+            user_id: "admin".into(),
+            ..Default::default()
+        });
+        request
+            .extensions_mut()
+            .insert(RawToken("raw.jwt".to_string()));
+        let mut answers = service.force_release(request).await?.into_inner();
+        let mut released = Vec::new();
+        while let Some(answer) = answers.next().await {
+            let answer = answer?;
+            let mut files: Vec<Context> = answer
+                .file_ids
+                .iter()
+                .map(|file| Context::from(&file[..]))
+                .collect();
+            files.sort();
+            released.push((Context::from(&answer.scope_id[..]), files));
+        }
+        released.sort();
+        assert_eq!(released, expected);
+        assert!(
+            store.holders(&[kept]).await?[0].is_some(),
+            "another user's lock stays"
+        );
+        Ok(())
     }
 }

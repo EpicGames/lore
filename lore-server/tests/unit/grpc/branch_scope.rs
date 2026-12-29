@@ -184,6 +184,7 @@ impl Fixture {
             self.immutable_store.clone(),
             self.mutable_store.clone(),
             notifications(),
+            None,
             &None,
             &Arc::new(HookDispatcher::empty()),
             &TestInstrumentProvider,

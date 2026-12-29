@@ -39,6 +39,7 @@ use crate::grpc::revision::v1::branch_list::BranchListReads;
 use crate::grpc::tower::grpc_response_trace::GrpcResponseTraceLayer;
 use crate::grpc::tower::tracing::LoreTracingLayer;
 use crate::hooks::HookDispatcher;
+use crate::lock::causal::CausalStore;
 
 // Why Tower, why?
 // Just try to make this type alias match the 'router' type in GrpcServerBuilder.
@@ -92,6 +93,7 @@ impl GrpcInternalServerBuilder<WantsComponents> {
         immutable_store: Arc<dyn ImmutableStore>,
         mutable_store: Arc<dyn MutableStore>,
         lock_store: Option<Arc<dyn LockStore>>,
+        causal: Option<CausalStore>,
         notification_sender: Arc<dyn NotificationSender>,
         hook_dispatcher: Arc<HookDispatcher>,
         registry: RepositoryRegistry,
@@ -109,6 +111,7 @@ impl GrpcInternalServerBuilder<WantsComponents> {
             immutable_store,
             mutable_store,
             lock_store,
+            causal,
             notification_sender,
             hook_dispatcher,
             registry,
@@ -125,6 +128,7 @@ pub struct WantsTlsConfig {
     immutable_store: Arc<dyn ImmutableStore>,
     mutable_store: Arc<dyn MutableStore>,
     lock_store: Option<Arc<dyn LockStore>>,
+    causal: Option<CausalStore>,
     notification_sender: Arc<dyn NotificationSender>,
     hook_dispatcher: Arc<HookDispatcher>,
     registry: RepositoryRegistry,
@@ -179,6 +183,7 @@ impl GrpcInternalServerBuilder<WantsTlsConfig> {
             immutable_store: self.0.immutable_store,
             mutable_store: self.0.mutable_store,
             lock_store: self.0.lock_store,
+            causal: self.0.causal,
             notification_sender: self.0.notification_sender,
             hook_dispatcher: self.0.hook_dispatcher,
             registry: self.0.registry,
@@ -196,6 +201,7 @@ pub struct WantsHttp2Config {
     immutable_store: Arc<dyn ImmutableStore>,
     mutable_store: Arc<dyn MutableStore>,
     lock_store: Option<Arc<dyn LockStore>>,
+    causal: Option<CausalStore>,
     notification_sender: Arc<dyn NotificationSender>,
     hook_dispatcher: Arc<HookDispatcher>,
     registry: RepositoryRegistry,
@@ -249,6 +255,7 @@ impl GrpcInternalServerBuilder<WantsHttp2Config> {
                 rpc_timeout,
                 self.0.branch_list_concurrency,
                 self.0.branch_list_reads,
+                self.0.causal,
             ),
         ));
 

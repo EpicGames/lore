@@ -316,6 +316,9 @@ pub struct ServiceError<E> {
     pub message: Option<ByteStr>,
     pub request_id: Option<ByteStr>,
     pub payload: ErrorPayload,
+    /// Whether the client sent the request again after an attempt that got no answer, which the
+    /// service may have applied.
+    pub resent: bool,
 }
 
 impl<E: ServiceErrorCode> ServiceError<E> {
@@ -446,10 +449,12 @@ pub enum AwsCallError<E> {
     Transport(TransportError),
     /// No credentials could be resolved to sign with. `transient` marks a provider that was shed or
     /// unreachable rather than one that answered, so the caller backs off instead of reporting a
-    /// failure.
+    /// failure. `resent` marks a failure to get the credentials for a request sent again after
+    /// an attempt that got no answer, which may have applied, as a service error's `resent` does.
     Credentials {
         detail: String,
         transient: bool,
+        resent: bool,
     },
     /// The operation's whole budget was spent across its attempts.
     Timeout,

@@ -62,6 +62,8 @@ rustls = { workspace = true }
 http = { workspace = true }
 # The lock store plugin's configuration, as a server reads it, for the causal lock store tests.
 toml = { workspace = true }
+# The handle that stops the causal lock store tests' proxy with the test.
+tokio-util = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 libc = { workspace = true }
