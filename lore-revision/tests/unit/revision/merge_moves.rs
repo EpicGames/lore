@@ -8,7 +8,8 @@
 //! only in case, and of a directory's move or rename only in case whose edit of a file in it
 //! conflicts, and of a directory both branches add or move alike, as the revision committed
 //! records it; `lore branch merge into` and `lore revision restore` of a move that edits the moved
-//! file; and `lore revision restore` of a deleted directory.
+//! file; `lore revision restore` of a deleted directory; and the directory above a file the current
+//! branch deleted and the merged branch edited, resolved as theirs.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -2293,9 +2294,8 @@ async fn commit_edits_at_both_ends(
 /// alone, the other conflict stays as the merge left it. At both paths, in one call or one call
 /// each, in either order, each file stays once, at its path with the merged branch's content and
 /// its own file ID. The moved file is on the current branch's node, and the merge revision's delta
-/// records its move with the edit; the other file is on a node of its own. Where the path the move
-/// replaced is resolved first, the delta records no directory as added; the other orders hold too
-/// once the directories above a resolved file keep their own flags.
+/// records its move with the edit, and no directory, which both parents hold, as added or moved,
+/// whichever path is resolved first; the other file is on a node of its own.
 #[tokio::test(flavor = "multi_thread")]
 async fn edits_at_both_ends_of_a_move_resolved_as_theirs_keep_each_file_once() {
     const CALLS: [&[&[&str]]; 5] = [
@@ -2378,13 +2378,10 @@ async fn edits_at_both_ends_of_a_move_resolved_as_theirs_keep_each_file_once() {
                     records_an_add(&entries, "Dir/b.txt"),
                     "{context}: the delta records no add of the other file: {entries:?}"
                 );
-                // Resolved first as theirs, Dir/a.txt, which the current revision lacks, is
-                // restored with the path's add, which the directories above it take: the orders
-                // resolving it first hold too once those directories keep their own flags.
                 assert!(
-                    calls[0][0] == "Dir/a.txt" || !records_a_directory_add(&entries, "Dir"),
-                    "{context}: the delta records Dir, which both parents hold, as added: \
-                     {entries:?}"
+                    !records_a_directory_placed(&entries),
+                    "{context}: the delta records a directory, which both parents hold, as added \
+                     or moved: {entries:?}"
                 );
                 let tree = working_tree(&instance.path);
                 assert_eq!(
@@ -2407,6 +2404,15 @@ async fn edits_at_both_ends_of_a_move_resolved_as_theirs_keep_each_file_once() {
 fn records_an_add(entries: &[(u16, String, u16, bool)], path: &str) -> bool {
     entries.iter().any(|(action, held, _, file)| {
         *file && held == path && *action == change::FileAction::Add as u16
+    })
+}
+
+/// Whether `entries`, a delta's ([`delta_entries`]), record any directory as added or moved.
+fn records_a_directory_placed(entries: &[(u16, String, u16, bool)]) -> bool {
+    entries.iter().any(|(action, _, _, file)| {
+        !*file
+            && (*action == change::FileAction::Add as u16
+                || *action == change::FileAction::Move as u16)
     })
 }
 
@@ -8223,6 +8229,61 @@ async fn restoring_a_deleted_directory_stages_it_as_added() {
         },
     )
     .await;
+}
+
+/// A file the current branch deleted and the merged branch edited, resolved as theirs, comes back
+/// in the merge revision as added, with the merged branch's content, and the directory above it,
+/// which both parents hold, is not recorded as added: in view, and where the view comes to leave
+/// the file out.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deleted_file_the_merged_branch_edited_resolved_as_theirs_adds_no_directory_above_it() {
+    for left_out in [false, true] {
+        run(
+            "a_deleted_file_the_merged_branch_edited_resolved_as_theirs_adds_no_directory_above_it",
+            &TREE,
+            move |instance| async move {
+                let mut instance = instance;
+                let context = format!("left out of the view: {left_out}");
+                let (theirs, _) = commit_branches(
+                    &instance,
+                    &[Edit::Write("Dir/b.txt", "feature")],
+                    &[Edit::Delete("Dir/b.txt")],
+                )
+                .await;
+                assert!(
+                    !merge_branch(&instance, "feature").await,
+                    "{context}: the merge conflicts"
+                );
+                assert!(
+                    !instance.path.join("Dir/b.txt").exists(),
+                    "{context}: the working tree holds the current branch's deletion"
+                );
+                if left_out {
+                    set_view(&mut instance, "/Dir/b.txt\n");
+                }
+
+                resolve_to(&instance, &["Dir/b.txt"], Side::Theirs).await;
+
+                let merged = commit(&instance, "Merge").await.expect("the merge commits");
+                assert_eq!(
+                    node_at(&instance, merged, "Dir/b.txt").await.address,
+                    node_at(&instance, theirs, "Dir/b.txt").await.address,
+                    "{context}"
+                );
+                let entries = delta_entries(&instance, merged).await;
+                assert!(
+                    records_an_add(&entries, "Dir/b.txt"),
+                    "{context}: the delta records no add of the file: {entries:?}"
+                );
+                assert!(
+                    !records_a_directory_add(&entries, "Dir"),
+                    "{context}: the delta records Dir, which both parents hold, as added: \
+                     {entries:?}"
+                );
+            },
+        )
+        .await;
+    }
 }
 
 /// A conflict over a file one branch moved and edited while the other edited it in place, where

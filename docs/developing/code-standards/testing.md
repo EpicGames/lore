@@ -182,6 +182,20 @@ python3 scripts/lore-crate-flags/cargo.py unit -p lore --test unit_check_sweep
 python3 dev.py clippy -p lore --test unit_check_sweep -- -D warnings --no-deps
 ```
 
+### The node ID change stress suite
+
+When a change touches a reader that falls back to the file ID to find a node's counterpart in another revision (the merge, the diff, the commit, the history weave, the delta and file history), also run the node ID change stress suite. It commits revisions whose nodes have other node IDs than in their parents, through a test point of the commit, and checks those readers against a model that never reads a node ID. Its harness is an example of `lore-revision`, run by hand: `cargo test` compiles it and runs none of it. `scripts/renumber-stress/README.md` covers its parts, modes and options.
+
+```bash
+# The node ID change stress suite: its self-checks, its matrices, its fixed seeds and a campaign,
+# after building it
+python3 scripts/renumber-stress/stress.py build
+python3 scripts/renumber-stress/stress.py self-check
+python3 scripts/renumber-stress/stress.py matrix
+python3 scripts/renumber-stress/stress.py scenarios
+python3 scripts/renumber-stress/stress.py campaign --minutes 30
+```
+
 ### Branch and scope race tests
 
 The unit tests cover specific interleavings of branch and scope operations (`create`, `rename`, `archive`, `restore`, `protect`) using `test_util::BranchStep` checkpoints. Exhaustive interleaving searches (full or preemption-bounded) live in `lore-revision/tests/race_orders/` and share models and fixtures with the unit tests in `lore-revision/tests/support/`. Because they run hundreds of thousands of orders, they are gated behind the `race-orders` feature and skipped by plain `cargo test`.
