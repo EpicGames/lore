@@ -401,13 +401,33 @@ fn validate_trace_config(settings: &Settings) -> Result<(), config::ConfigError>
     Ok(())
 }
 
-/// Checks the bounds of the `[server]` settings that their types cannot express.
+/// Checks the bounds of the `[server]` settings that their types cannot express, those of the
+/// causal lock service's `Acquire` streams among them.
 #[lore_macro::test_pub]
 fn validate_server_config(server: &ServerSettings) -> Result<(), config::ConfigError> {
     if server.storage_usage_report_interval_seconds == 0 {
         return Err(config::ConfigError::Message(
             "server.storage_usage_report_interval_seconds must be at least 1".to_string(),
         ));
+    }
+    let causal_lock = &server.grpc_public_services.causal_lock_service;
+    if causal_lock
+        .max_acquire_streams
+        .is_some_and(|streams| streams.get() > tokio::sync::Semaphore::MAX_PERMITS)
+    {
+        return Err(config::ConfigError::Message(format!(
+            "server.grpc_public_services.causal_lock_service.max_acquire_streams must be at most {}",
+            tokio::sync::Semaphore::MAX_PERMITS,
+        )));
+    }
+    let max_idle = crate::grpc::causal_lock::MAX_ACQUIRE_IDLE_TIMEOUT.as_secs();
+    if causal_lock
+        .acquire_idle_timeout_seconds
+        .is_some_and(|seconds| seconds.get() > max_idle)
+    {
+        return Err(config::ConfigError::Message(format!(
+            "server.grpc_public_services.causal_lock_service.acquire_idle_timeout_seconds must be at most {max_idle}",
+        )));
     }
     Ok(())
 }

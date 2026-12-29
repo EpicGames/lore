@@ -675,6 +675,9 @@ async fn reserve_all_leaves_its_keys_to_a_later_cancel_when_a_yields_cancel_fail
     assert!(reserved.unwrap_err().is_unavailable());
     assert!(store.held_by(newer) > 0);
     assert_eq!(transaction.held(&entries).count(), 0);
+    let unheld: Vec<(Hash, bool)> = transaction.unheld(&entries).map(|(_, key)| key).collect();
+    assert_eq!(unheld.len(), store.held_by(newer));
+    assert!(unheld.contains(&(entries[0].key, true)));
     cancel(&store, &mut transaction, &entries).await.unwrap();
     assert!(
         store
@@ -1332,7 +1335,7 @@ async fn reserve_all_holds_only_stored_keys_after_a_call_dropped_during_its_roll
     assert!(dropped.is_err(), "the call ended before it was dropped");
     assert_eq!(reserved.unwrap(), Reserved::Settled);
     let state = store.state();
-    for (key, _) in transaction.held(&entries) {
+    for (_, (key, _)) in transaction.held(&entries) {
         assert!(
             state
                 .locks

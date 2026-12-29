@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
 mod branch_scope;
+mod causal_lock;
 mod environment;
 mod forwarded_lock_service;
 mod forwarded_repository;

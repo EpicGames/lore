@@ -95,6 +95,7 @@ use crate::grpc::forwarded_requests::GrpcForwardedRequests;
 use crate::grpc::notification_service::NotificationService;
 use crate::grpc::revision::v1::branch_list::BranchListReads;
 use crate::grpc::revision::v1::service::RevisionServiceInstrumentProvider;
+use crate::grpc::server::CausalLockServiceSettings;
 use crate::hooks::HookDispatcher;
 use crate::hooks::HookRegistrationContext;
 use crate::hooks::HookRegistry;
@@ -1143,6 +1144,38 @@ async fn configure_mutable_store_via_plugin(
                 .map_err(|e| anyhow!("Failed to create mutable store plugin '{mode}': {e}"))
         }
     }
+}
+
+/// Fails where `environment`'s `causal_locks` setting sends clients to the causal lock service and
+/// the server can't serve it: `stores` hold no causal lock store, or `service` disables the
+/// service. So no server tells its clients to use a service it answers `UNIMPLEMENTED`.
+#[lore_macro::test_pub]
+fn require_causal_lock_store(
+    environment: Option<&EnvironmentConfig>,
+    stores: &LockStores,
+    service: &CausalLockServiceSettings,
+) -> Result<()> {
+    let causal_locks = environment
+        .and_then(|environment| environment.config.as_ref())
+        .and_then(|config| config.causal_locks)
+        .unwrap_or_default();
+    if !causal_locks {
+        return Ok(());
+    }
+    if stores.causal.is_none() {
+        return Err(anyhow!(
+            "[environment.config] causal_locks is on, and the [lock_store] builds no causal lock \
+             store: set lock store mode `local`, or a plugin that provides a causal lock store"
+        ));
+    }
+    if !service.enabled {
+        return Err(anyhow!(
+            "[environment.config] causal_locks is on, and \
+             [server.grpc_public_services.causal_lock_service] is disabled: enable the service, \
+             or turn causal_locks off"
+        ));
+    }
+    Ok(())
 }
 
 /// The lock stores `lock_store` names: none for mode `none` or no settings, the in-memory stores
@@ -2341,6 +2374,11 @@ async fn async_main(settings: (Settings, StringHash), config: ServerConfig) -> R
         &plugin_registry,
         settings.lock_store.as_ref(),
         &settings.plugins,
+    )?;
+    require_causal_lock_store(
+        settings.environment.as_ref(),
+        &lock_stores,
+        &settings.server.grpc_public_services.causal_lock_service,
     )?;
 
     let connection_close_timeout =

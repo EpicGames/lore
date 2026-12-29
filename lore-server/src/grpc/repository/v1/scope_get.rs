@@ -108,7 +108,7 @@ async fn live_latest_count(
     let mut keys = store
         .scope_entries(repository, scope)
         .await
-        .map_err(handle_lock_error)?;
+        .map_err(|error| handle_lock_error(&error))?;
     let mut count = 0u64;
     loop {
         if count.is_multiple_of(COUNT_BATCH) {
@@ -117,7 +117,7 @@ async fn live_latest_count(
         let Some(key) = keys.next().await else {
             return Ok(count);
         };
-        key.map_err(handle_lock_error)?;
+        key.map_err(|error| handle_lock_error(&error))?;
         count += 1;
     }
 }

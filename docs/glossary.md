@@ -159,7 +159,7 @@ See content-defined chunking.
 
 ### Chain enforcement
 
-A repository's policy for a lock request on an unmergeable file, or a conclusion of one, from a branch that's behind on it, set by the `chain-enforcement` repository metadata key to strict, the default, or advisory. Strict selects denying such a request, or one the caught-up check finds indeterminate, and refusing such a conclusion; advisory selects letting both proceed with a warning. No lock request or conclusion reads the key: `lore repository info` shows the policy the repository sets.
+A repository's policy for a lock request on an unmergeable file, or a conclusion of one, from a branch that's behind on it, set by the `chain-enforcement` repository metadata key to strict, the default, or advisory. Strict selects denying such a request, or one the caught-up check finds indeterminate, and refusing such a conclusion; advisory selects letting both proceed with a warning. The causal lock service grants such a request whatever the key says, and reports beside the grant the denial strict would give; no conclusion reads the key. `lore repository info` shows the policy the repository sets.
 
 Compare to: lock enforcement.
 
@@ -444,7 +444,7 @@ Compare to: mutable store.
 
 ### Indeterminate
 
-The caught-up check's result when its walk through a file's history runs out of budget before it can place the branch as ahead or behind. Under strict chain enforcement the lock request is denied, and an `Owner` or `Admin` can grant past it (`lore lock acquire --override-indeterminate`); under advisory chain enforcement it's granted with a warning.
+The caught-up check's result when its walk through a file's history runs out of budget, or can't read or find the history it needs, before it can place the branch as ahead or behind. Under strict chain enforcement the lock request is denied, and an `Owner` or `Admin` can grant past it (`lore lock acquire --override-indeterminate`); under advisory chain enforcement it's granted with a warning.
 
 Also see: caught up, ahead, behind.
 

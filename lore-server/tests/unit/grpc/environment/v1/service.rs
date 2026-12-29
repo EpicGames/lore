@@ -59,3 +59,28 @@ fn the_lock_batch_limit_is_advertised_and_zero_when_unset() {
         Some(0)
     );
 }
+
+#[test]
+fn causal_locks_is_advertised_as_set_and_false_when_unset() {
+    let mut environment = lore_revision::environment::EnvironmentConfig {
+        config: Some(lore_revision::environment::Config {
+            causal_locks: Some(true),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    assert_eq!(
+        environment_to_proto(&environment)
+            .config
+            .map(|config| config.causal_locks),
+        Some(true)
+    );
+
+    environment.config = Some(lore_revision::environment::Config::default());
+    assert_eq!(
+        environment_to_proto(&environment)
+            .config
+            .map(|config| config.causal_locks),
+        Some(false)
+    );
+}

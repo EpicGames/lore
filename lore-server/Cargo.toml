@@ -105,6 +105,7 @@ default = []
 test-util = [
     "dep:mockall",
     "dep:toml-1",
+    "lore-revision/test-util",
     "opentelemetry/testing",
     "opentelemetry_sdk/testing",
 ]

@@ -54,7 +54,11 @@ pub struct Open {
     #[prost(bool, tag = "3")]
     pub override_indeterminate: bool,
     /// The user the locks are held for. A user other than the caller needs
-    /// `Owner` or `Admin`. Empty takes the locks for the caller.
+    /// `Owner` or `Admin`. Empty takes the locks for the caller. At most 256
+    /// bytes, room for a user's name or id: every lock notification carries the
+    /// owner beside up to 1 MiB of resources, and the bound keeps it far below
+    /// the 4 MiB a subscriber decodes. A longer owner is refused with
+    /// `INVALID_ARGUMENT` and `ERROR_REASON_INVALID_FORMAT`, the field `owner`.
     #[prost(string, tag = "4")]
     pub owner: ::prost::alloc::string::String,
     /// The 16-byte id of another branch in the scope of `branch`. Each lock it
@@ -206,7 +210,8 @@ pub struct EntryResult {
     #[prost(bytes = "bytes", tag = "4")]
     pub scope_id: ::prost::bytes::Bytes,
     /// The 16-byte id of the branch that holds the file's lock. Set with
-    /// `CONTENTION` only.
+    /// `CONTENTION` only, and not on the entries `CONTENTION` names as carrying
+    /// no holder.
     #[prost(bytes = "bytes", tag = "5")]
     pub holder: ::prost::bytes::Bytes,
     /// The user who holds the file's lock. Set with `holder`.
@@ -597,7 +602,13 @@ pub enum Outcome {
     /// `Open.branch`.
     Granted = 0,
     /// The file's lock is held, or reserved by another transaction, by a holder
-    /// the acquisition can't take it from. `holder` and `holder_owner` name it.
+    /// the acquisition can't take it from. `holder` and `holder_owner` name it,
+    /// except after the transaction gave up, when an entry that neither another
+    /// transaction nor a lock of the original lock service on its path blocked
+    /// carries no holder: an entry still undecided, one answered
+    /// `GRANTED` before, whose result this replaces, and one sent after. An entry
+    /// answered `GRANTED` with `already_held` is among them only where the lock
+    /// it named has expired since.
     Contention = 1,
     /// The branch is behind the file's chain latest in the scope: its history of
     /// the file doesn't hold the content the chain latest records. `latest` names
@@ -767,7 +778,7 @@ pub mod causal_lock_service_client {
         ///
         /// Besides the failures every RPC has, the stream fails with:
         ///
-        /// * `INVALID_ARGUMENT` for a message out of order: an `Entry`, `EndOfEntries` or `Confirm` before `Open`, a second `Open` or `EndOfEntries`, any message after `Confirm`, or an `AcquireRequest` that sets none of them.
+        /// * `INVALID_ARGUMENT` for a message out of order: an `Entry`, `EndOfEntries` or `Confirm` before `Open`, a second `Open` or `EndOfEntries`, a message the server has already received when it takes `Confirm`, or an `AcquireRequest` that sets none of them. The server reads nothing after `Confirm`.
         /// * `NOT_FOUND` at `Open` when `Open.branch`, or a set `Open.branch_from`, names no branch.
         /// * `PERMISSION_DENIED` at `Open` when the caller can't push to `Open.branch`, or, without `Owner` or `Admin`, sets `Open.override_indeterminate` or an `Open.owner` other than the caller.
         /// * `FAILED_PRECONDITION` at `Open` with a reason of `ERROR_REASON_MOVE_SOURCE` and an `ErrorInfo` field of `branch_from` when `Open.branch_from` names `Open.branch` itself or a branch in another scope.
@@ -776,7 +787,7 @@ pub mod causal_lock_service_client {
         /// * `RESOURCE_EXHAUSTED` with a reason of `ERROR_REASON_ENTRY_CAP` when the stream would pass the number of entries the server takes in one stream: at `Open` when `Open.entry_count` is over it, before anything is reserved, and otherwise at the first `Entry` past it. The `ErrorInfo`'s `metadata["cap"]` holds the cap, in decimal. A throttle carries no such reason.
         /// * `RESOURCE_EXHAUSTED` with no reason, a throttle a client retries: at `Open`, before anything is reserved, when the server already runs as many acquisitions as it takes at once; and mid-stream, when the store keeps shedding a reservation's write after the server's retries.
         /// * `FAILED_PRECONDITION` at `Confirm` with a reason of `ERROR_REASON_BRANCH_MOVED` when the content of a file the transaction reserved or moves differs between the branch's latest revision at `Open` and its latest revision at `Confirm`. An entry answered `already_held` isn't checked.
-        /// * `DEADLINE_EXCEEDED` when the transaction can't reserve its entries within the server's reservation deadline and no entry waits on another transaction's reservation. An entry that waits on one is answered `CONTENTION` instead, naming that reservation's holder. Either way the transaction ends holding nothing.
+        /// * `DEADLINE_EXCEEDED` when the transaction can't reserve its entries within the server's reservation deadline and no entry waits on another transaction's reservation. An entry that waits on one is answered `CONTENTION` instead, naming that reservation's holder; `Outcome.CONTENTION` says which other entries are answered `CONTENTION` with no holder. Where the store failed a reservation's write in the round that gave up, the stream fails with that failure instead, `RESOURCE_EXHAUSTED` for a throttle, and answers none of the entries it was reserving. In every case the transaction ends holding nothing.
         /// * `DEADLINE_EXCEEDED` when neither side sends a message for the server's idle timeout.
         pub async fn acquire(
             &mut self,
@@ -992,7 +1003,7 @@ pub mod causal_lock_service_server {
         ///
         /// Besides the failures every RPC has, the stream fails with:
         ///
-        /// * `INVALID_ARGUMENT` for a message out of order: an `Entry`, `EndOfEntries` or `Confirm` before `Open`, a second `Open` or `EndOfEntries`, any message after `Confirm`, or an `AcquireRequest` that sets none of them.
+        /// * `INVALID_ARGUMENT` for a message out of order: an `Entry`, `EndOfEntries` or `Confirm` before `Open`, a second `Open` or `EndOfEntries`, a message the server has already received when it takes `Confirm`, or an `AcquireRequest` that sets none of them. The server reads nothing after `Confirm`.
         /// * `NOT_FOUND` at `Open` when `Open.branch`, or a set `Open.branch_from`, names no branch.
         /// * `PERMISSION_DENIED` at `Open` when the caller can't push to `Open.branch`, or, without `Owner` or `Admin`, sets `Open.override_indeterminate` or an `Open.owner` other than the caller.
         /// * `FAILED_PRECONDITION` at `Open` with a reason of `ERROR_REASON_MOVE_SOURCE` and an `ErrorInfo` field of `branch_from` when `Open.branch_from` names `Open.branch` itself or a branch in another scope.
@@ -1001,7 +1012,7 @@ pub mod causal_lock_service_server {
         /// * `RESOURCE_EXHAUSTED` with a reason of `ERROR_REASON_ENTRY_CAP` when the stream would pass the number of entries the server takes in one stream: at `Open` when `Open.entry_count` is over it, before anything is reserved, and otherwise at the first `Entry` past it. The `ErrorInfo`'s `metadata["cap"]` holds the cap, in decimal. A throttle carries no such reason.
         /// * `RESOURCE_EXHAUSTED` with no reason, a throttle a client retries: at `Open`, before anything is reserved, when the server already runs as many acquisitions as it takes at once; and mid-stream, when the store keeps shedding a reservation's write after the server's retries.
         /// * `FAILED_PRECONDITION` at `Confirm` with a reason of `ERROR_REASON_BRANCH_MOVED` when the content of a file the transaction reserved or moves differs between the branch's latest revision at `Open` and its latest revision at `Confirm`. An entry answered `already_held` isn't checked.
-        /// * `DEADLINE_EXCEEDED` when the transaction can't reserve its entries within the server's reservation deadline and no entry waits on another transaction's reservation. An entry that waits on one is answered `CONTENTION` instead, naming that reservation's holder. Either way the transaction ends holding nothing.
+        /// * `DEADLINE_EXCEEDED` when the transaction can't reserve its entries within the server's reservation deadline and no entry waits on another transaction's reservation. An entry that waits on one is answered `CONTENTION` instead, naming that reservation's holder; `Outcome.CONTENTION` says which other entries are answered `CONTENTION` with no holder. Where the store failed a reservation's write in the round that gave up, the stream fails with that failure instead, `RESOURCE_EXHAUSTED` for a throttle, and answers none of the entries it was reserving. In every case the transaction ends holding nothing.
         /// * `DEADLINE_EXCEEDED` when neither side sends a message for the server's idle timeout.
         async fn acquire(
             &self,

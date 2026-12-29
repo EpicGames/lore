@@ -1287,7 +1287,7 @@ async fn load_branch_metadata(
 
 /// Refuses a push the caller's `access` does not cover: a protected branch needs
 /// `push-protected`, any other branch `write`.
-fn check_push_access(metadata: &Metadata, access: PushAccess) -> Result<(), Status> {
+pub(crate) fn check_push_access(metadata: &Metadata, access: PushAccess) -> Result<(), Status> {
     if branch::protected(metadata) {
         if !access.push_protected {
             warn!("Branch push failed, branch is protected");
@@ -1308,7 +1308,7 @@ fn check_push_access(metadata: &Metadata, access: PushAccess) -> Result<(), Stat
 ///
 /// Not an `async fn`, which would hold a second copy of its arguments.
 #[allow(clippy::manual_async_fn)]
-fn ensure_name_maps_to_branch(
+pub(crate) fn ensure_name_maps_to_branch(
     repository: Arc<RepositoryContext>,
     branch: BranchId,
     name: &str,

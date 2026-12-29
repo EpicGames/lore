@@ -48,6 +48,7 @@ use crate::grpc::check_request_cancelled;
 use crate::grpc::forwarded_requests::CallerContext;
 use crate::grpc::forwarded_requests::ForwardedRequests;
 use crate::grpc::hook_user_agent;
+use crate::grpc::is_elevated;
 use crate::grpc::no_repository_access_status;
 use crate::grpc::require_action;
 use crate::grpc::warn_error_to_status;
@@ -98,7 +99,7 @@ pub async fn query_implementation(
     lock_store: &dyn LockStore,
 ) -> Result<Response<QueryResponse>, Status> {
     let query = lock_query_from_request(caller_context.repository_id, &request)
-        .map_err(handle_lock_error)?;
+        .map_err(|error| handle_lock_error(&error))?;
 
     let execution = setup_execution(
         module_path!(),
@@ -115,7 +116,7 @@ pub async fn query_implementation(
                     result: result.into_iter().map(Into::into).collect(),
                 })
             })
-            .map_err(handle_lock_error)
+            .map_err(|error| handle_lock_error(&error))
     })
     .await
 }
@@ -272,7 +273,7 @@ pub async fn status_implementation(
         let locks = lock_store
             .check_locks_status(caller_context.repository_id, &resources)
             .await
-            .map_err(handle_lock_error)?;
+            .map_err(|error| handle_lock_error(&error))?;
 
         Ok(Response::new(StatusResponse {
             locks: locks.into_iter().map(Into::into).collect(),
@@ -331,7 +332,7 @@ pub async fn unlock_implementation(
         let resources = lock_store
             .unlock_resources(user_id.as_str(), !elevated_caller, repository, &resources)
             .await
-            .map_err(handle_lock_error)?;
+            .map_err(|error| handle_lock_error(&error))?;
 
         // TODO: UCS-13626 move branch out of individual resources into the main message
         // All resources are on the same branch and the lock call has to be made with at least 1 resource
@@ -441,7 +442,7 @@ async fn lock_as_user(
     let locks = lock_store
         .lock_resources(owner_id, repository, &lock_resources)
         .await
-        .map_err(handle_lock_error)?;
+        .map_err(|error| handle_lock_error(&error))?;
 
     // Reported before the notification's await: a request cancelled there keeps its locks.
     if let Some(hook) = hook {
@@ -462,14 +463,14 @@ async fn lock_as_user(
 }
 
 /// The status a failed lock store call answers.
-pub(crate) fn handle_lock_error(error: LockError) -> Status {
+pub(crate) fn handle_lock_error(error: &LockError) -> Status {
     match error {
         LockError::Cancelled(_) => Status::cancelled(error.to_string()),
         LockError::LockNotFound(_) => Status::not_found(error.to_string()),
         LockError::LockNotOwned(_) => Status::failed_precondition(error.to_string()),
         LockError::SlowDown(_) => Status::resource_exhausted(error.to_string()),
         LockError::Unavailable(_) => {
-            warn_error_to_status(&error, |error| Status::unavailable(error.to_string()))
+            warn_error_to_status(error, |error| Status::unavailable(error.to_string()))
         }
         LockError::InvalidArguments(_) => Status::invalid_argument(error.to_string()),
         LockError::Internal(_) => {
@@ -538,24 +539,6 @@ impl LoreLockService {
 impl InstrumentProvider for LoreLockServiceInstrumentProvider {
     fn namespace(&self) -> &'static str {
         "urc.lock_service"
-    }
-}
-
-impl LoreLockService {
-    /// `owner` or `admin` on `repository` waives the lock-ownership check.
-    async fn is_elevated(
-        &self,
-        extensions: &tonic::Extensions,
-        repository: RepositoryId,
-    ) -> Result<bool, Status> {
-        Ok(self
-            .authorizer
-            .permits(extensions, repository, Action::Owner)
-            .await?
-            || self
-                .authorizer
-                .permits(extensions, repository, Action::Admin)
-                .await?)
     }
 }
 
@@ -654,7 +637,8 @@ impl LoreLockService {
         request: Request<UnlockRequest>,
     ) -> Result<Response<UnlockResponse>, Status> {
         let repository = get_repository(request.metadata())?;
-        let elevated_caller = self.is_elevated(request.extensions(), repository).await?;
+        let elevated_caller =
+            is_elevated(&self.authorizer, request.extensions(), repository).await?;
         if !elevated_caller
             && !self
                 .authorizer

@@ -264,7 +264,10 @@ impl<Summary: Default + Send + 'static> ChangeStream<Summary> {
     ///
     /// Either way the walk has unwound when this answers, so what it captured is released before
     /// the caller acts on the answer.
-    pub async fn any(mut self, wanted: impl Fn(&NodeChange) -> bool) -> Result<bool, StateError> {
+    pub async fn any(
+        mut self,
+        mut wanted: impl FnMut(&NodeChange) -> bool,
+    ) -> Result<bool, StateError> {
         while let Some(found) = self.next().await.map(|change| wanted(&change)) {
             if found {
                 self.abandon().await;

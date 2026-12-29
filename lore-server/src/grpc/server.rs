@@ -3,6 +3,8 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::net::SocketAddr;
+use std::num::NonZeroU32;
+use std::num::NonZeroU64;
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -14,6 +16,7 @@ use lore_base::lore_spawn_net;
 use lore_proto::AdminServiceServer;
 use lore_proto::LockServiceServer;
 use lore_proto::lore::environment::v1::environment_service_server as environment_v1_server;
+use lore_proto::lore::lock::v1::causal_lock_service_server::CausalLockServiceServer;
 use lore_proto::lore::repository::v1::repository_service_server as repository_v1_server;
 use lore_proto::lore::revision::v1::revision_service_server as revision_v1_server;
 use lore_proto::lore::storage::v1::storage_service_server as storage_service_v1_server;
@@ -42,6 +45,9 @@ use tower_http::trace::TraceLayer;
 use tracing::info;
 use tracing::warn;
 
+use super::causal_lock::AcquireLimits;
+use super::causal_lock::CausalLockServiceParts;
+use super::causal_lock::LoreCausalLockService;
 use super::lock_service::LoreLockService;
 use crate::auth::jwt::TokenVerification;
 use crate::auth::jwt_interceptor::JWTInterceptor;
@@ -178,10 +184,79 @@ pub struct GrpcPublicServicesSettings {
     #[serde(default)]
     pub lock_service: GenericServiceSettings,
     #[serde(default)]
+    pub causal_lock_service: CausalLockServiceSettings,
+    #[serde(default)]
     pub notification_service: GenericServiceSettings,
 
     /// Not a service. Configures forwarding for services that already register.
     pub forwarded_requests: Option<ForwardedRequestsSettings>,
+}
+
+/// The `causal_lock_service` block: the shared `enabled` / `general` pair, and the bounds of
+/// its `Acquire` streams.
+#[derive(Clone, Debug, Deserialize)]
+pub struct CausalLockServiceSettings {
+    #[serde(default = "enabled_by_default")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub general: ServiceSettings,
+    /// The most entries one `Acquire` stream takes. Defaults to
+    /// [`DEFAULT_MAX_ACQUIRE_ENTRIES`](crate::grpc::causal_lock::DEFAULT_MAX_ACQUIRE_ENTRIES).
+    pub max_acquire_entries: Option<NonZeroU32>,
+    /// The most `Acquire` streams the service runs at once. Defaults to
+    /// [`DEFAULT_MAX_ACQUIRE_STREAMS`](crate::grpc::causal_lock::DEFAULT_MAX_ACQUIRE_STREAMS).
+    /// At most [`tokio::sync::Semaphore::MAX_PERMITS`], since the service holds one of a
+    /// semaphore's permits for each stream.
+    pub max_acquire_streams: Option<NonZeroUsize>,
+    /// Seconds an `Acquire` stream waits for a message before it fails. Defaults to
+    /// [`DEFAULT_ACQUIRE_IDLE_TIMEOUT`](crate::grpc::causal_lock::DEFAULT_ACQUIRE_IDLE_TIMEOUT).
+    /// At most [`MAX_ACQUIRE_IDLE_TIMEOUT`](crate::grpc::causal_lock::MAX_ACQUIRE_IDLE_TIMEOUT).
+    pub acquire_idle_timeout_seconds: Option<NonZeroU64>,
+}
+
+/// Hand-written for the same reason as [`GenericServiceSettings`]'s.
+impl Default for CausalLockServiceSettings {
+    fn default() -> Self {
+        Self {
+            enabled: enabled_by_default(),
+            general: ServiceSettings::default(),
+            max_acquire_entries: None,
+            max_acquire_streams: None,
+            acquire_idle_timeout_seconds: None,
+        }
+    }
+}
+
+impl GrpcServiceSettings for CausalLockServiceSettings {
+    fn enabled(&self) -> bool {
+        self.enabled
+    }
+
+    fn general(&self) -> &ServiceSettings {
+        &self.general
+    }
+}
+
+impl CausalLockServiceSettings {
+    /// The bounds of each `Acquire` stream, each setting left unset at its default.
+    pub fn acquire_limits(&self) -> AcquireLimits {
+        let defaults = AcquireLimits::default();
+        AcquireLimits {
+            max_entries: self.max_acquire_entries.unwrap_or(defaults.max_entries),
+            idle_timeout: self
+                .acquire_idle_timeout_seconds
+                .map_or(defaults.idle_timeout, |seconds| {
+                    Duration::from_secs(seconds.get())
+                }),
+            bounds: defaults.bounds,
+        }
+    }
+
+    /// The most `Acquire` streams the service runs at once.
+    pub fn max_acquire_streams(&self) -> NonZeroUsize {
+        self.max_acquire_streams
+            .unwrap_or(crate::grpc::causal_lock::DEFAULT_MAX_ACQUIRE_STREAMS)
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -867,11 +942,27 @@ impl GrpcServerBuilder<MaybeJwtVerifier> {
             self.0.hook_dispatcher.clone(),
             self.0.forwarded_requests.clone(),
             rpc_timeout,
-            self.0.lock_stores.causal,
+            self.0.lock_stores.causal.clone(),
         );
 
         let environment_svc = LoreEnvironmentService::new(self.0.environment.clone());
         let environment_v1_svc = LoreEnvironmentV1Service::new(self.0.environment);
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let causal_lock_svc = self.0.lock_stores.causal.clone().map(|causal| {
+            LoreCausalLockService::new(
+                CausalLockServiceParts {
+                    immutable_store: self.0.immutable_store.clone(),
+                    mutable_store: self.0.mutable_store.clone(),
+                    causal,
+                    legacy: self.0.lock_stores.legacy.clone(),
+                    notification: self.0.notification_sender.clone(),
+                    authorizer: repository_authorizer.clone(),
+                    shutdown: shutdown.clone(),
+                },
+                services.causal_lock_service.max_acquire_streams(),
+                services.causal_lock_service.acquire_limits(),
+            )
+        });
         let lock_svc = self.0.lock_stores.legacy.map(|lock_store| {
             LoreLockService::new(
                 lock_store,
@@ -960,6 +1051,24 @@ impl GrpcServerBuilder<MaybeJwtVerifier> {
                 authorization_timeout,
             ));
         }
+        if let Some(causal_lock_svc) = causal_lock_svc
+            && check_enabled(&services.causal_lock_service, "causal_lock_service")
+        {
+            let mut causal_lock_service = CausalLockServiceServer::new(causal_lock_svc);
+            if let Some(size) = services
+                .causal_lock_service
+                .general
+                .max_encoding_message_size
+            {
+                causal_lock_service = causal_lock_service.max_encoding_message_size(size);
+            }
+            router = router.add_service(Self::partition_scoped(
+                causal_lock_service,
+                &jwt_interceptor,
+                &repository_authorizer,
+                authorization_timeout,
+            ));
+        }
         if let Some(notification_service) = notification_service
             && check_enabled(&services.notification_service, "notification_service")
         {
@@ -982,12 +1091,26 @@ impl GrpcServerBuilder<MaybeJwtVerifier> {
             );
         }
 
-        Ok(GrpcServerBuilder(WantsAddress { router }))
+        Ok(GrpcServerBuilder(WantsAddress {
+            router,
+            stop: shutdown,
+        }))
     }
 }
 
 pub struct WantsAddress {
     router: GrpcRouter,
+    /// The shutdown signal at which `Acquire` streams end.
+    stop: tokio_util::sync::CancellationToken,
+}
+
+/// `signal`, after which `stop` is cancelled, as the server starts to drain its connections.
+async fn and_stop(
+    stop: tokio_util::sync::CancellationToken,
+    signal: impl Future<Output = ()> + Send + 'static,
+) {
+    signal.await;
+    stop.cancel();
 }
 
 impl GrpcServerBuilder<WantsAddress> {
@@ -999,6 +1122,7 @@ impl GrpcServerBuilder<WantsAddress> {
         addr: SocketAddr,
         signal: impl Future<Output = ()> + Send + 'static,
     ) -> Result<()> {
+        let signal = and_stop(self.0.stop, signal);
         lore_spawn_net!(async move { self.0.router.serve_with_shutdown(addr, signal).await })
             .await??;
         Ok(())
@@ -1021,6 +1145,7 @@ impl GrpcServerBuilder<WantsAddress> {
         listener: std::net::TcpListener,
         signal: impl Future<Output = ()> + Send + 'static,
     ) -> Result<()> {
+        let signal = and_stop(self.0.stop, signal);
         lore_spawn_net!(async move {
             self.0
                 .router

@@ -255,7 +255,10 @@ async fn reserve_all_keeps_a_failed_key_as_its_outcome_and_reserves_the_rest() {
     assert_eq!(reserved, Reserved::Settled);
     assert_eq!(failed, [Some(false), Some(true), Some(false)]);
     assert_eq!(
-        transaction.held(&entries).collect::<Vec<_>>(),
+        transaction
+            .held(&entries)
+            .map(|(_, held)| held)
+            .collect::<Vec<_>>(),
         [(first, false), (last, false)]
     );
 }
@@ -281,7 +284,7 @@ async fn reserve_all_reserves_and_cancels_through_a_plugin_store() {
     .unwrap();
 
     assert_eq!(reserved, Reserved::Settled);
-    let held: Vec<(Hash, bool)> = transaction.held(&entries).collect();
+    let held: Vec<(Hash, bool)> = transaction.held(&entries).map(|(_, held)| held).collect();
     assert_eq!(held, keys.map(|key| (key, false)));
     let holders = store.holders(&keys).await.unwrap();
     assert!(

@@ -50,6 +50,9 @@ enabled = false
 [server.grpc_public_services.lock_service]
 enabled = false
 
+[server.grpc_public_services.causal_lock_service]
+enabled = false
+
 [server.grpc_public_services.notification_service]
 enabled = false
 

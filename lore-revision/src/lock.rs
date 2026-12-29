@@ -88,6 +88,13 @@ pub trait LockStore: Send + Sync {
         resources: &[LockResource],
     ) -> Result<Vec<LockResource>, LockError>;
 
+    /// Whether the store may hold a lock in `repository`: `false` only where it holds none. This
+    /// default answers `true` without a read, so a caller that would skip work on `false` does it
+    /// as before; a store that can tell from at most one lock read overrides it.
+    async fn holds_any(&self, _repository: RepositoryId) -> Result<bool, LockError> {
+        Ok(true)
+    }
+
     /// The most resources this store applies as one atomic operation, if it has a limit.
     ///
     /// A request larger than a `Some` limit is not applied atomically: some of its resources can

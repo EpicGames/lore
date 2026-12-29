@@ -31,6 +31,7 @@ use lore_revision::lock::causal::metrics::CausalLockInstrumentProvider;
 use lore_revision::lock::causal::metrics::CausalLockMetrics;
 use lore_revision::lore::BranchId;
 use lore_revision::lore::RepositoryId;
+use lore_server::grpc::server::CausalLockServiceSettings;
 use lore_server::lock::causal::CausalStore;
 use lore_server::lock::causal::LocalCausalLockStore;
 use lore_server::plugins::registry::*;
@@ -1455,6 +1456,90 @@ fn a_lock_store_plugin_with_a_causal_store_builds_it_as_the_plugins() {
 
     assert!(stores.legacy.is_some());
     assert!(matches!(stores.causal, Some(CausalStore::Plugin(_))));
+}
+
+/// Environment settings whose `causal_locks` is `causal_locks`.
+fn environment(causal_locks: Option<bool>) -> lore_revision::environment::EnvironmentConfig {
+    lore_revision::environment::EnvironmentConfig {
+        config: Some(lore_revision::environment::Config {
+            causal_locks,
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn causal_locks_without_a_causal_lock_store_refuses_to_start() {
+    let enabled = CausalLockServiceSettings::default();
+    let mut registry = PluginRegistry::new();
+    registry.register_lock_store_plugin(Box::new(MockLockStoreFactory::new("mock")));
+    let on = environment(Some(true));
+
+    for settings in [
+        Some(lock_store_settings("none")),
+        Some(lock_store_settings("mock")),
+        None,
+    ] {
+        let stores = lore_server::server::configure_lock_stores(
+            &registry,
+            settings.as_ref(),
+            &HashMap::new(),
+        )
+        .unwrap();
+        assert!(
+            lore_server::server::require_causal_lock_store(Some(&on), &stores, &enabled).is_err(),
+            "{:?} builds no causal lock store",
+            settings.map(|settings| settings.mode)
+        );
+        for off in [
+            None,
+            Some(environment(None)),
+            Some(environment(Some(false))),
+        ] {
+            assert!(
+                lore_server::server::require_causal_lock_store(off.as_ref(), &stores, &enabled)
+                    .is_ok()
+            );
+        }
+    }
+    let stores = lore_server::server::configure_lock_stores(
+        &registry,
+        Some(&lock_store_settings("local")),
+        &HashMap::new(),
+    )
+    .unwrap();
+    assert!(lore_server::server::require_causal_lock_store(Some(&on), &stores, &enabled).is_ok());
+}
+
+#[test]
+fn causal_locks_with_the_causal_lock_service_disabled_refuses_to_start() {
+    let stores = lore_server::server::configure_lock_stores(
+        &PluginRegistry::new(),
+        Some(&lock_store_settings("local")),
+        &HashMap::new(),
+    )
+    .unwrap();
+    let disabled = CausalLockServiceSettings {
+        enabled: false,
+        ..CausalLockServiceSettings::default()
+    };
+
+    assert!(
+        lore_server::server::require_causal_lock_store(
+            Some(&environment(Some(true))),
+            &stores,
+            &disabled
+        )
+        .is_err(),
+        "a server that disables the service doesn't tell clients to use it"
+    );
+    for off in [None, Some(environment(Some(false)))] {
+        assert!(
+            lore_server::server::require_causal_lock_store(off.as_ref(), &stores, &disabled)
+                .is_ok()
+        );
+    }
 }
 
 #[test]

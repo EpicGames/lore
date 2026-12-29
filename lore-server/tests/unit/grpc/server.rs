@@ -3,13 +3,30 @@
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod accepted_connections;
 
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use lore_revision::environment::EnvironmentConfig;
+use lore_server::auth::jwt::TokenVerification;
+use lore_server::authnz::repository_authorizer::AllowAllRepositoryAuthorizer;
+use lore_server::authnz::repository_catalog::BaselineRepositoryCatalog;
+use lore_server::authnz::repository_registry::RepositoryRegistry;
+use lore_server::grpc::causal_lock::AcquireLimits;
+use lore_server::grpc::causal_lock::DEFAULT_MAX_ACQUIRE_STREAMS;
+use lore_server::grpc::revision::v1::branch_list::BranchListReads;
+use lore_server::grpc::revision::v1::branch_list::DEFAULT_BRANCH_LIST_SHARE_WINDOW;
+use lore_server::grpc::revision::v1::service::RevisionServiceInstrumentProvider;
 use lore_server::grpc::server::*;
+use lore_server::hooks::HookDispatcher;
+use lore_server::lock::LockStores;
+use lore_server::settings::BaselineAccess;
 use tonic::transport::server::Server;
 
 /// Every service's table key paired with its settings block.
 fn all_service_blocks(
     settings: &GrpcPublicServicesSettings,
-) -> [(&'static str, &dyn GrpcServiceSettings); 8] {
+) -> [(&'static str, &dyn GrpcServiceSettings); 9] {
     [
         ("admin_service", &settings.admin_service),
         ("storage_service", &settings.storage_service),
@@ -18,8 +35,35 @@ fn all_service_blocks(
         ("environment_service", &settings.environment_service),
         ("thin_client_service", &settings.thin_client_service),
         ("lock_service", &settings.lock_service),
+        ("causal_lock_service", &settings.causal_lock_service),
         ("notification_service", &settings.notification_service),
     ]
+}
+
+/// The causal lock service's block sets each bound of its `Acquire` streams, and leaves each
+/// bound it doesn't name at its default.
+#[test]
+fn the_causal_lock_service_block_sets_the_acquire_bounds_it_names() {
+    let unset: GrpcPublicServicesSettings =
+        serde_json::from_str(r#"{"causal_lock_service": {}}"#).expect("an empty block is valid");
+    let defaults = AcquireLimits::default();
+    let limits = unset.causal_lock_service.acquire_limits();
+    assert_eq!(limits.max_entries, defaults.max_entries);
+    assert_eq!(limits.idle_timeout, defaults.idle_timeout);
+    assert_eq!(
+        unset.causal_lock_service.max_acquire_streams(),
+        DEFAULT_MAX_ACQUIRE_STREAMS
+    );
+
+    let set: GrpcPublicServicesSettings = serde_json::from_str(
+        r#"{"causal_lock_service": {"max_acquire_entries": 5, "max_acquire_streams": 3,
+            "acquire_idle_timeout_seconds": 7}}"#,
+    )
+    .expect("a block naming every bound is valid");
+    let limits = set.causal_lock_service.acquire_limits();
+    assert_eq!(limits.max_entries.get(), 5);
+    assert_eq!(limits.idle_timeout, Duration::from_secs(7));
+    assert_eq!(set.causal_lock_service.max_acquire_streams().get(), 3);
 }
 
 /// An absent block means enabled.
@@ -219,4 +263,57 @@ fn build_server_tls_config_mismatched_cert_and_key_is_rejected_by_server_builder
         err.contains("KeyMismatch") || err.contains("key"),
         "expected a key-mismatch error, got: {err}"
     );
+}
+
+/// The public gRPC server over `immutable`, `mutable` and `lock_stores`, verifying no token, with
+/// every other setting at its default.
+pub(crate) fn public_server(
+    immutable: Arc<dyn lore_storage::ImmutableStore>,
+    mutable: Arc<dyn lore_storage::MutableStore>,
+    lock_stores: LockStores,
+) -> GrpcServerBuilder<WantsAddress> {
+    let catalog = Arc::new(BaselineRepositoryCatalog::new(
+        BaselineAccess::Reachable,
+        immutable.clone(),
+        mutable.clone(),
+    ));
+    GrpcServerBuilder::new()
+        .with_environment(EnvironmentConfig::default())
+        .with_feature(
+            FeatureSettings::default(),
+            BranchListReads::new(
+                DEFAULT_BRANCH_LIST_SHARE_WINDOW,
+                &RevisionServiceInstrumentProvider,
+            )
+            .expect("the default window is below the maximum"),
+        )
+        .with_immutable_store(immutable.clone(), immutable, None)
+        .with_mutable_store(mutable)
+        .with_lock_stores(lock_stores)
+        .with_notification(
+            Arc::new(lore_server::notification::local::NotificationSender::default()),
+            None,
+        )
+        .with_hook_dispatcher(Arc::new(HookDispatcher::empty()))
+        .with_tls_config(None, None, None)
+        .expect("serves without TLS")
+        .with_admin_endpoints(HashMap::new(), vec![])
+        .with_http2_config(
+            None,
+            None,
+            GrpcTimeouts {
+                request_handler: Duration::from_secs(30),
+                authorization: Duration::from_secs(30),
+            },
+            Default::default(),
+            Default::default(),
+            None,
+        )
+        .with_token_verification(
+            TokenVerification::Ignore,
+            Arc::new(AllowAllRepositoryAuthorizer),
+            catalog,
+            RepositoryRegistry::Unregistered,
+        )
+        .expect("verifies no token")
 }

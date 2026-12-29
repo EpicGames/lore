@@ -1856,3 +1856,18 @@ fn a_lock_record_time_that_is_not_rfc3339_is_refused() {
     assert_eq!(locked_at("Sun, 22 Nov 2026 12:45:20 +0000"), None);
     assert_eq!(locked_at(""), None);
 }
+
+#[tokio::test]
+async fn whether_a_repository_may_hold_a_lock_is_answered_without_a_read() {
+    let lock_store = DynamoDbLockStore {
+        dynamodb: MockDynamoDb::default().into(),
+        table_name: Arc::from(TABLE_NAME),
+    };
+    assert!(
+        lock_store
+            .holds_any(rand::random())
+            .await
+            .expect("the store answers"),
+        "a repository may hold a lock no consistent read can rule out"
+    );
+}

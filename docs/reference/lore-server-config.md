@@ -140,6 +140,7 @@ A client connected over `lores://` refuses to connect if the server advertises a
 | `max_query_batch` | none | The most addresses a client puts in one storage query. When the immutable store has a limit, `0` or unset advertises that limit, and any other value advertises the smaller of the two. Otherwise the value is advertised as set, and a client told `0` uses its own default. |
 | `max_lock_batch` | none | The most resources a client puts in one lock, unlock or lock status request. A client splits a larger request into batches of this size. `0` or unset advertises the lock store's limit, and any other value advertises the smaller of the two. The limit is 100 for both the `local` and the `aws` lock stores. The lock service refuses a request with more resources than the limit. |
 | `compression_mode` | none | The codec the server asks clients to compress new payloads with: `NoCompression`, `Lz4` or `Zstd`. `Oodle` is advertised as `Zstd`. A client that already has a mode selected keeps it. Unset leaves the choice to the client. |
+| `causal_locks` | `false` | Whether clients take locks through `lore.lock.v1.CausalLockService` rather than `urc.lock.LockService`. A client reads it once when it connects, so set it the same on every server of a deployment, and only once every server serves the causal lock service. A server set to `true` doesn't start where its `[lock_store]` builds no causal lock store, such as mode `none` or a plugin without one, or where `[server.grpc_public_services.causal_lock_service]` sets `enabled = false`. |
 
 ```toml
 [environment.config]
@@ -258,8 +259,8 @@ Each entry must be a bare `type/subtype` drawn from the RFC 9110 token character
 ### gRPC endpoints
 
 `[server.grpc]` is the public gRPC API over HTTP/2 and TCP. It serves the admin,
-storage, revision, repository, environment, thin-client, lock, and notification
-services in normal mode. `[server.grpc_internal]` is the opt-in server-to-server
+storage, revision, repository, environment, thin-client, lock, causal lock, and
+notification services in normal mode. `[server.grpc_internal]` is the opt-in server-to-server
 endpoint. It is disabled by default and requires mutual TLS. Both tables share
 the same fields.
 
@@ -315,6 +316,7 @@ enabled. Restrict a deployment by disabling every service it must not serve:
 | `environment_service` | `urc.rpc.EnvironmentService` and `lore.environment.v1.EnvironmentService` |
 | `thin_client_service` | `lore.thin_client.v1.ThinClientService`. Every RPC it serves is a read. |
 | `lock_service` | `urc.lock.LockService`. Also requires `[lock_store]` at a mode other than `none`. |
+| `causal_lock_service` | `lore.lock.v1.CausalLockService`. Also requires a lock store with a causal lock store: `[lock_store]` mode `local`, or a plugin that provides one. See [Causal lock service](#causal-lock-service). |
 | `notification_service` | `lore.notification.NotificationService`. Registers for local notification mode, the default when `[notification]` is absent. Notification plugins provide a sender but do not register this public service. |
 
 One block gates a whole proto family. The legacy `urc.rpc` services are not
@@ -341,7 +343,8 @@ startup log.
 The startup message `Registered public gRPC services` lists the services that
 the router registered. Its `authenticated` field reports whether `[server.auth]`
 is active. The effective set can differ from the configured set because
-`lock_service` requires a store and `notification_service` requires local mode.
+`lock_service` requires a store, `causal_lock_service` requires a causal lock
+store, and `notification_service` requires local mode.
 
 For example, a read-only thin-client deployment disables every other service:
 
@@ -357,7 +360,7 @@ enabled = false
 enabled = false
 
 # ... revision_service, repository_service, environment_service,
-#     lock_service, notification_service
+#     lock_service, causal_lock_service, notification_service
 ```
 
 `lore-server/config/thin.example.toml` is a complete example. It contains the
@@ -403,6 +406,36 @@ Maintenance retains its existing 200 response without store checks. This single
 endpoint does not distinguish liveness from readiness: account for maintenance
 and store outages when choosing readiness and restart policies. A binary built
 with health-only support is required before using this configuration.
+
+#### Causal lock service
+
+The `causal_lock_service` block takes these fields beside `enabled` and `general`, of which it
+honors `general.max_encoding_message_size`:
+
+| Field | Default | Description |
+| --- | --- | --- |
+| `max_acquire_entries` | `32000` | The most entries one `Acquire` stream takes. A stream whose `Open` declares more, or that sends an entry past it, fails with `RESOURCE_EXHAUSTED` and the reason `ERROR_REASON_ENTRY_CAP`, naming the cap, and the transaction keeps nothing; a client splits its acquisition at the cap. A stream keeps about 180 bytes for each entry, and up to twice that while its lists grow. A transaction stops reserving 20 seconds after its first reservation, 10 seconds before that reservation lapses: at 32 reservations in flight and 17 milliseconds a reservation, about 38,000 entries reserve in that time, so a stream at the default cap fits. A deployment that raises the cap past that can have a full stream give up and keep nothing. |
+| `max_acquire_streams` | `64` | The most `Acquire` streams the server runs at once. A stream opened past it fails with `RESOURCE_EXHAUSTED` and no reason, a throttle a client retries, before it reserves anything; it doesn't wait. With `max_acquire_entries`, it bounds the memory the streams hold together. The server refuses to start with a value above `2305843009213693951`. |
+| `acquire_idle_timeout_seconds` | `60` | How long an `Acquire` stream waits for the client's next message, or for the client to take a result, from the later of the client's last message and the server's last result or the end of its work on the client's last message. A stream past it fails with `DEADLINE_EXCEEDED` and cancels its reservations. Set a load balancer's idle timeout in front of the server above it. The server refuses to start with a value above `3600`, one hour. |
+
+At a shutdown signal, the server stops taking connections and ends each `Acquire` stream with
+`UNAVAILABLE`, which a client can retry, where the stream waits for its client, as soon as it next
+does, or before it confirms; a stream that confirmed keeps its locks. It waits for the other streams
+in flight for up to `server.connection_close_timeout_seconds`. An `Acquire` stream still busy then
+runs until it next waits for its client or confirms; any other stream still open then is stopped.
+Before it exits, the server waits for each `Acquire` stream to cancel the reservations it didn't
+confirm and to send the notifications of the locks it confirmed. A reservation a stream fails to
+cancel lapses 30 seconds after it was written.
+
+```toml
+[environment.config]
+causal_locks = true
+
+[server.grpc_public_services.causal_lock_service]
+max_acquire_entries = 20000
+max_acquire_streams = 32
+acquire_idle_timeout_seconds = 120
+```
 
 #### Forwarded requests
 

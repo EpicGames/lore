@@ -501,6 +501,7 @@ pub async fn reserve_of_a_lock_its_branch_holds_for_its_user_writes_nothing(harn
             chain: Chain::Latest(latest(1)),
         }
     );
+    assert!(found.holder.confirmed);
     assert_eq!(
         holder(harness, &file).await,
         Some(held),

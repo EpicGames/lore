@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 use crate::authnz::repository_authorizer::Action;
 pub mod admin_service;
+pub mod causal_lock;
 pub mod environment;
 pub mod environment_service;
 pub mod forwarded_lock_service;
@@ -655,6 +656,22 @@ pub async fn repository_administration(
             RepositoryAdministration::CreatorOnly
         },
     )
+}
+
+/// Whether the caller holds `owner` or `admin` on `repository`, which waives a lock's ownership
+/// check and grants past what only those roles may override. Up to two questions of the
+/// authorizer, answered in memory where the request carries the partition-access layer's grants.
+pub async fn is_elevated(
+    authorizer: &Arc<dyn RepositoryAuthorizer>,
+    extensions: &Extensions,
+    repository: RepositoryId,
+) -> Result<bool, Status> {
+    Ok(authorizer
+        .permits(extensions, repository, Action::Owner)
+        .await?
+        || authorizer
+            .permits(extensions, repository, Action::Admin)
+            .await?)
 }
 
 /// Whether the caller may act for another user's lock in `repository`: conclude its session,

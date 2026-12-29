@@ -217,6 +217,16 @@ impl Hold {
         }
     }
 
+    /// Whether the store may hold the entry's key for the transaction although the transaction
+    /// doesn't hold it, with whether its reservation found a chain or a pending mark, as a cancel
+    /// drops it: `None` where the transaction holds the key, or the store can't.
+    fn unheld(self) -> Option<bool> {
+        match self {
+            Self::Reserved | Self::ReservedChain => None,
+            hold => hold.cancelled(),
+        }
+    }
+
     /// Whether the store may hold the entry's key for the transaction, with whether its
     /// reservation found a chain or a pending mark, as a cancel drops it: `None` where it doesn't.
     fn cancelled(self) -> Option<bool> {
@@ -288,6 +298,9 @@ pub struct Transaction {
     undecided: usize,
     delivered: Vec<u64>,
     fingerprints: RandomState,
+    /// Whether [`cancel`] dropped keys the transaction held since [`Self::take_dropped`] last
+    /// answered.
+    dropped: bool,
 }
 
 impl Transaction {
@@ -313,22 +326,64 @@ impl Transaction {
             undecided: 0,
             delivered: Vec::new(),
             fingerprints: RandomState::new(),
+            dropped: false,
         }
     }
 
-    /// The keys of `entries`, the entries of its last call of [`reserve_all`], that the
-    /// transaction holds, each with whether its reservation found a chain or a pending mark, as
-    /// [`CausalLockStore::cancel`] takes them.
+    /// Whether a cancel dropped keys the transaction held, as a yield's or a give-up's does, since
+    /// this last answered, and forgets it.
+    pub fn take_dropped(&mut self) -> bool {
+        std::mem::take(&mut self.dropped)
+    }
+
+    /// The entries of `entries`, the entries of its last call of [`reserve_all`], whose keys the
+    /// transaction holds, in the order given: each entry's index in `entries`, with its key and
+    /// whether its reservation found a chain or a pending mark, as [`CausalLockStore::cancel`]
+    /// takes them.
     ///
     /// [`CausalLockStore::cancel`]: super::CausalLockStore::cancel
     pub fn held<'a>(
         &'a self,
         entries: &'a [Reservation],
-    ) -> impl Iterator<Item = (Hash, bool)> + 'a {
+    ) -> impl Iterator<Item = (usize, (Hash, bool))> + 'a {
+        self.keys(entries, Hold::held)
+    }
+
+    /// The entries of `entries`, the entries of its last call of [`reserve_all`], whose keys the
+    /// store may hold for the transaction although the transaction doesn't hold them, in the order
+    /// given: a reservation in flight or unsettled, or one the store answered with a failure, which
+    /// may follow a write it applied. Each comes with its index in `entries`, its key and whether
+    /// its reservation found a chain or a pending mark, as [`CausalLockStore::cancel`] takes them.
+    /// With [`Self::held`], it lists every key [`cancel`] drops.
+    ///
+    /// One pass over the entries' holds, and no allocation.
+    pub fn unheld<'a>(
+        &'a self,
+        entries: &'a [Reservation],
+    ) -> impl Iterator<Item = (usize, (Hash, bool))> + 'a {
+        self.keys(entries, Hold::unheld)
+    }
+
+    /// The keys of `entries`, each with its entry's index and what `chosen` answers of what the
+    /// transaction keeps of it, where it answers anything.
+    fn keys<'a>(
+        &'a self,
+        entries: &'a [Reservation],
+        chosen: fn(Hold) -> Option<bool>,
+    ) -> impl Iterator<Item = (usize, (Hash, bool))> + 'a {
         self.holds
             .iter()
             .zip(entries)
-            .filter_map(|(hold, entry)| hold.held().map(|found| (entry.key, found)))
+            .enumerate()
+            .filter_map(move |(index, (hold, entry))| {
+                chosen(*hold).map(|found| (index, (entry.key, found)))
+            })
+    }
+
+    /// The heap bytes the transaction keeps for its entries, its lists' capacities.
+    #[cfg(feature = "test-util")]
+    pub fn entry_bytes(&self) -> usize {
+        self.holds.capacity() * size_of::<Hold>() + self.delivered.capacity() * size_of::<u64>()
     }
 
     /// Fails as invalid arguments where `entries` are fewer than the entries of the transaction's
@@ -467,27 +522,29 @@ fn fingerprint(fingerprints: &RandomState, outcome: &Result<Chain, ReservationFa
     state.finish().max(1)
 }
 
-/// Delivers `outcome` as entry `index`'s where it differs from the outcome the entry last
-/// delivered, `delivered`, by [`fingerprint`], and records it in `delivered` once `deliver` has
-/// returned.
+/// Hands `outcome` to `deliver` as entry `index`'s where it differs from the outcome the entry
+/// last delivered, `delivered`, by [`fingerprint`], and records it in `delivered` once `deliver`'s
+/// future has returned.
 ///
-/// Not an `async fn`, which would hold `fingerprints` across the delivery.
+/// Not an `async fn`, which would hold `fingerprints` and the outcome across the delivery: the
+/// outcome moves into `deliver`'s future when this is called.
 #[allow(clippy::manual_async_fn)]
 fn deliver_changed<'a, D, F>(
     deliver: &'a mut D,
     fingerprints: &RandomState,
     delivered: &'a mut u64,
     index: usize,
-    outcome: &'a Result<Chain, ReservationFailure>,
+    outcome: Result<Chain, ReservationFailure>,
 ) -> impl Future<Output = ()> + 'a
 where
-    D: FnMut(usize, &Result<Chain, ReservationFailure>) -> F,
+    D: FnMut(usize, Result<Chain, ReservationFailure>) -> F,
     F: Future<Output = ()> + 'a,
 {
-    let fingerprint = fingerprint(fingerprints, outcome);
+    let fingerprint = fingerprint(fingerprints, &outcome);
+    let delivering = (*delivered != fingerprint).then(|| deliver(index, outcome));
     async move {
-        if *delivered != fingerprint {
-            deliver(index, outcome).await;
+        if let Some(delivering) = delivering {
+            delivering.await;
             *delivered = fingerprint;
         }
     }
@@ -527,6 +584,7 @@ pub async fn cancel<S: Reserve + ?Sized>(
     if !keys.is_empty() {
         let _rollback = no_cancel();
         store.cancel(transaction.id, &keys).await?;
+        transaction.dropped = true;
     }
     transaction.holds.fill(Hold::Undecided);
     Ok(())
@@ -534,9 +592,9 @@ pub async fn cancel<S: Reserve + ?Sized>(
 
 /// Reserves `entries` for `transaction`, whose keys are in its scope of its repository, in the
 /// order given: the acquisition's file-id order, which every transaction that can overlap it
-/// shares. Calls `deliver` with each entry's index and outcome as the outcome is decided: the
-/// key's chain where it was reserved, and otherwise the confirmed lock that holds it or the
-/// store's failure. A confirmed, unexpired lock is the entry's outcome, a conflict the caller
+/// shares. Calls `deliver` with each entry's index and outcome, which it takes, as the outcome is
+/// decided: the key's chain where it was reserved, and otherwise the confirmed lock that holds it
+/// or the store's failure. A confirmed, unexpired lock is the entry's outcome, a conflict the caller
 /// decides on, and the transaction doesn't yield for it. A reservation the store still sheds once
 /// its back-off ladder runs out is the entry's [`SlowDown`](crate::errors::SlowDown) failure. An
 /// entry whose reservation fails in the store isn't held, and [`cancel`] drops its key, which the
@@ -602,7 +660,7 @@ pub fn reserve_all<'a, S, D, F>(
 ) -> impl Future<Output = Result<Reserved, LockError>> + Send + 'a
 where
     S: Reserve + ?Sized,
-    D: FnMut(usize, &Result<Chain, ReservationFailure>) -> F + Send + 'a,
+    D: FnMut(usize, Result<Chain, ReservationFailure>) -> F + Send + 'a,
     F: Future<Output = ()> + Send,
 {
     async move {
@@ -666,7 +724,7 @@ async fn end_transaction<S, D, F>(
 ) -> Result<Reserved, LockError>
 where
     S: Reserve + ?Sized,
-    D: FnMut(usize, &Result<Chain, ReservationFailure>) -> F,
+    D: FnMut(usize, Result<Chain, ReservationFailure>) -> F,
     F: Future<Output = ()>,
 {
     cancel(store, transaction, entries).await?;
@@ -681,7 +739,7 @@ where
             &transaction.fingerprints,
             &mut transaction.delivered[index],
             index,
-            &outcome,
+            outcome,
         )
         .await;
     }
@@ -729,7 +787,7 @@ fn attempt<'a, S, D, F>(
 ) -> impl Future<Output = Option<Stop>> + Send + 'a
 where
     S: Reserve + ?Sized,
-    D: FnMut(usize, &Result<Chain, ReservationFailure>) -> F + Send,
+    D: FnMut(usize, Result<Chain, ReservationFailure>) -> F + Send,
     F: Future<Output = ()> + Send,
 {
     async move {
@@ -795,15 +853,9 @@ where
                 }
             };
             conflicts.retain(|(at, _)| *at != index);
-            deliver_changed(
-                deliver,
-                fingerprints,
-                &mut delivered[index],
-                index,
-                &outcome,
-            )
-            .await;
-            holds[index] = holds[index].answered(&outcome);
+            let answered = holds[index].answered(&outcome);
+            deliver_changed(deliver, fingerprints, &mut delivered[index], index, outcome).await;
+            holds[index] = answered;
             window.pass_decided(holds);
             *undecided = window.low;
         }

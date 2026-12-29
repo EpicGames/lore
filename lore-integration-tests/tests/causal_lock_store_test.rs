@@ -566,4 +566,157 @@ mod causal_lock_store_tests {
         assert!(error.is_unavailable(), "found {error:?}");
         Ok(())
     }
+
+    /// One acquisition through the causal lock service's `Acquire` stream, over a store on its
+    /// own table: every entry is granted, and the confirm leaves each file locked, confirmed, by
+    /// the branch under the stream's transaction.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_acquisition_through_the_service_confirms_its_locks_on_the_table()
+    -> Result<(), Box<dyn Error>> {
+        use futures::StreamExt;
+        use lore_proto::lore::lock::v1 as lock_v1;
+        use lore_proto::lore::lock::v1::acquire_request::Msg;
+        use lore_proto::lore::lock::v1::acquire_response::Msg as Answer;
+        use lore_revision::branch;
+        use lore_revision::node::ROOT_NODE;
+        use lore_revision::state::State;
+        use lore_revision::test_util::in_memory;
+        use lore_server::grpc::causal_lock::AcquireLimits;
+        use lore_server::grpc::causal_lock::CausalLockServiceParts;
+        use lore_server::grpc::causal_lock::LoreCausalLockService;
+
+        dynamodb_setup(Vec::new()).await?;
+        let table = fresh_table("causal-acquire").await?;
+        let store = AwsLockStorePluginFactory
+            .create_causal(&plugin_config(&table))?
+            .expect("a causal table builds a causal store");
+        let execution =
+            lore_server::util::setup_execution("test", String::default(), String::default());
+        LORE_CONTEXT
+            .scope(execution, async move {
+                let immutable = lore_storage::local::immutable_store::create(
+                    None::<&str>,
+                    lore_storage::local::immutable_store::ImmutableStoreCreateOptions::none(),
+                    false,
+                    lore_storage::local::immutable_store::ImmutableStoreSettings::default(),
+                )
+                .await?;
+                let mutable: Arc<dyn lore_storage::MutableStore> =
+                    lore_storage::local::mutable_store::create(
+                        None::<&str>,
+                        lore_storage::MutableStoreSettings::default(),
+                        immutable.clone(),
+                    )
+                    .await?;
+                let repository = RepositoryId::from(uuid::Uuid::now_v7());
+                let context = Arc::new(RepositoryContext::new_server_context(
+                    immutable.clone(),
+                    mutable.clone(),
+                    repository,
+                    allow_all_repositories(),
+                ));
+                let mut metadata = lore_revision::metadata::Metadata::new();
+                metadata
+                    .set_string(lore_revision::metadata::repository::UNMERGEABLE, "bin")
+                    .expect("the extension list sets");
+                let metadata = metadata.serialize(context.clone()).await?;
+                lore_revision::repository::metadata_store_hash(context.clone(), metadata).await?;
+                let holder = Context::from(uuid::Uuid::now_v7());
+                branch::create(
+                    context.clone(),
+                    &lore_server::grpc::get_write_token(),
+                    holder,
+                    "main",
+                    branch::default_category(),
+                    "creator",
+                    1,
+                    vec![],
+                    false,
+                    false,
+                )
+                .await?;
+                let writer = in_memory::repository_in(immutable.clone(), mutable.clone(), repository);
+                let state = State::new();
+                let mut nodes = Vec::new();
+                for index in 0..3 {
+                    let name = format!("f{index}.bin");
+                    let file = in_memory::file(&name);
+                    let node = in_memory::add(&state, writer.clone(), ROOT_NODE, file, &name).await;
+                    nodes.push((file.address.context, node));
+                }
+                let revision = in_memory::commit(&writer, &state, Hash::default(), holder).await;
+                let scope = scope::default_scope_id(repository);
+                nodes.sort_by_key(|(file, _)| *file);
+
+                let service = LoreCausalLockService::new(
+                    CausalLockServiceParts {
+                        immutable_store: immutable,
+                        mutable_store: mutable,
+                        causal: CausalStore::Plugin(store.clone()),
+                        legacy: None,
+                        notification: Arc::new(
+                            lore_server::notification::local::NotificationSender::default(),
+                        ),
+                        authorizer: Arc::new(
+                            lore_server::authnz::repository_authorizer::AllowAllRepositoryAuthorizer,
+                        ),
+                        shutdown: Default::default(),
+                    },
+                    std::num::NonZeroUsize::new(4).expect("nonzero"),
+                    AcquireLimits::default(),
+                );
+                let send = |msg| Ok(lock_v1::AcquireRequest { msg: Some(msg) });
+                let mut requests = vec![send(Msg::Open(lock_v1::Open {
+                    branch: bytes::Bytes::copy_from_slice(holder.data()),
+                    revision: bytes::Bytes::copy_from_slice(revision.data()),
+                    ..Default::default()
+                }))];
+                requests.extend(nodes.iter().map(|(file, node)| {
+                    send(Msg::Entry(lock_v1::Entry {
+                        file_id: bytes::Bytes::copy_from_slice(file.data()),
+                        node_id: *node,
+                    }))
+                }));
+                requests.push(send(Msg::Confirm(lock_v1::Confirm {})));
+                let mut request = tonic::Request::new(futures::stream::iter(requests));
+                request.metadata_mut().insert_bin(
+                    lore_transport::grpc::REPOSITORY_ID_KEY,
+                    tonic::metadata::BinaryMetadataValue::from_bytes(repository.data()),
+                );
+                let mut responses = service.acquire_from(request).await?.into_inner();
+                let mut transaction = Vec::new();
+                let mut granted = 0;
+                let mut not_taken = Vec::new();
+                let confirmed = loop {
+                    match responses.next().await.expect("the stream answers")?.msg {
+                        Some(Answer::Opened(opened)) => transaction = opened.transaction_id.to_vec(),
+                        Some(Answer::Result(result)) => {
+                            assert!(not_taken.is_empty(), "no result follows a NotTaken batch");
+                            assert_eq!(result.outcome(), lock_v1::Outcome::Granted);
+                            granted += 1;
+                        }
+                        Some(Answer::NotTaken(batch)) => not_taken.push(batch),
+                        Some(Answer::Confirmed(confirmed)) => break confirmed,
+                        None => panic!("an answer names a message"),
+                    }
+                };
+                assert_eq!(granted, 3);
+                assert_eq!(confirmed.granted, 3);
+                assert_eq!(confirmed.not_confirmed_count, 0);
+                assert_eq!(confirmed.not_moved_count, 0);
+                assert!(not_taken.is_empty(), "no empty batch is sent");
+                let keys: Vec<Hash> = nodes
+                    .iter()
+                    .map(|(file, _)| entry_key(repository, scope, *file))
+                    .collect();
+                for lock in store.holders(&keys).await? {
+                    let lock = lock.expect("each file is locked");
+                    assert!(lock.confirmed);
+                    assert_eq!(lock.branch, holder);
+                    assert_eq!(lock.transaction.as_bytes()[..], transaction[..]);
+                }
+                Ok(())
+            })
+            .await
+    }
 }

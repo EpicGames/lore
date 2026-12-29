@@ -4,7 +4,6 @@
 //! server's end of a connection among the descriptors of the process, which `/dev/fd` lists in full
 //! on Linux and macOS.
 
-use std::collections::HashMap;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::os::fd::FromRawFd;
@@ -13,22 +12,15 @@ use std::os::fd::RawFd;
 use std::sync::Arc;
 use std::time::Duration;
 
-use lore_revision::environment::EnvironmentConfig;
-use lore_server::auth::jwt::TokenVerification;
 use lore_server::authnz::repository_authorizer::AllowAllRepositoryAuthorizer;
-use lore_server::authnz::repository_catalog::BaselineRepositoryCatalog;
 use lore_server::authnz::repository_registry::RepositoryRegistry;
 use lore_server::grpc::GrpcInternalServerBuilder;
 use lore_server::grpc::revision::v1::branch_list::BranchListReads;
 use lore_server::grpc::revision::v1::branch_list::DEFAULT_BRANCH_LIST_CONCURRENCY;
 use lore_server::grpc::revision::v1::branch_list::DEFAULT_BRANCH_LIST_SHARE_WINDOW;
 use lore_server::grpc::revision::v1::service::RevisionServiceInstrumentProvider;
-use lore_server::grpc::server::FeatureSettings;
-use lore_server::grpc::server::GrpcServerBuilder;
-use lore_server::grpc::server::GrpcTimeouts;
 use lore_server::hooks::HookDispatcher;
 use lore_server::lock::LockStores;
-use lore_server::settings::BaselineAccess;
 use tokio::sync::oneshot;
 
 use crate::store::test_support::test_store_create;
@@ -38,50 +30,7 @@ use crate::store::test_support::test_store_create;
 #[tokio::test]
 async fn the_server_sets_nodelay_on_a_connection_from_a_bound_listener() {
     let (immutable, mutable, _) = test_store_create().await.expect("creates the stores");
-    let catalog = Arc::new(BaselineRepositoryCatalog::new(
-        BaselineAccess::Reachable,
-        immutable.clone(),
-        mutable.clone(),
-    ));
-    let server = GrpcServerBuilder::new()
-        .with_environment(EnvironmentConfig::default())
-        .with_feature(
-            FeatureSettings::default(),
-            BranchListReads::new(
-                DEFAULT_BRANCH_LIST_SHARE_WINDOW,
-                &RevisionServiceInstrumentProvider,
-            )
-            .expect("the default window is below the maximum"),
-        )
-        .with_immutable_store(immutable.clone(), immutable, None)
-        .with_mutable_store(mutable)
-        .with_lock_stores(LockStores::default())
-        .with_notification(
-            Arc::new(lore_server::notification::local::NotificationSender::default()),
-            None,
-        )
-        .with_hook_dispatcher(Arc::new(HookDispatcher::empty()))
-        .with_tls_config(None, None, None)
-        .expect("serves without TLS")
-        .with_admin_endpoints(HashMap::new(), vec![])
-        .with_http2_config(
-            None,
-            None,
-            GrpcTimeouts {
-                request_handler: Duration::from_secs(30),
-                authorization: Duration::from_secs(30),
-            },
-            Default::default(),
-            Default::default(),
-            None,
-        )
-        .with_token_verification(
-            TokenVerification::Ignore,
-            Arc::new(AllowAllRepositoryAuthorizer),
-            catalog,
-            RepositoryRegistry::Unregistered,
-        )
-        .expect("verifies no token");
+    let server = super::public_server(immutable, mutable, LockStores::default());
 
     assert!(
         accepted_connection_nodelay(|listener, stopped| server.serve_with_listener(

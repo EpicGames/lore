@@ -424,7 +424,7 @@ pub(crate) async fn in_tree(
 
 /// Whether `err` says the store no longer holds what was read, as for revision data obliterated by
 /// its address, rather than that the read failed.
-pub(crate) fn is_gone(err: &StateError) -> bool {
+pub fn is_gone(err: &StateError) -> bool {
     err.is_not_found()
         || err.is_address_not_found()
         || err.is_payload_not_found()

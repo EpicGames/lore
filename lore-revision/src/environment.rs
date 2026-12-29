@@ -22,4 +22,7 @@ pub struct Config {
     pub max_query_batch: Option<usize>,
     pub compression_mode: Option<CompressionMode>,
     pub max_lock_batch: Option<usize>,
+    /// Whether the server tells clients to take locks through `lore.lock.v1.CausalLockService`.
+    /// Unset reads as false.
+    pub causal_locks: Option<bool>,
 }

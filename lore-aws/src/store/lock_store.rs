@@ -66,6 +66,12 @@ pub const REPO_BRANCH_GSI: &str = "repo-branch";
 pub const REPO_BRANCH_KEY: &str = "repositoryBranch";
 pub const REPO_KEY: &str = "repository";
 
+/// The original lock service's store, in one `DynamoDB` table keyed by a path's hash and the
+/// repository and branch.
+///
+/// It keeps [`LockStore::holds_any`]'s default, which answers that a repository may hold a lock:
+/// the table's key can't be listed by repository, and the `repo-branch` index that can trails
+/// the table, so a lock just taken could be missed where a lookup by path hash finds it.
 #[lore_macro::test_pub]
 pub struct DynamoDbLockStore {
     dynamodb: DynamoDb,

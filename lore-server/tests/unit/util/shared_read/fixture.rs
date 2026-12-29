@@ -3,6 +3,8 @@
 //! The instrument recorder of `shared_read`'s tests, which the tests of other modules use too, in a
 //! module of its own so a unit test binary that doesn't hold `util`'s tests declares it alone.
 
+#![allow(dead_code)]
+
 use lore_telemetry::InstrumentProvider;
 use opentelemetry::metrics::Meter;
 use opentelemetry::metrics::MeterProvider;
@@ -46,13 +48,7 @@ impl Recorder {
             .collected(name, |data| match data {
                 AggregatedMetrics::U64(MetricData::Sum(sum)) => sum
                     .data_points()
-                    .map(|point| {
-                        let label = point
-                            .attributes()
-                            .find(|attribute| attribute.key.as_str() == key)
-                            .map_or_else(String::new, |attribute| attribute.value.to_string());
-                        (label, point.value())
-                    })
+                    .map(|point| (label(point.attributes(), key), point.value()))
                     .collect::<Vec<_>>(),
                 other => panic!("{name} is not a u64 sum: {other:?}"),
             })
@@ -110,6 +106,22 @@ impl Recorder {
         })
     }
 
+    /// The number of values the u64 histogram `name` recorded, by its `key` label, sorted, and
+    /// none where nothing was recorded.
+    pub(crate) fn length_count_by(&self, name: &str, key: &str) -> Vec<(String, u64)> {
+        let mut points = self
+            .collected(name, |data| match data {
+                AggregatedMetrics::U64(MetricData::Histogram(histogram)) => histogram
+                    .data_points()
+                    .map(|point| (label(point.attributes(), key), point.count()))
+                    .collect::<Vec<_>>(),
+                other => panic!("{name} is not a u64 histogram: {other:?}"),
+            })
+            .unwrap_or_default();
+        points.sort();
+        points
+    }
+
     fn collect<T>(&self, name: &str, read: impl FnOnce(&AggregatedMetrics) -> T) -> T {
         self.collected(name, read)
             .unwrap_or_else(|| panic!("no {name} metric was exported"))
@@ -129,4 +141,14 @@ impl Recorder {
             .find(|metric| metric.name() == name)?;
         Some(read(metric.data()))
     }
+}
+
+/// The value of the attribute `key` among `attributes`, empty where none is `key`.
+fn label<'a>(
+    mut attributes: impl Iterator<Item = &'a opentelemetry::KeyValue>,
+    key: &str,
+) -> String {
+    attributes
+        .find(|attribute| attribute.key.as_str() == key)
+        .map_or_else(String::new, |attribute| attribute.value.to_string())
 }

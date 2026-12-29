@@ -2,4 +2,4 @@
 // SPDX-License-Identifier: MIT
 
 mod access_token;
-mod v1;
+pub(super) mod v1;

@@ -14,6 +14,7 @@ use lore_revision::lock::LockStore;
 use lore_revision::lore::BranchId;
 use lore_revision::lore::RepositoryId;
 use lore_revision::util;
+use smallvec::SmallVec;
 
 #[derive(Eq, Hash, PartialEq)]
 pub struct LockKey {
@@ -25,6 +26,63 @@ pub struct LockKey {
 #[derive(Default)]
 pub struct LocalLockStore {
     storage: DashMap<LockKey, LockData>,
+    /// The branches that hold a lock on each path hash of each repository, so that a query by
+    /// path hash reads only the locks on that path. A lock and unlock update it while they hold
+    /// the lock's entry in `storage`, so it changes in the order the locks do.
+    branches_by_path: DashMap<(RepositoryId, Hash), SmallVec<[BranchId; 1]>>,
+    /// How many locks each repository holds, kept with `branches_by_path`, so that whether a
+    /// repository holds any is one read.
+    locks_by_repository: DashMap<RepositoryId, usize>,
+}
+
+impl LocalLockStore {
+    /// Records that `branch` holds the lock on the path hash `hash` of `repository`.
+    fn index(&self, repository: RepositoryId, hash: Hash, branch: BranchId) {
+        // `DashMap::entry` is safe here as it is not held across any awaits and no other locks are acquired while held
+        #[allow(clippy::disallowed_methods)]
+        self.branches_by_path
+            .entry((repository, hash))
+            .or_default()
+            .push(branch);
+        // `DashMap::entry` is safe here as it is not held across any awaits and no other locks are acquired while held
+        #[allow(clippy::disallowed_methods)]
+        {
+            *self.locks_by_repository.entry(repository).or_default() += 1;
+        }
+    }
+
+    /// Records that `branch` no longer holds the lock on the path hash `hash` of `repository`.
+    fn unindex(&self, repository: RepositoryId, hash: Hash, branch: BranchId) {
+        // `DashMap::entry` is safe here as it is not held across any awaits and no other locks are acquired while held
+        #[allow(clippy::disallowed_methods)]
+        let removed = match self.branches_by_path.entry((repository, hash)) {
+            Entry::Occupied(mut entry) => {
+                let held = entry.get().len();
+                entry.get_mut().retain(|held| *held != branch);
+                let removed = held - entry.get().len();
+                if entry.get().is_empty() {
+                    entry.remove();
+                }
+                removed
+            }
+            Entry::Vacant(_) => 0,
+        };
+        if removed > 0 {
+            self.forget_locks(repository, removed);
+        }
+    }
+
+    /// Records that `repository` holds `count` fewer locks.
+    fn forget_locks(&self, repository: RepositoryId, count: usize) {
+        // `DashMap::entry` is safe here as it is not held across any awaits and no other locks are acquired while held
+        #[allow(clippy::disallowed_methods)]
+        if let Entry::Occupied(mut entry) = self.locks_by_repository.entry(repository) {
+            *entry.get_mut() = entry.get().saturating_sub(count);
+            if *entry.get() == 0 {
+                entry.remove();
+            }
+        }
+    }
 }
 
 #[lore_macro::async_trait_impl]
@@ -50,10 +108,14 @@ impl LockStore for LocalLockStore {
                 owner: owner_id.to_string(),
                 locked_at: timestamp,
             };
-            // `DashMap::entry` is safe here as it is not held across any awaits and no other locks are acquired while held
+            // `DashMap::entry` is safe here as it is not held across any awaits, and the only lock
+            // taken while it is held is the index's, always after the storage's
             #[allow(clippy::disallowed_methods)]
             match self.storage.entry(key) {
-                Entry::Vacant(entry) => entry.insert(lock.clone()),
+                Entry::Vacant(entry) => {
+                    let _locked = entry.insert(lock.clone());
+                    self.index(repository, resource.hash, resource.branch);
+                }
                 Entry::Occupied(entry) => {
                     if entry.get().owner == lock.owner {
                         continue;
@@ -129,6 +191,22 @@ impl LockStore for LocalLockStore {
                     }
                 }
             }
+            LockQuery::HashRepository(resource, repository) => {
+                let branches = self
+                    .branches_by_path
+                    .get(&(repository, resource))
+                    .map_or_else(SmallVec::new, |branches| branches.clone());
+                for branch in branches {
+                    let key = LockKey {
+                        hash: resource,
+                        repository,
+                        branch,
+                    };
+                    if let Some(lock) = self.storage.get(&key) {
+                        locks.push(lock.value().clone());
+                    }
+                }
+            }
             LockQuery::HashRepositoryBranch(resource, repository, branch) => {
                 let key = LockKey {
                     hash: resource,
@@ -149,6 +227,10 @@ impl LockStore for LocalLockStore {
         }
 
         Ok(locks)
+    }
+
+    async fn holds_any(&self, repository: RepositoryId) -> Result<bool, LockError> {
+        Ok(self.locks_by_repository.contains_key(&repository))
     }
 
     async fn check_locks_status(
@@ -187,7 +269,8 @@ impl LockStore for LocalLockStore {
                 hash: resource.hash,
             };
 
-            // `DashMap::entry` is safe here as it is not held across any awaits and no other locks are acquired while held
+            // `DashMap::entry` is safe here as it is not held across any awaits, and the only lock
+            // taken while it is held is the index's, always after the storage's
             #[allow(clippy::disallowed_methods)]
             match self.storage.entry(key) {
                 Entry::Vacant(_) => {
@@ -197,6 +280,7 @@ impl LockStore for LocalLockStore {
                     if validate_user && entry.get().owner != *owner_id {
                         return Err(LockNotOwned.into());
                     }
+                    self.unindex(repository, resource.hash, resource.branch);
                     entry.remove();
                 }
             }

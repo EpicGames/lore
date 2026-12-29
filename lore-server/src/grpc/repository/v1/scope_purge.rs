@@ -458,12 +458,12 @@ async fn clear_listed(
     let mut keys = store
         .scope_entries(repository.id, scope)
         .await
-        .map_err(handle_lock_error)?;
+        .map_err(|error| handle_lock_error(&error))?;
     loop {
         let Some(key) = keys.next().await else {
             break;
         };
-        batch.push(key.map_err(handle_lock_error)?);
+        batch.push(key.map_err(|error| handle_lock_error(&error))?);
         if batch.len() == CLEAR_BATCH {
             clear_batch(store, repository, scope, marked, batch).await?;
             batch.clear();
@@ -496,5 +496,5 @@ async fn clear_batch(
     store
         .clear_latest(repository.id, scope, batch)
         .await
-        .map_err(handle_lock_error)
+        .map_err(|error| handle_lock_error(&error))
 }

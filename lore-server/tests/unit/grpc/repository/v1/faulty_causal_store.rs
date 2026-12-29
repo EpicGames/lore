@@ -1,9 +1,10 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
-//! A causal lock store whose scope index fails, lags, or runs a step of the test, when a test arms
-//! it.
+//! A causal lock store whose scope index fails, lags, or runs a step of the test, or whose
+//! reservations, confirms or cancels take a while or fail, when a test arms it.
 
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -32,8 +33,8 @@ use lore_revision::lock::causal::TransactionId;
 use lore_revision::lore::BranchId;
 use lore_revision::lore::RepositoryId;
 
-/// A step a test runs before the store clears latest entries.
-pub(super) type BeforeClear = Box<dyn Fn() -> BoxFuture<'static, ()> + Send + Sync>;
+/// A step a test runs where the fault that holds it says.
+pub(super) type Step = Box<dyn Fn() -> BoxFuture<'static, ()> + Send + Sync>;
 
 /// A step a test runs on each entry key the store's scope index streams.
 pub(super) type OnEntry = Arc<dyn Fn() + Send + Sync>;
@@ -43,13 +44,13 @@ pub(super) type OnEntry = Arc<dyn Fn() + Send + Sync>;
 pub(super) type OnListing = Box<dyn Fn(usize) -> BoxFuture<'static, ()> + Send + Sync>;
 
 /// What a [`FaultyCausalStore`] does beside forwarding to the store it wraps.
-pub(super) enum Fault {
+pub(crate) enum Fault {
     /// [`CausalLockStore::scope_entries`] fails.
     ScopeEntries,
     /// [`CausalLockStore::clear_latest`] fails.
     ClearLatest,
     /// [`CausalLockStore::clear_latest`] runs the step first.
-    BeforeClear(BeforeClear),
+    BeforeClear(Step),
     /// [`CausalLockStore::scope_entries`] runs the step on each key it streams.
     OnEntry(OnEntry),
     /// [`CausalLockStore::scope_entries`] runs `step` before each listing, counted in `listed`,
@@ -60,6 +61,35 @@ pub(super) enum Fault {
         listed: AtomicUsize,
         step: OnListing,
     },
+    /// [`CausalLockStore::reserve_one`] takes `delay` before it forwards, and counts the
+    /// reservations in flight, with the most at once in `peak`, and every reservation that
+    /// completed in `completed`.
+    SlowReserve {
+        delay: Duration,
+        in_flight: AtomicUsize,
+        peak: AtomicUsize,
+        completed: AtomicUsize,
+    },
+    /// [`CausalLockStore::reserve_one`] runs the step, then forwards.
+    BeforeReserve(Step),
+    /// [`CausalLockStore::reserve_one`] fails with the error `error` makes.
+    ReserveFails(fn() -> LockError),
+    /// [`CausalLockStore::reserve_one`] of `key`, or of every key where `key` is `None`, forwards,
+    /// then takes `delay`, as a store's retries of a write it keeps shedding do, and fails with
+    /// `SlowDown`, as a write the store applied and then shed does.
+    ReserveShedAfter { delay: Duration, key: Option<Hash> },
+    /// [`CausalLockStore::reserve_one`] forwards, then fails with the error `error` makes, as a
+    /// write the store applied and answered too late does.
+    ReserveAppliesThenFails(fn() -> LockError),
+    /// [`CausalLockStore::cancel`] takes this long before it forwards.
+    SlowCancel(Duration),
+    /// [`CausalLockStore::cancel`] fails once, while the flag is still set.
+    CancelFailsOnce(AtomicBool),
+    /// [`CausalLockStore::cancel`] records the keys of each call, and fails the second.
+    CancelFailsSecond(std::sync::Mutex<Vec<Vec<Hash>>>),
+    /// [`CausalLockStore::confirm`] confirms the first key it is given, then fails with
+    /// `Unavailable`, as a store that confirms each key on its own and fails part way does.
+    ConfirmFailsAfterOne,
 }
 
 impl Fault {
@@ -71,12 +101,41 @@ impl Fault {
             step,
         }
     }
+
+    /// [`Fault::SlowReserve`] with `delay`, which has reserved nothing yet.
+    pub(crate) fn slow_reserve(delay: Duration) -> Self {
+        Self::SlowReserve {
+            delay,
+            in_flight: AtomicUsize::new(0),
+            peak: AtomicUsize::new(0),
+            completed: AtomicUsize::new(0),
+        }
+    }
 }
 
 /// A causal lock store that forwards every call to `inner`, except where `fault` says otherwise.
-pub(super) struct FaultyCausalStore {
-    pub(super) inner: Arc<dyn CausalLockStore>,
-    pub(super) fault: Fault,
+pub(crate) struct FaultyCausalStore {
+    pub(crate) inner: Arc<dyn CausalLockStore>,
+    pub(crate) fault: Fault,
+}
+
+impl FaultyCausalStore {
+    /// The most reservations [`Fault::SlowReserve`] saw in flight at once, and zero for any other
+    /// fault.
+    pub(crate) fn peak_reservations(&self) -> usize {
+        match &self.fault {
+            Fault::SlowReserve { peak, .. } => peak.load(Ordering::Relaxed),
+            _ => 0,
+        }
+    }
+
+    /// The reservations [`Fault::SlowReserve`] completed, and zero for any other fault.
+    pub(crate) fn completed_reservations(&self) -> usize {
+        match &self.fault {
+            Fault::SlowReserve { completed, .. } => completed.load(Ordering::Relaxed),
+            _ => 0,
+        }
+    }
 }
 
 /// The failure an armed call answers.
@@ -95,9 +154,53 @@ impl CausalLockStore for FaultyCausalStore {
         scope: Context,
         entry: &Reservation,
     ) -> Result<Chain, ReservationFailure> {
-        self.inner
+        if let Fault::ReserveFails(error) = &self.fault {
+            return Err(ReservationFailure::Store(error()));
+        }
+        if let Fault::ReserveShedAfter { delay, key } = &self.fault
+            && key.is_none_or(|key| key == entry.key)
+        {
+            let applied = self
+                .inner
+                .reserve_one(transaction, holder, owner, repository, scope, entry)
+                .await;
+            assert!(applied.is_ok(), "the faulty store's write applies");
+            tokio::time::sleep(*delay).await;
+            return Err(ReservationFailure::Store(lore_base::error::SlowDown.into()));
+        }
+        if let Fault::BeforeReserve(step) = &self.fault {
+            step().await;
+        }
+        if let Fault::ReserveAppliesThenFails(error) = &self.fault {
+            let applied = self
+                .inner
+                .reserve_one(transaction, holder, owner, repository, scope, entry)
+                .await;
+            assert!(applied.is_ok(), "the faulty store's write applies");
+            return Err(ReservationFailure::Store(error()));
+        }
+        let Fault::SlowReserve {
+            delay,
+            in_flight,
+            peak,
+            completed,
+        } = &self.fault
+        else {
+            return self
+                .inner
+                .reserve_one(transaction, holder, owner, repository, scope, entry)
+                .await;
+        };
+        let now = in_flight.fetch_add(1, Ordering::Relaxed) + 1;
+        peak.fetch_max(now, Ordering::Relaxed);
+        tokio::time::sleep(*delay).await;
+        let reserved = self
+            .inner
             .reserve_one(transaction, holder, owner, repository, scope, entry)
-            .await
+            .await;
+        in_flight.fetch_sub(1, Ordering::Relaxed);
+        completed.fetch_add(1, Ordering::Relaxed);
+        reserved
     }
 
     async fn confirm(
@@ -105,6 +208,10 @@ impl CausalLockStore for FaultyCausalStore {
         transaction: TransactionId,
         entries: &[(Hash, Option<Hash>)],
     ) -> Result<Vec<Hash>, LockError> {
+        if let Fault::ConfirmFailsAfterOne = &self.fault {
+            self.inner.confirm(transaction, &entries[..1]).await?;
+            return Err(lore_base::error::Unavailable.into());
+        }
         self.inner.confirm(transaction, entries).await
     }
 
@@ -113,6 +220,20 @@ impl CausalLockStore for FaultyCausalStore {
         transaction: TransactionId,
         entries: &[(Hash, bool)],
     ) -> Result<(), LockError> {
+        match &self.fault {
+            Fault::SlowCancel(delay) => tokio::time::sleep(*delay).await,
+            Fault::CancelFailsOnce(armed) if armed.swap(false, Ordering::Relaxed) => {
+                return Err(failed());
+            }
+            Fault::CancelFailsSecond(calls) => {
+                let mut calls = calls.lock().unwrap();
+                calls.push(entries.iter().map(|(key, _)| *key).collect());
+                if calls.len() == 2 {
+                    return Err(failed());
+                }
+            }
+            _ => {}
+        }
         self.inner.cancel(transaction, entries).await
     }
 
@@ -193,7 +314,18 @@ impl CausalLockStore for FaultyCausalStore {
         match &self.fault {
             Fault::ClearLatest => return Err(failed()),
             Fault::BeforeClear(step) => step().await,
-            Fault::ScopeEntries | Fault::OnEntry(_) | Fault::Listing { .. } => {}
+            Fault::ScopeEntries
+            | Fault::OnEntry(_)
+            | Fault::Listing { .. }
+            | Fault::SlowReserve { .. }
+            | Fault::BeforeReserve(_)
+            | Fault::ReserveFails(_)
+            | Fault::ReserveShedAfter { .. }
+            | Fault::ReserveAppliesThenFails(_)
+            | Fault::SlowCancel(_)
+            | Fault::CancelFailsOnce(_)
+            | Fault::CancelFailsSecond(_)
+            | Fault::ConfirmFailsAfterOne => {}
         }
         self.inner.clear_latest(repository, scope, keys).await
     }
@@ -250,7 +382,17 @@ impl CausalLockStore for FaultyCausalStore {
                 step(listed.fetch_add(1, Ordering::Relaxed)).await;
                 return self.inner.scope_entries(repository, scope).await;
             }
-            Fault::ClearLatest | Fault::BeforeClear(_) => {
+            Fault::ClearLatest
+            | Fault::BeforeClear(_)
+            | Fault::SlowReserve { .. }
+            | Fault::BeforeReserve(_)
+            | Fault::ReserveFails(_)
+            | Fault::ReserveShedAfter { .. }
+            | Fault::ReserveAppliesThenFails(_)
+            | Fault::SlowCancel(_)
+            | Fault::CancelFailsOnce(_)
+            | Fault::CancelFailsSecond(_)
+            | Fault::ConfirmFailsAfterOne => {
                 return self.inner.scope_entries(repository, scope).await;
             }
         };
