@@ -42,7 +42,7 @@ Also see: chain latest, behind, caught up.
 
 ### Ahead
 
-A branch's relation to an unmergeable file's chain latest when the file's history on the branch changes the file to the chain latest's content in a revision numbered no lower than the one that produced it, and the branch has changed the file since. A branch that's ahead contains every concluded edit to the file, so the caught-up check grants it a lock.
+A branch's relation to an unmergeable file's chain latest when the branch has changed the file since, and the caught-up check finds the concluded edit that produced the chain latest's content in the branch's history. The caught-up check grants a branch that's ahead a lock.
 
 Compare to: caught up, behind.
 
@@ -94,9 +94,9 @@ Also see: three-way merge, branch point.
 
 ### Behind
 
-A branch's relation to an unmergeable file's chain latest when the branch isn't caught up and the file's history on it changes the file to the chain latest's content only in revisions numbered below the one that produced it, or never, so the branch is missing a concluded edit. Under strict chain enforcement, the branch's lock request for the file is denied until it's caught up or its history changes the file to that content at or above that revision number, normally by merging the branch that concluded the edit.
+A branch's relation to an unmergeable file's chain latest when the check rules out both caught up and ahead, so the branch is missing a concluded edit. Under strict chain enforcement, the branch's lock request for the file is denied until it's caught up or ahead, normally by merging the branch that concluded the edit.
 
-Compare to: caught up, ahead.
+Compare to: caught up, ahead, indeterminate.
 
 Also see: chain latest, adoption.
 
@@ -147,7 +147,7 @@ Also see: stage.
 
 ### Caught up
 
-A branch's relation to an unmergeable file's chain latest when the file's content at the branch's latest revision equals the chain latest's content. The caught-up check settles it with a single comparison and grants the branch a lock.
+A branch's relation to an unmergeable file's chain latest when the file's content at the branch's latest revision equals the chain latest's content. The caught-up check grants the branch a lock.
 
 Compare to: ahead, behind.
 
@@ -159,7 +159,7 @@ See content-defined chunking.
 
 ### Chain latest
 
-The record of an unmergeable file's edit chain in one scope. It holds the file's content when the last session on it there concluded, or the content backfill seeded it with, and the revision that produced that content: the one that authored it, not a later revision that only carried it. Where the authoring revision is numbered below the chain latest a conclusion replaces, the most recent merge on the file's history back to it that took the file from its other parent produced the content; with no such merge, the authoring revision did. When that session deleted the file, the record is a tombstone that keeps the last concluded content and marks the file deleted. It's stored as the file's latest entry in the lock store.
+The record of an unmergeable file's edit chain in one scope: the file's content when the last session on it there concluded, or the content backfill seeded it with, and the revision that produced that content. When that session deleted the file, the record is a tombstone that keeps the last concluded content and marks the file deleted. It's stored as the file's latest entry in the lock store.
 
 Compare to: latest.
 
