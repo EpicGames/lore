@@ -57,9 +57,7 @@ Read the standards in [Guidance](#guidance) that apply to the finished work agai
 
 ## Reviewing a change
 
-You must review every change locally with the `review-change` skill (`.claude/skills/review-change/SKILL.md`) before you push the change. It reviews the change in a fresh session as `docs/developing/code-standards/code-review.md` describes, fixes the findings that have one obvious fix, and reports the rest. Use the same skill to review another author's change.
-
-After you fix a High or Medium finding in your own change, review it again with `review-change`. Otherwise, stop reviewing once the fixes are in.
+You must review every change locally with the `review-change` skill (`.claude/skills/review-change/SKILL.md`) before you push it. Use the same skill to review another author's change.
 
 ## Submitting a change
 

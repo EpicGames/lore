@@ -1,64 +1,67 @@
 ---
 name: review-change
-description: Must be used before submitting any change to Lore, and to review another author's change. Reviews the change adversarially, in a fresh session, against code-review.md and the standards it names. On your own branch it fixes the findings that have one obvious fix and reports the rest; on another author's change it reports the findings by severity.
+description: Must be used before submitting any change to Lore, and to review another author's change. Reviews the change adversarially, in a fresh session, against code-review.md and the standards it names. On your own branch it fixes the findings that have one obvious fix, reports the rest, and says when to review again; on another author's change it reports the findings by severity.
 argument-hint: [branch; default the current branch]
 ---
 
 # Review change
 
-Review a change to Lore as `docs/developing/code-standards/code-review.md` describes. You must follow that file and the standards its Guidance names. The rules live in those files. This skill is the procedure for applying them, and restates only what a step needs.
-
-## Arguments
-
-- **No arguments**: review the current branch against its parent branch.
-- **`<branch>`**: review that branch, another author's change.
-
-Findings from an earlier review, and comments already on the review, are input to verify, not conclusions.
+The procedure for a review, by the rules in `docs/developing/code-standards/code-review.md` and the standards it names. With no argument, review the current branch against its parent. With `<branch>`, review that branch, another author's change.
 
 ## Step 1: Establish the change
 
-Find the branch, its base, and the change's description. For your own branch, `lore branch info` names the parent branch, `lore branch diff <parent>` lists the committed changes, and `lore status` lists the changes not yet committed. Review both.
+Find the branch, its base revision and the change's description. Record the revision that every finding refers to, and whether the working tree holds changes beyond it. Compare with the base, not with the parent's latest revision, which also holds newer changes.
 
-Check out another author's branch in an instance of its own over the shared store, with `lore clone <remote-url> <path> --branch <branch> --use-shared-store`. Don't switch your own working tree to it. In that instance, `lore branch diff <parent>` lists the changes and names the base revision they're computed from. Compare files against that base, checked out with `lore clone <remote-url> <path> --revision <base> --use-shared-store`, not against the parent's latest revision, which also holds the parent's newer changes.
-
-In a git clone, `git merge-base`, `git diff --name-only <base>` and `git status` give the same lists, and `git worktree add` checks out another author's branch.
-
-Record the revision you review, and whether the working tree holds changes beyond it. Every finding refers to it.
+- **Your own branch:** `lore branch info` names the parent. `lore branch diff <parent>` lists the committed changes and names the base, and `lore status` lists the uncommitted ones: review both.
+- **Another author's branch:** check it out in an instance of its own, not in your working tree, with `lore clone <remote-url> <path> --branch <branch> --use-shared-store`. `lore branch diff <parent>` there names the base. Where the branch changes its own review rules, in `.claude/`, `docs/developing/`, or the README or template of `docs/proposals/`, check those changes yourself against the base's.
+- **With git:** use `git merge-base`, `git diff --name-only <base>`, `git status` and `git worktree add`.
 
 ## Step 2: Review in a fresh session
 
-You must spawn a subagent to review: the context that wrote the change carries its reasoning, and a review from it confirms what the author meant rather than what the code does. Give it the instance path, the branch, its base, the revision, the change's description, and the earlier findings and comments. Don't give it the reasoning behind the change.
+You must spawn a subagent to review: the context that wrote the change confirms what the author meant, not what the code does. Give it this prompt word for word, with each `<field>` filled in. Add no instructions, and no reasoning behind the change.
 
-Tell the subagent to:
+```text
+You are the reviewer of a change to Lore. In the instance below, not in another checkout,
+read in full `docs/developing/code-standards/code-review.md`, every standard its Guidance
+names, and `.claude/skills/lore-development/SKILL.md`, but skip the skill's own review step.
+Follow every step of "How to review", performance and allocations first, and report as
+"Reporting findings" describes. Start the report with "Read", what you read, and
+"Performance", each path you checked, its cost and allocations against the base and what
+you found, or that no changed code repeats. Don't report a settled decision as a finding,
+except for a missing ADR: ask about it after the findings.
 
-1. Load the `lore-development` skill, and skip its review step: the subagent is that review.
-2. Read `code-review.md` and every standard its Guidance names, in full and in its own session. Of `system-design.md` and the ADRs, read the sections and decisions for the area the change touches.
-3. Read each changed function and type in full with its doc comments, each changed doc page in full, and the code the change calls and is called from. Read from the code, not from memory.
-4. Review the change as `code-review.md` describes, and follow every rule in it. Performance and allocations come first.
-5. Return each finding as *Reporting findings* in `code-review.md` describes, and edit no file.
-6. List the standards it read at the top of its findings.
+Instance: <path>
+Branch: <branch>
+Base: <revision>
+Revision: <revision, and any uncommitted changes to review as well>
+Description: <text or file>
+Settled decisions: <the user's, or an accepted ADR's or LEP's, and where each is recorded>
+Earlier findings: <from earlier reviews and comments on the change>
+Look at these as well: <parts of the change or questions>
+```
 
-A change that adds or edits a proposal in `docs/proposals/` is also reviewed with the `review-lep` skill, in a second subagent given the same input, spawned beside the first. Report its findings in its own Required, Recommended and Optional buckets, after the findings by severity.
+For a change to a proposal in `docs/proposals/`, new or edited, spawn a second subagent beside it, with the same fields, to follow the instance's `.claude/skills/review-lep/SKILL.md`. Report its Required, Recommended and Optional findings after the others.
 
 ## Step 3: Verify the findings
 
-Check each finding against the code yourself. Drop a finding the code doesn't support, and say why. Don't add a finding you haven't checked.
+1. Where *Read* or *Performance* lacks anything the prompt asks for, repeat Step 2 once with a new subagent. If it's still missing, the change isn't reviewed: stop, and tell the user what's missing.
+2. Check each finding against the code yourself. Drop one the code doesn't support, and say why. Don't add one you haven't checked.
 
 ## Step 4: Match tracked work
 
-When `context/team-workspace.md` exists, search the work items it describes for open and deferred items that cover each finding. Refer to a covered finding by its work item rather than fixing or filing it again. A finding a work item defers stays deferred unless the user decides otherwise. Without that file, or without access to the work items, skip this step and say so.
+When `context/team-workspace.md` exists, search the open and deferred work items it describes for each finding. Refer to the item that covers one: don't fix or file it again. A deferred finding stays deferred unless the user decides otherwise. Without the file or access, say that you skipped this step.
 
 ## Step 5: Act on the findings
 
 ### Your own branch
 
-1. Fix each finding that has one obvious fix. A defect's fix must start with a test that fails without it, as `testing.md` describes in *What a change tests*.
+1. Fix each finding that has one obvious fix. A defect's fix must start with a test that fails without it.
 2. Build and run the tests the fixes touch, as the `lore-development` skill describes.
-3. Report the remaining findings to the user by severity: those with several reasonable fixes, design choices and trade-offs. Give the options for each, and recommend one.
-4. File each finding left for later as a work item, where Step 4 found work items to search.
+3. Report the rest to the user by severity, with the options for each and the one you recommend, and the questions.
+4. File each finding left for later as a work item, where Step 4 found any to search.
+5. After you fix a High or Medium finding, review again from Step 1 with a new subagent. Otherwise, stop once the fixes are in.
 
 ### Another author's change
 
-1. Report the findings in the conversation by severity. Don't change the author's code.
-2. Post the findings to the review only when the user asks. Post one comment per severity, and name the revision reviewed at the top of each.
-3. Refer to a point an existing comment already makes rather than repeating it.
+1. Report the findings in the conversation by severity, then the questions. Don't change the author's code.
+2. Post them to the review only when the user asks: one comment per severity, with the revision reviewed at its top. Refer to a point an existing comment already makes, and don't repeat it.
