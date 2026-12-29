@@ -6,7 +6,7 @@ argument-hint: [branch; default the current branch]
 
 # Review change
 
-Review a change to Lore as `docs/developing/code-standards/code-review.md` describes. The rules live in that file and in the standards its Guidance names. This skill is the procedure for applying them, and restates only what a step needs.
+Review a change to Lore as `docs/developing/code-standards/code-review.md` describes. You must follow that file and the standards its Guidance names. The rules live in those files. This skill is the procedure for applying them, and restates only what a step needs.
 
 ## Arguments
 
@@ -34,7 +34,7 @@ Tell the subagent to:
 1. Load the `lore-development` skill, and skip its review step: the subagent is that review.
 2. Read `code-review.md` and every standard its Guidance names, in full and in its own session. Of `system-design.md` and the ADRs, read the sections and decisions for the area the change touches.
 3. Read each changed function and type in full with its doc comments, each changed doc page in full, and the code the change calls and is called from. Read from the code, not from memory.
-4. Review the change as `code-review.md` describes. Performance and allocations come first.
+4. Review the change as `code-review.md` describes, and follow every rule in it. Performance and allocations come first.
 5. Return each finding as *Reporting findings* in `code-review.md` describes, and edit no file.
 6. List the standards it read at the top of its findings.
 
@@ -54,9 +54,8 @@ When `context/team-workspace.md` exists, search the work items it describes for 
 
 1. Fix each finding that has one obvious fix. A defect's fix must start with a test that fails without it, as `testing.md` describes in *What a change tests*.
 2. Build and run the tests the fixes touch, as the `lore-development` skill describes.
-3. Record the state of the working tree again, and review again from step 2 in a new subagent, with the fixed findings as input. Repeat until a review reports nothing new, for at most three rounds, then report what remains.
-4. Report the remaining findings to the user by severity: those with several reasonable fixes, design choices and trade-offs. Give the options for each, and recommend one.
-5. File each finding left for later as a work item, where step 4 found work items to search.
+3. Report the remaining findings to the user by severity: those with several reasonable fixes, design choices and trade-offs. Give the options for each, and recommend one.
+4. File each finding left for later as a work item, where Step 4 found work items to search.
 
 ### Another author's change
 

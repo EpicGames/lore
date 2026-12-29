@@ -59,6 +59,8 @@ Read the standards in [Guidance](#guidance) that apply to the finished work agai
 
 You must review every change locally with the `review-change` skill (`.claude/skills/review-change/SKILL.md`) before you push the change. It reviews the change in a fresh session as `docs/developing/code-standards/code-review.md` describes, fixes the findings that have one obvious fix, and reports the rest. Use the same skill to review another author's change.
 
+After you fix a High or Medium finding in your own change, review it again with `review-change`. Otherwise, stop reviewing once the fixes are in.
+
 ## Submitting a change
 
 1. Run all the tests: the full unit and smoke test suites, run as `docs/developing/code-standards/testing.md` describes in *Build profile*, with `python3 dev.py test`, and the checks, with `python3 dev.py check`. `python3 dev.py test` runs `python3 scripts/build-both.py --unit --smoke`, which builds the unit tests, then the smoke binaries with their features, through the compiler wrapper in one target directory, then runs both suites; pytest's options go after it, as in `python3 dev.py test -- -n 16`.
