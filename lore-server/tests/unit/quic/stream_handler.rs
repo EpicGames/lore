@@ -66,6 +66,7 @@ use quinn::ReadExactError;
 use quinn::RecvStream;
 use quinn::SendStream;
 use quinn::TokioRuntime;
+use quinn::TransportErrorCode;
 use quinn::VarInt;
 use quinn::crypto::rustls::QuicClientConfig;
 use quinn_proto::ConnectionIdGenerator;
@@ -133,8 +134,7 @@ async fn response(recv: &mut RecvStream) -> CommandHeader {
 
 /// Serve `factory` for `protocol` on a loopback endpoint and open a client stream to it.
 ///
-/// The client skips certificate verification and presents none of its own; the mTLS tests
-/// build their endpoints by hand because varying exactly that is what they test.
+/// The client skips certificate verification and presents none of its own.
 async fn serve_and_connect(
     factory: Box<dyn StreamHandlerFactory>,
     protocol: &'static str,
@@ -182,6 +182,36 @@ async fn serve_and_connect_from(
     client_cert: Option<(PathBuf, PathBuf)>,
     mut endpoint: Endpoint,
 ) -> Harness {
+    let (server, connection) = serve_and_establish(
+        factory,
+        protocol,
+        client_transport,
+        client_cert,
+        &mut endpoint,
+    )
+    .await;
+    let (send, recv) = connection
+        .open_bi()
+        .await
+        .expect("Failed to setup bidirectional channel");
+
+    Harness {
+        send,
+        recv,
+        connection,
+        _server: server,
+        _endpoint: endpoint,
+    }
+}
+
+/// Serves and connects as [`serve_and_connect_from`] does, and opens no stream.
+async fn serve_and_establish(
+    factory: Box<dyn StreamHandlerFactory>,
+    protocol: &'static str,
+    client_transport: Option<quinn::TransportConfig>,
+    client_cert: Option<(PathBuf, PathBuf)>,
+    endpoint: &mut Endpoint,
+) -> (QuinnServer, quinn::Connection) {
     let (builder, server_addr) = config_on_loopback_socket();
 
     let (cert_path, key_path, ca_cert) = server_certs().expect("Bad cert paths");
@@ -233,18 +263,7 @@ async fn serve_and_connect_from(
         .unwrap()
         .await
         .unwrap();
-    let (send, recv) = connection
-        .open_bi()
-        .await
-        .expect("Failed to setup bidirectional channel");
-
-    Harness {
-        send,
-        recv,
-        connection,
-        _server: server,
-        _endpoint: endpoint,
-    }
+    (server, connection)
 }
 
 const MOCK_PROTOCOL: &str = "mock-test/0.1";
@@ -783,87 +802,38 @@ async fn server_with_mtls_accepts_clients_with_certs() {
     .expect("Test task failed");
 }
 
+/// The client's side of the handshake finishes before the server checks the client's certificate, so
+/// the server's refusal closes an established connection.
+///
+/// The CA that signed the client's certificate has the name of the CA the server trusts, and
+/// another key. The server finds a CA by the issuer's name, and refuses the signature.
 #[tokio::test]
 async fn server_with_mtls_rejects_clients_with_invalid_certs() {
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create store");
     lore_spawn!(LORE_CONTEXT.scope(execution.clone(), async move {
-        // Unfortunately, there's no way to mock or otherwise fake Quinn Send/Recv streams, so in
-        // order to test the stream handler we need to spin up an actual server instance.
-
-        let (builder, server_addr) = config_on_loopback_socket();
-
-        let (cert_path, key_path, ca_cert) = server_certs().expect("Bad cert paths");
-        let (untrusted_cert, untrusted_key) =
-            untrusted_client_cert_paths().expect("Bad untrusted cert paths");
-
-        let _server = QuinnServer::start(
-            builder
-                .cert_file(cert_path.clone())
-                .pkey_file(key_path.clone())
-                .cert_chain(Some(ca_cert.clone()))
-                .client_cert_verifier(
-                    build_cert_verifier(ca_cert.clone()).expect("Failed client cert verifier"),
-                )
-                .stream_handler_factory(Box::new(TestHandlerFactory::new(
-                    immutable_store,
-                    mutable_store.clone(),
-                )))
-                .build()
-                .unwrap(),
-        )
-        .expect("Failed Quinn server start");
-
-        let remote_url = format!("quic://{server_addr}");
-        let client = ReplicationStoreClient::connect(
-            &remote_url,
-            CertificateSettings {
-                custom_ca: None,
-                client: Some(ClientCerts {
-                    cert_file: untrusted_cert,
-                    pkey_file: untrusted_key,
-                }),
-            },
+        let client_addr: SocketAddr = "0.0.0.0:0".parse().unwrap();
+        let mut endpoint = Endpoint::client(client_addr).expect("Failed to create client endpoint");
+        let (_server, connection) = serve_and_establish(
+            Box::new(TestHandlerFactory::new(immutable_store, mutable_store)),
+            TEST_PROTOCOL,
             None,
-            TransportConfig {
-                max_bytes_bandwidth_per_second: 1_000_000,
-                expected_rtt_ms: DEFAULT_EXPECTED_RTT_MS,
-                congestion_algorithm: CongestionAlgorithm::Bbr,
-                initial_cwnd: None,
-            },
-            CommandBehavior {
-                message_limit: 10,
-                permit_wait: CommandPermitWait::Refuse,
-            },
-            None,
-            None,
+            Some(untrusted_client_cert_paths().expect("Bad untrusted cert paths")),
+            &mut endpoint,
         )
         .await;
 
-        // The client finishes its side of the handshake once it has validated the
-        // server; the server's refusal of our untrusted certificate arrives after
-        // that as a connection close. Whether that close lands before `connect`
-        // returns is a race, so accept a refusal at either point — both show the
-        // certificate was rejected.
-        let Ok(client) = client else {
-            return;
-        };
-
-        let (_, address, _) = generate_random();
-        let client_error = client
-            .get(Get {
-                header: ReplicationHeader {
-                    correlation_id: Default::default(),
-                    repository: random(),
-                },
-                address,
-            })
+        let refusal = tokio::time::timeout(LOOPBACK_BUDGET, connection.closed())
             .await
-            .expect_err("request over a rejected connection must fail");
-        assert!(matches!(
-            client_error,
-            ReplicationStoreClientError::ConnectionFailed
-        ));
+            .expect("The server must refuse the client's certificate");
+
+        let ConnectionError::ConnectionClosed(close) = refusal else {
+            panic!("Unexpected connection error {refusal:?}");
+        };
+        assert_eq!(
+            close.error_code,
+            TransportErrorCode::crypto(rustls::AlertDescription::DecryptError.into())
+        );
     }))
     .await
     .expect("Test task failed");
