@@ -6040,9 +6040,7 @@ pub async fn metadata_swap_hash(
 }
 
 /// The repository's name, description, default branch and creation, read from the repository
-/// metadata blob `metadata` names. `description` is optional: absent, or holding bytes that aren't
-/// UTF-8, it reads as empty, so a metadata write that drops it leaves the repository readable.
-/// Every other key read is required.
+/// metadata blob `metadata` names, as [`RepositoryMetadata::from_metadata`] reads them.
 pub async fn metadata(
     repository: Arc<RepositoryContext>,
     metadata: Hash,
@@ -6050,30 +6048,39 @@ pub async fn metadata(
     let metadata = Metadata::deserialize(repository, metadata)
         .await
         .forward::<RepositoryError>("Repository not found")?;
+    RepositoryMetadata::from_metadata(&metadata)
+}
 
-    Ok(RepositoryMetadata {
-        name: metadata
-            .get_string(NAME)
-            .forward::<RepositoryError>("Failed to deserialize repository metadata")?
-            .to_string(),
-        description: metadata
-            .get_string(DESCRIPTION)
-            .map_or_default(str::to_string),
-        default_branch: metadata
-            .get_context(DEFAULT_BRANCH)
-            .forward::<RepositoryError>("Failed to deserialize repository metadata")?,
-        default_branch_name: metadata
-            .get_string(DEFAULT_BRANCH_NAME)
-            .forward::<RepositoryError>("Failed to deserialize repository metadata")?
-            .to_string(),
-        creator: metadata
-            .get_string(CREATOR)
-            .forward::<RepositoryError>("Failed to deserialize repository metadata")?
-            .to_string(),
-        created: metadata
-            .get_u64(CREATED)
-            .forward::<RepositoryError>("Failed to deserialize repository metadata")?,
-    })
+impl RepositoryMetadata {
+    /// The repository's name, description, default branch and creation, read from `metadata`, a
+    /// loaded repository metadata blob. `description` is optional: absent, or holding bytes that
+    /// aren't UTF-8, it reads as empty, so a metadata write that drops it leaves the repository
+    /// readable. Every other key read is required.
+    pub fn from_metadata(metadata: &Metadata) -> Result<Self, RepositoryError> {
+        Ok(RepositoryMetadata {
+            name: metadata
+                .get_string(NAME)
+                .forward::<RepositoryError>("Failed to deserialize repository metadata")?
+                .to_string(),
+            description: metadata
+                .get_string(DESCRIPTION)
+                .map_or_default(str::to_string),
+            default_branch: metadata
+                .get_context(DEFAULT_BRANCH)
+                .forward::<RepositoryError>("Failed to deserialize repository metadata")?,
+            default_branch_name: metadata
+                .get_string(DEFAULT_BRANCH_NAME)
+                .forward::<RepositoryError>("Failed to deserialize repository metadata")?
+                .to_string(),
+            creator: metadata
+                .get_string(CREATOR)
+                .forward::<RepositoryError>("Failed to deserialize repository metadata")?
+                .to_string(),
+            created: metadata
+                .get_u64(CREATED)
+                .forward::<RepositoryError>("Failed to deserialize repository metadata")?,
+        })
+    }
 }
 
 pub async fn store_name_to_id(

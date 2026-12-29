@@ -6,7 +6,13 @@ import re
 
 import pytest
 
-from error_types import REPOSITORY_NOT_FOUND, UninitializedRepositoryError
+from error_types import (
+    INVALID_ARGUMENTS,
+    REPOSITORY_NOT_FOUND,
+    ImproperArgumentsError,
+    LoreException,
+    UninitializedRepositoryError,
+)
 from lore import Lore
 from lore_parsers import parse_jsonl
 from service_util import LORE_SERVICE_ENVIRONMENT
@@ -101,3 +107,55 @@ def test_repository_create_no_description(new_lore_repo):
     events = parse_jsonl(json_output, "repositoryData")
     assert len(events) == 1
     assert events[0]["description"] == ""
+
+
+def get_enforcement(repository_info_output: str) -> tuple[str | None, str | None]:
+    """The lock and chain enforcement `lore repository info` shows."""
+    lock = re.search(r"Lock enforcement: (\S+)", repository_info_output)
+    chain = re.search(r"Chain enforcement: (\S+)", repository_info_output)
+    return (lock and lock.group(1), chain and chain.group(1))
+
+
+def enforcement_events(repo: Lore, local: bool) -> tuple[str, str]:
+    """The lock and chain enforcement in the repositoryData event."""
+    events = parse_jsonl(repo.repository_info(json=True, local=local), "repositoryData")
+    assert len(events) == 1
+    return (events[0]["lockEnforcement"], events[0]["chainEnforcement"])
+
+
+@pytest.mark.smoke
+@pytest.mark.parametrize("local", [False, True], ids=["remote", "local"])
+def test_repository_info_shows_the_enforcement_of_each_axis(new_lore_repo, local):
+    """A repository that sets neither enforcement key is strict on both axes, and info shows
+    each key a write sets, from the remote and from the local stores, in text and in JSON."""
+    repo: Lore = new_lore_repo()
+
+    assert get_enforcement(repo.repository_info(local=local)) == ("strict", "strict")
+    assert enforcement_events(repo, local) == ("strict", "strict")
+
+    repo.repository_metadata_set(["lock-enforcement", "advisory"])
+    assert get_enforcement(repo.repository_info(local=local)) == ("advisory", "strict")
+    assert enforcement_events(repo, local) == ("advisory", "strict")
+
+    repo.repository_metadata_set(["chain-enforcement", "advisory"])
+    repo.repository_metadata_set(["lock-enforcement", "strict"])
+    assert get_enforcement(repo.repository_info(local=local)) == ("strict", "advisory")
+    assert enforcement_events(repo, local) == ("strict", "advisory")
+
+
+@pytest.mark.smoke
+def test_an_enforcement_value_other_than_strict_or_advisory_is_refused(new_lore_repo):
+    """Each enforcement key takes `strict` or `advisory` only: any other value fails with invalid
+    arguments and leaves the key as it was. The client refuses it before it uploads: offline, a
+    value it takes fails at the upload, which needs the remote, and one it refuses fails as
+    invalid arguments."""
+    repo: Lore = new_lore_repo()
+    for key in ["lock-enforcement", "chain-enforcement"]:
+        with pytest.raises(LoreException) as at_upload:
+            repo.repository_metadata_set([key, "advisory"], offline=True)
+        assert at_upload.value.returncode != INVALID_ARGUMENTS, key
+        for offline in [True, False]:
+            with pytest.raises(ImproperArgumentsError) as refused:
+                repo.repository_metadata_set([key, "off"], offline=offline)
+            assert refused.value.returncode == INVALID_ARGUMENTS, (key, offline)
+    assert get_enforcement(repo.repository_info()) == ("strict", "strict")

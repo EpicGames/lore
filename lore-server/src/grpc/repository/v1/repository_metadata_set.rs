@@ -26,7 +26,7 @@ use crate::grpc::get_user_id;
 use crate::grpc::get_verified_token;
 use crate::grpc::get_write_token;
 use crate::grpc::read_proposed_metadata;
-use crate::grpc::repository_metadata::authorize_unmergeable;
+use crate::grpc::repository_metadata::authorize_administered_keys;
 use crate::grpc::repository_metadata::validate_read_only_fields;
 use crate::grpc::validate_binary_blobs;
 use crate::grpc::warn_error_to_status;
@@ -39,8 +39,9 @@ use crate::util::setup_execution;
 /// that the proposed metadata blob (a) holds no key more than once
 /// ([`read_proposed_metadata`]), that (b) it adds, changes and removes no
 /// read-only field ([`validate_read_only_fields`]), that (c) where it
-/// changes the unmergeable key, the caller administers the repository and
-/// the key holds text ([`authorize_unmergeable`]), and that
+/// changes the unmergeable key or an enforcement key, the caller administers
+/// the repository and the key holds a value it takes
+/// ([`authorize_administered_keys`]), and that
 /// (d) it references only existing immutable blobs for any Address-typed
 /// entries, then performs a CAS on the mutable store.
 ///
@@ -102,7 +103,7 @@ pub async fn handler(
         let proposed_metadata = read_proposed_metadata(repository.clone(), updated).await?;
 
         validate_read_only_fields(&current_metadata, &proposed_metadata)?;
-        authorize_unmergeable(
+        authorize_administered_keys(
             &authorizer,
             &extensions,
             repository_id.into(),

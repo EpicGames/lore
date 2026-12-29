@@ -41,6 +41,10 @@ pub enum Action {
     SetProtected,
     Obliterate,
     Presign,
+    /// Acting for another user's lock: concluding its session, and counting as its session on
+    /// its holder branch. A grant of `owner` or `admin` doesn't carry it;
+    /// [`may_act_on_behalf`](crate::grpc::may_act_on_behalf) accepts either in its place.
+    ConcludeOnBehalf,
 }
 
 impl Action {
@@ -55,6 +59,7 @@ impl Action {
             Self::SetProtected => "set-protected",
             Self::Obliterate => "obliterate",
             Self::Presign => "presign",
+            Self::ConcludeOnBehalf => "conclude-on-behalf",
         }
     }
 }

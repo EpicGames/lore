@@ -26,7 +26,7 @@ use crate::grpc::get_user_id;
 use crate::grpc::get_verified_token;
 use crate::grpc::get_write_token;
 use crate::grpc::read_proposed_metadata;
-use crate::grpc::repository_metadata::authorize_unmergeable;
+use crate::grpc::repository_metadata::authorize_administered_keys;
 use crate::grpc::repository_metadata::validate_read_only_fields;
 use crate::grpc::validate_binary_blobs;
 use crate::grpc::warn_error_to_status;
@@ -90,7 +90,7 @@ pub async fn handler(
         let proposed_metadata = read_proposed_metadata(repository.clone(), new_hash).await?;
 
         validate_read_only_fields(&current_metadata, &proposed_metadata)?;
-        authorize_unmergeable(
+        authorize_administered_keys(
             &authorizer,
             &extensions,
             repository_id.into(),

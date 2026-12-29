@@ -157,6 +157,14 @@ Also see: chain latest.
 
 See content-defined chunking.
 
+### Chain enforcement
+
+A repository's policy for a lock request on an unmergeable file, or a conclusion of one, from a branch that's behind on it, set by the `chain-enforcement` repository metadata key to strict, the default, or advisory. Strict selects denying such a request, or one the caught-up check finds indeterminate, and refusing such a conclusion; advisory selects letting both proceed with a warning. No lock request or conclusion reads the key: `lore repository info` shows the policy the repository sets.
+
+Compare to: lock enforcement.
+
+Also see: behind, indeterminate, chain latest.
+
 ### Chain latest
 
 The record of an unmergeable file's edit chain in one scope: the file's content when the last session on it there concluded, or the content backfill seeded it with, and the revision that produced that content. When that session deleted the file, the record is a tombstone that keeps the last concluded content and marks the file deleted. It's stored as the file's latest entry in the lock store.
@@ -520,6 +528,14 @@ Also see: scope, session, unmergeable file, binary-first.
 ### Lock (v)
 
 To take a file's lock for a branch and the authenticated user (`lore lock acquire`), so no other branch in its scope, and no other user on the branch, can lock the file until the session ends. Locking fails while another branch in the scope holds the lock, or another user does on the branch unless the caller holds the conclude-on-behalf permission, `Owner` or `Admin`; and, for an unmergeable file under strict chain enforcement, when the branch is behind on it or the check is indeterminate.
+
+### Lock enforcement
+
+A repository's policy for a push that changes an unmergeable file without its lock, set by the `lock-enforcement` repository metadata key to strict, the default, or advisory. Strict selects refusing such a push; advisory selects landing it with a warning and recording an off-protocol edit. No push reads the key: `lore repository info` shows the policy the repository sets.
+
+Compare to: chain enforcement.
+
+Also see: lock (n), off-protocol edit.
 
 ### Lock scope
 

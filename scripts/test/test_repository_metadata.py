@@ -5,7 +5,7 @@ import os
 
 import pytest
 
-from error_types import ImproperArgumentsError
+from error_types import INVALID_ARGUMENTS, ImproperArgumentsError
 from lore import Lore
 from lore_parsers import parse_jsonl
 
@@ -200,6 +200,38 @@ def test_repository_metadata_clear_rejects_unmergeable(new_lore_repo):
 
     metadata = get_metadata_dict(repo.repository_metadata_get(json=True))
     assert metadata["unmergeable"]["value"]["data"] == ""
+
+
+@pytest.mark.smoke
+def test_repository_metadata_clear_keeps_the_enforcement_keys(new_lore_repo):
+    """Verify that clearing all keys keeps both enforcement keys, built-in keys, that clearing
+    either by name fails with invalid arguments, and that setting it to `strict` restores the
+    default."""
+    repo: Lore = new_lore_repo()
+    keys = ["lock-enforcement", "chain-enforcement"]
+
+    repo.repository_metadata_set([keys[0], "advisory", keys[1], "advisory", "user-key", "value"])
+    repo.repository_metadata_clear()
+
+    metadata = get_metadata_dict(repo.repository_metadata_get(json=True))
+    assert "user-key" not in metadata
+    for key in keys:
+        assert metadata[key]["value"]["data"] == "advisory", key
+
+    for key in keys:
+        with pytest.raises(ImproperArgumentsError) as refused:
+            repo.repository_metadata_clear([key])
+        assert refused.value.returncode == INVALID_ARGUMENTS, key
+
+    metadata = get_metadata_dict(repo.repository_metadata_get(json=True))
+    for key in keys:
+        assert metadata[key]["value"]["data"] == "advisory", key
+
+    repo.repository_metadata_set([keys[0], "strict", keys[1], "strict"])
+
+    metadata = get_metadata_dict(repo.repository_metadata_get(json=True))
+    for key in keys:
+        assert metadata[key]["value"]["data"] == "strict", key
 
 
 @pytest.mark.smoke

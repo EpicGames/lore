@@ -332,6 +332,11 @@ Reports the staged revision (if any) and the files currently marked dirty. No fi
 
 Get info about a repository
 
+Shows the repository's name, ID, description, remote URL, default branch, creator and creation time, and, inside an
+instance, the instance's ID. It also shows the enforcement the repository sets for each axis of its lock policy,
+`strict` or `advisory`: the lock axis (repository metadata key `lock-enforcement`) and the chain axis
+(`chain-enforcement`). A repository that sets neither key is strict on both.
+
 **Usage:** `lore repository info [url]`
 
 ###### **Arguments:**

@@ -49,7 +49,7 @@ const REPOSITORY_ID = /^[0-9a-f]{32}$/;
 const IDENTITY_CLAIMS = ["identity", "https://lore.org/claims/identity"];
 const LORE_ACTIONS = new Set([
   "read", "write", "owner", "admin", "migrate", "push-protected", "set-protected", "obliterate",
-  "presign",
+  "presign", "conclude-on-behalf",
 ]);
 
 for (const [name, value] of [["LOGIN_ISSUERS", LOGIN_ISSUERS.length], ["GRANTS_FILE", GRANTS_FILE]]) {

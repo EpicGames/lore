@@ -17,9 +17,15 @@ use super::read_id_from_file;
 use crate::event;
 use crate::instance::InstanceId;
 use crate::interface::LoreString;
+use crate::lock::enforcement::LoreEnforcement;
 use crate::lore::BranchId;
 use crate::lore::RepositoryId;
 use crate::lore_debug;
+use crate::lore_warn;
+use crate::metadata::Metadata;
+use crate::metadata::MetadataError;
+use crate::metadata::repository::CHAIN_ENFORCEMENT;
+use crate::metadata::repository::LOCK_ENFORCEMENT;
 use crate::protocol;
 use crate::repository;
 use crate::runtime::execution_context;
@@ -48,6 +54,12 @@ pub struct LoreRepositoryDataEventData {
     /// Creation time of the repository, in milliseconds since the Unix
     /// epoch.
     pub created: u64,
+    /// How the repository enforces locks on unmergeable files: its `lock-enforcement` key,
+    /// strict where it sets none or holds another value.
+    pub lock_enforcement: LoreEnforcement,
+    /// How the repository enforces the edit chains of unmergeable files: its
+    /// `chain-enforcement` key, strict where it sets none or holds another value.
+    pub chain_enforcement: LoreEnforcement,
 }
 
 pub async fn info(repository_url: Option<&str>, identity: &str) -> Result<(), RepositoryError> {
@@ -118,24 +130,10 @@ pub async fn info(repository_url: Option<&str>, identity: &str) -> Result<(), Re
         filesystem_provider: None,
     }));
 
-    let metadata = repository::metadata(repository, data.metadata)
+    let metadata = Metadata::deserialize(repository, data.metadata)
         .await
         .forward::<RepositoryError>("Failed to load repository metadata")?;
-
-    event::LoreEvent::RepositoryData(LoreRepositoryDataEventData {
-        remote_url: remote_url.into(),
-        id: data.id,
-        instance_id,
-        name: metadata.name.into(),
-        description: metadata.description.into(),
-        default_branch: metadata.default_branch,
-        default_branch_name: metadata.default_branch_name.into(),
-        creator: metadata.creator.into(),
-        created: metadata.created,
-    })
-    .send();
-
-    Ok(())
+    send_repository_data(remote_url.into(), data.id, instance_id, &metadata)
 }
 
 /// [`info`] for cross-crate use.
@@ -177,7 +175,7 @@ pub async fn info_local_of(repository: Arc<RepositoryContext>) -> Result<(), Rep
         .await
         .forward::<RepositoryError>("Failed to load repository metadata")?;
 
-    let metadata = repository::metadata(repository.clone(), metadata_hash)
+    let metadata = Metadata::deserialize(repository.clone(), metadata_hash)
         .await
         .forward::<RepositoryError>("Failed to load repository metadata")?;
 
@@ -187,20 +185,55 @@ pub async fn info_local_of(repository: Arc<RepositoryContext>) -> Result<(), Rep
         .and_then(|path| repository::repository_remote(path.to_string_lossy()).ok())
         .unwrap_or_default();
 
+    send_repository_data(
+        remote_url.into(),
+        repository.id,
+        repository.instance_id,
+        &metadata,
+    )
+}
+
+/// Emits the [`LoreEvent::RepositoryData`](event::LoreEvent::RepositoryData) event of the
+/// repository `id`, at `remote_url` and seen from the instance `instance_id`, from `metadata`, its
+/// loaded metadata blob.
+fn send_repository_data(
+    remote_url: LoreString,
+    id: RepositoryId,
+    instance_id: InstanceId,
+    metadata: &Metadata,
+) -> Result<(), RepositoryError> {
+    let data = repository::RepositoryMetadata::from_metadata(metadata)
+        .forward::<RepositoryError>("Failed to load repository metadata")?;
+    let [lock, chain] = metadata.find_typed_each(&[LOCK_ENFORCEMENT, CHAIN_ENFORCEMENT]);
     event::LoreEvent::RepositoryData(LoreRepositoryDataEventData {
-        remote_url: remote_url.into(),
-        id: repository.id,
-        instance_id: repository.instance_id,
-        name: metadata.name.into(),
-        description: metadata.description.into(),
-        default_branch: metadata.default_branch,
-        default_branch_name: metadata.default_branch_name.into(),
-        creator: metadata.creator.into(),
-        created: metadata.created,
+        remote_url,
+        id,
+        instance_id,
+        name: data.name.into(),
+        description: data.description.into(),
+        default_branch: data.default_branch,
+        default_branch_name: data.default_branch_name.into(),
+        creator: data.creator.into(),
+        created: data.created,
+        lock_enforcement: LoreEnforcement::from_entry_or_strict(
+            LOCK_ENFORCEMENT,
+            lock,
+            warn_read_as_strict,
+        ),
+        chain_enforcement: LoreEnforcement::from_entry_or_strict(
+            CHAIN_ENFORCEMENT,
+            chain,
+            warn_read_as_strict,
+        ),
     })
     .send();
-
     Ok(())
+}
+
+/// Warns that an enforcement key holds a value [`LoreEnforcement::from_entry_or_strict`] refuses,
+/// which reads as strict, as the server reads it.
+fn warn_read_as_strict(error: MetadataError) {
+    lore_warn!("{error}, read as strict");
 }
 
 /// [`info_local_of`] for cross-crate use.

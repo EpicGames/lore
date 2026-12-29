@@ -446,6 +446,7 @@ include = [
 "LoreDependencyResolveEndEventData" = "lore_dependency_resolve_end_event_data_t"
 "LoreUnmergeableDecision" = "lore_unmergeable_decision_t"
 "LoreUnmergeableSource" = "lore_unmergeable_source_t"
+"LoreEnforcement" = "lore_enforcement_t"
 "LoreVfsType" = "lore_vfs_type_t"
 "LoreRepositoryCloneArgs" = "lore_repository_clone_args_t"
 "LoreRepositoryCloneBeginEventData" = "lore_repository_clone_begin_event_data_t"

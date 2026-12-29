@@ -243,6 +243,40 @@ fn get_authorization_extracts_auth() {
     assert_eq!(authz_data, test_authz_token);
 }
 
+/// Asserts that `check` answers that the caller may not through the authorizer `refusing` builds
+/// from a denial, and fails with `failure`'s code through the one it builds from `failure`.
+async fn assert_a_denial_answers_no_and_a_failure_errs(
+    refusing: fn(Status) -> Arc<dyn RepositoryAuthorizer>,
+    failure: Status,
+    check: impl AsyncFn(&Arc<dyn RepositoryAuthorizer>) -> Result<bool, Status>,
+) {
+    let code = failure.code();
+    for (refusal, outcome) in [
+        (Status::permission_denied("denied"), Ok(false)),
+        (failure, Err(code)),
+    ] {
+        let result = check(&refusing(refusal))
+            .await
+            .map_err(|status| status.code());
+        assert_eq!(result, outcome);
+    }
+}
+
+/// An authorizer that refuses every per-action check with `refusal`.
+fn refusing_checks(refusal: Status) -> Arc<dyn RepositoryAuthorizer> {
+    Arc::new(crate::authnz::repository_authorizer::RefusingAuthorizer(
+        refusal,
+    ))
+}
+
+/// An authorizer that refuses the enumeration of a caller's grants with `refusal` and permits every
+/// per-action check, so a check that asked per action would answer that the caller may.
+fn refusing_enumeration(refusal: Status) -> Arc<dyn RepositoryAuthorizer> {
+    Arc::new(crate::authnz::repository_authorizer::RefusingEnumeration(
+        refusal,
+    ))
+}
+
 mod may_administer {
     use std::collections::HashSet;
     use std::sync::Mutex;
@@ -255,15 +289,15 @@ mod may_administer {
     /// Grants a fixed action set and records the questions asked of it.
     /// `enumerates: false` models an authorizer that answers only
     /// per-action questions.
-    struct Recording {
+    pub(super) struct Recording {
         enumerates: bool,
         actions: HashSet<String>,
-        asked: Mutex<Vec<String>>,
-        enumerated: Mutex<usize>,
+        pub(super) asked: Mutex<Vec<String>>,
+        pub(super) enumerated: Mutex<usize>,
     }
 
     impl Recording {
-        fn new(enumerates: bool, actions: &[&str]) -> Arc<Self> {
+        pub(super) fn new(enumerates: bool, actions: &[&str]) -> Arc<Self> {
             Arc::new(Self {
                 enumerates,
                 actions: actions.iter().map(ToString::to_string).collect(),
@@ -302,7 +336,7 @@ mod may_administer {
         }
     }
 
-    fn extensions_with_token() -> Extensions {
+    pub(super) fn extensions_with_token() -> Extensions {
         let mut extensions = Extensions::new();
         extensions.insert(AuthorizationToken::default());
         extensions.insert(RawToken("raw.jwt".to_string()));
@@ -492,27 +526,226 @@ mod may_administer {
 
     #[tokio::test]
     async fn a_failed_check_is_an_error_and_a_denial_is_not() {
-        for (refusal, outcome) in [
-            (Status::permission_denied("denied"), Ok(false)),
+        super::assert_a_denial_answers_no_and_a_failure_errs(
+            super::refusing_checks,
+            Status::resource_exhausted("rate limited"),
+            async |authorizer| {
+                may_administer_repository(
+                    authorizer,
+                    &extensions_with_token(),
+                    RepositoryId::default(),
+                    "alice",
+                    "mallory",
+                )
+                .await
+            },
+        )
+        .await;
+    }
+
+    /// An enumeration the authorizer denies denies the caller, and one it fails to make is an
+    /// error, each without asking per action.
+    #[tokio::test]
+    async fn a_denied_or_failed_enumeration_asks_nothing_per_action() {
+        super::assert_a_denial_answers_no_and_a_failure_errs(
+            super::refusing_enumeration,
+            Status::unavailable("down"),
+            async |authorizer| {
+                may_administer_repository(
+                    authorizer,
+                    &extensions_with_token(),
+                    RepositoryId::default(),
+                    "alice",
+                    "mallory",
+                )
+                .await
+            },
+        )
+        .await;
+    }
+}
+
+mod may_act_on_behalf {
+    use lore_server::authnz::repository_authorizer::Grants;
+    use lore_server::authnz::repository_authorizer::PartitionGrants;
+    use tonic::Request;
+
+    use super::may_administer::Recording;
+    use super::may_administer::extensions_with_token;
+    use super::*;
+    use crate::grpc::push_protected::TIERS;
+    use crate::grpc::push_protected::Tier;
+    use crate::grpc::push_protected::allow_all;
+
+    /// The repository the tokens grant on.
+    fn repository() -> RepositoryId {
+        RepositoryId::from([7u8; 16])
+    }
+
+    /// A verified token of each tier carrying `conclude-on-behalf`, `owner` or `admin` permits
+    /// acting for another user's lock, and one carrying `write` alone doesn't.
+    #[tokio::test]
+    async fn the_grant_owner_or_admin_permits_and_write_alone_does_not() {
+        for tier in TIERS {
+            for (actions, permitted) in [
+                (&["write", "conclude-on-behalf"][..], true),
+                (&["conclude-on-behalf"][..], true),
+                (&["owner", "write"][..], true),
+                (&["admin", "write"][..], true),
+                (&["write"][..], false),
+                (&["write", "push-protected", "set-protected"][..], false),
+            ] {
+                let request = tier.with_token(Request::new(()), repository(), actions);
+                assert_eq!(
+                    may_act_on_behalf(&tier.authorizer(), request.extensions(), repository())
+                        .await
+                        .expect("the check is made"),
+                    permitted,
+                    "{tier:?} {actions:?}"
+                );
+            }
+        }
+    }
+
+    /// A grant on another repository permits nothing on this one, on the tiers whose grants name
+    /// a repository.
+    #[tokio::test]
+    async fn a_grant_on_another_repository_does_not_permit() {
+        for tier in [Tier::Resource, Tier::AuthClient] {
+            let request = tier.with_token(
+                Request::new(()),
+                RepositoryId::from([8u8; 16]),
+                &["write", "conclude-on-behalf"],
+            );
+            assert!(
+                !may_act_on_behalf(&tier.authorizer(), request.extensions(), repository())
+                    .await
+                    .expect("the check is made"),
+                "{tier:?}"
+            );
+        }
+    }
+
+    /// Without authentication every caller holds write access and no elevated action, so none
+    /// acts for another user's lock: neither a caller without a token nor one whose trusted
+    /// unsigned token, which carries no verified token, names every action that would permit it.
+    #[tokio::test]
+    async fn without_authentication_no_caller_does() {
+        let mut unsigned = Extensions::new();
+        unsigned.insert(AuthorizationToken {
+            user_id: "alice".to_string(),
+            groups: Some(
+                ["owner", "admin", "conclude-on-behalf"]
+                    .map(str::to_string)
+                    .to_vec(),
+            ),
+            ..Default::default()
+        });
+        for extensions in [Extensions::new(), unsigned] {
+            assert!(
+                !may_act_on_behalf(&allow_all(), &extensions, repository())
+                    .await
+                    .expect("the check is made")
+            );
+        }
+    }
+
+    /// The grants the partition-access layer enumerated answer without a question to the
+    /// authorizer, and one enumeration answers otherwise.
+    #[tokio::test]
+    async fn one_enumeration_at_most_answers() {
+        for (actions, permitted) in [
+            (&["conclude-on-behalf"][..], true),
+            (&["admin"][..], true),
+            (&["write"][..], false),
+        ] {
+            let recording = Recording::new(true, actions);
+            let authorizer: Arc<dyn RepositoryAuthorizer> = recording.clone();
+            assert_eq!(
+                may_act_on_behalf(&authorizer, &extensions_with_token(), repository())
+                    .await
+                    .unwrap(),
+                permitted,
+                "{actions:?}"
+            );
+            assert_eq!(*recording.enumerated.lock().unwrap(), 1);
+            assert!(recording.asked.lock().unwrap().is_empty());
+
+            let recording = Recording::new(true, &[]);
+            let authorizer: Arc<dyn RepositoryAuthorizer> = recording.clone();
+            let mut extensions = extensions_with_token();
+            extensions.insert(PartitionGrants {
+                repository_id: repository(),
+                grants: Grants::Actions(actions.iter().map(ToString::to_string).collect()),
+            });
+            assert_eq!(
+                may_act_on_behalf(&authorizer, &extensions, repository())
+                    .await
+                    .unwrap(),
+                permitted,
+                "{actions:?} from the layer's grants"
+            );
+            assert_eq!(*recording.enumerated.lock().unwrap(), 0);
+            assert!(recording.asked.lock().unwrap().is_empty());
+        }
+    }
+
+    /// An authorizer that can't enumerate is asked `owner`, `admin` and then
+    /// `conclude-on-behalf`, stopping at the first it permits; the caller is permitted only
+    /// when one is.
+    #[tokio::test]
+    async fn a_non_enumerating_authorizer_is_asked_per_action() {
+        for (actions, asked, permitted) in [
+            (&["owner"][..], &["owner"][..], true),
             (
-                Status::resource_exhausted("rate limited"),
-                Err(Code::ResourceExhausted),
+                &["conclude-on-behalf"][..],
+                &["owner", "admin", "conclude-on-behalf"][..],
+                true,
+            ),
+            (
+                &["write"][..],
+                &["owner", "admin", "conclude-on-behalf"][..],
+                false,
             ),
         ] {
-            let authorizer: Arc<dyn RepositoryAuthorizer> = Arc::new(
-                crate::authnz::repository_authorizer::RefusingAuthorizer(refusal),
+            let recording = Recording::new(false, actions);
+            let authorizer: Arc<dyn RepositoryAuthorizer> = recording.clone();
+            assert_eq!(
+                may_act_on_behalf(&authorizer, &extensions_with_token(), repository())
+                    .await
+                    .unwrap(),
+                permitted,
+                "{actions:?}"
             );
-            let result = may_administer_repository(
-                &authorizer,
-                &extensions_with_token(),
-                RepositoryId::default(),
-                "alice",
-                "mallory",
-            )
-            .await
-            .map_err(|status| status.code());
-            assert_eq!(result, outcome);
+            assert_eq!(*recording.asked.lock().unwrap(), asked, "{actions:?}");
         }
+    }
+
+    /// A check the authorizer fails to make is an error, and a denial is not.
+    #[tokio::test]
+    async fn a_failed_check_is_an_error_and_a_denial_is_not() {
+        super::assert_a_denial_answers_no_and_a_failure_errs(
+            super::refusing_checks,
+            Status::resource_exhausted("rate limited"),
+            async |authorizer| {
+                may_act_on_behalf(authorizer, &extensions_with_token(), repository()).await
+            },
+        )
+        .await;
+    }
+
+    /// An enumeration the authorizer denies denies the caller, and one it fails to make is an
+    /// error, each without asking per action.
+    #[tokio::test]
+    async fn a_denied_or_failed_enumeration_asks_nothing_per_action() {
+        super::assert_a_denial_answers_no_and_a_failure_errs(
+            super::refusing_enumeration,
+            Status::unavailable("down"),
+            async |authorizer| {
+                may_act_on_behalf(authorizer, &extensions_with_token(), repository()).await
+            },
+        )
+        .await;
     }
 }
 

@@ -61,6 +61,7 @@ async fn allow_all_grants_its_fixed_set_with_or_without_a_token() {
             Action::Migrate,
             Action::PushProtected,
             Action::SetProtected,
+            Action::ConcludeOnBehalf,
         ] {
             let err = AllowAllRepositoryAuthorizer
                 .check_repository_access(token, repository, action)
@@ -737,6 +738,27 @@ fn implicit_actions_reach_the_tier_1_authorizer() {
         &lore_server::settings::AuthServiceClientSettings::DEFAULT,
     )
     .unwrap();
+}
+
+/// `implicit_actions` names each action as tokens and the auth service name it, so a name a
+/// token carries also configures the same action.
+#[test]
+fn implicit_actions_take_the_names_tokens_carry() {
+    for action in [
+        Action::Read,
+        Action::Write,
+        Action::Owner,
+        Action::Admin,
+        Action::Migrate,
+        Action::PushProtected,
+        Action::SetProtected,
+        Action::Obliterate,
+        Action::Presign,
+        Action::ConcludeOnBehalf,
+    ] {
+        let auth = auth_settings(&format!("implicit_actions = [\"{}\"]", action.as_str()));
+        assert_eq!(auth.implicit_actions(), vec![action], "{action}");
+    }
 }
 
 /// Action names are checked when the config is parsed, so a misspelt or

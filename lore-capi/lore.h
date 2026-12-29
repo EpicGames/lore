@@ -163,6 +163,14 @@ typedef enum lore_link_staged_state_t {
   LORE_LINK_STAGED_STATE_MODIFIED = 3,
 } lore_link_staged_state_t;
 
+// How a repository enforces one axis of its lock policy.
+typedef enum lore_enforcement_t {
+  // What the axis doesn't approve is refused. A repository that sets no value is strict.
+  LORE_ENFORCEMENT_STRICT = 0,
+  // What the axis doesn't approve proceeds, with a warning.
+  LORE_ENFORCEMENT_ADVISORY = 1,
+} lore_enforcement_t;
+
 // The VFS that serves the working tree of a registered instance. Its values aren't those of
 // `lore_vfs_type_t`. Here 0 is unknown and 1 is none. In `lore_vfs_type_t`, 0 is none.
 typedef enum lore_repository_instance_vfs_t {
@@ -2251,6 +2259,12 @@ typedef struct lore_repository_data_event_data_t {
   // Creation time of the repository, in milliseconds since the Unix
   // epoch.
   uint64_t created;
+  // How the repository enforces locks on unmergeable files: its `lock-enforcement` key,
+  // strict where it sets none or holds another value.
+  enum lore_enforcement_t lock_enforcement;
+  // How the repository enforces the edit chains of unmergeable files: its
+  // `chain-enforcement` key, strict where it sets none or holds another value.
+  enum lore_enforcement_t chain_enforcement;
 } lore_repository_data_event_data_t;
 
 // Data for the event emitted when a repository configuration value is read.

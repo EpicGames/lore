@@ -21,6 +21,7 @@ pub mod storage;
 pub mod storage_service;
 pub mod thinclient;
 
+use std::borrow::Cow;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::Context as TaskContext;
@@ -84,6 +85,7 @@ use tracing::info;
 use tracing::warn;
 
 use crate::auth::jwt::AuthorizationToken;
+use crate::authnz::repository_authorizer::Grants;
 use crate::authnz::repository_authorizer::PartitionGrants;
 use crate::authnz::repository_authorizer::RawToken;
 use crate::authnz::repository_authorizer::RepositoryAuthorizer;
@@ -623,27 +625,19 @@ impl RepositoryAdministration {
 
 /// Answered from the grants the partition-access layer enumerated for
 /// `repository` when the request carries them, else from one enumeration,
-/// else per action. `Err` when a check failed rather than denied.
+/// else per action ([`caller_grants`]). `Err` when a check failed rather than
+/// denied.
 pub async fn repository_administration(
     authorizer: &Arc<dyn RepositoryAuthorizer>,
     extensions: &Extensions,
     repository: RepositoryId,
 ) -> Result<RepositoryAdministration, Status> {
     let token = get_verified_token(extensions);
-    let enumerated;
-    let grants = if let Some(grants) = extensions
-        .get::<PartitionGrants>()
-        .filter(|grants| grants.repository_id == repository)
-    {
-        Some(&grants.grants)
-    } else {
-        match authorizer.granted_actions(token.as_ref(), repository).await {
-            Ok(grants) => enumerated = grants,
-            Err(status) if is_denial(&status) => return Ok(RepositoryAdministration::Denied),
-            Err(status) => return Err(status),
-        }
-        enumerated.as_ref()
+    let Some(grants) = caller_grants(&**authorizer, extensions, token.as_ref(), repository).await?
+    else {
+        return Ok(RepositoryAdministration::Denied);
     };
+    let grants = grants.held();
     if grants.is_some_and(|grants| !grants.reachable()) {
         return Ok(RepositoryAdministration::Unreachable);
     }
@@ -661,6 +655,86 @@ pub async fn repository_administration(
             RepositoryAdministration::CreatorOnly
         },
     )
+}
+
+/// Whether the caller may act for another user's lock in `repository`: conclude its session,
+/// and count as its session on its holder branch. An `owner`, an `admin`, or a caller granted
+/// [`Action::ConcludeOnBehalf`] may. Without authentication no caller holds any of them: every
+/// caller is the same user, or, on a server that trusts unsigned identities, the user its unsigned
+/// token names, which no check verifies. A caller compares the lock's user with its own first and
+/// asks this only where they differ.
+///
+/// Answered as [`repository_administration`] is, from [`caller_grants`]: in memory where the
+/// request carries the partition-access layer's grants, from one enumeration otherwise, and per
+/// action, up to three questions, of an authorizer that can't enumerate. `Err` when a check
+/// failed rather than denied.
+pub async fn may_act_on_behalf(
+    authorizer: &Arc<dyn RepositoryAuthorizer>,
+    extensions: &Extensions,
+    repository: RepositoryId,
+) -> Result<bool, Status> {
+    let token = get_verified_token(extensions);
+    let Some(grants) = caller_grants(&**authorizer, extensions, token.as_ref(), repository).await?
+    else {
+        return Ok(false);
+    };
+    for action in [Action::Owner, Action::Admin, Action::ConcludeOnBehalf] {
+        if permits_with(
+            &**authorizer,
+            grants.held(),
+            token.as_ref(),
+            repository,
+            action,
+        )
+        .await?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// How a caller's action checks are answered once [`caller_grants`] hasn't denied the caller.
+enum CallerGrants<'a> {
+    /// From the caller's grants, in memory: borrowed from the request where the partition-access
+    /// layer enumerated them, owned where enumerated here.
+    Held(Cow<'a, Grants>),
+    /// By the authorizer, which can't enumerate, one question per action.
+    PerAction,
+}
+
+impl CallerGrants<'_> {
+    /// The grants that answer each action check in memory, `None` where the authorizer is asked.
+    fn held(&self) -> Option<&Grants> {
+        match self {
+            Self::Held(grants) => Some(grants),
+            Self::PerAction => None,
+        }
+    }
+}
+
+/// The grants of the caller of `extensions`, holding `token`, on `repository`, for a run of action
+/// checks: those the partition-access layer enumerated when the request carries them for
+/// `repository`, at no cost, else one enumeration by `authorizer`. `None` where the authorizer
+/// denied the enumeration, and `Err` where it failed rather than denied.
+async fn caller_grants<'a>(
+    authorizer: &dyn RepositoryAuthorizer,
+    extensions: &'a Extensions,
+    token: Option<&VerifiedToken<'_>>,
+    repository: RepositoryId,
+) -> Result<Option<CallerGrants<'a>>, Status> {
+    if let Some(grants) = extensions
+        .get::<PartitionGrants>()
+        .filter(|grants| grants.repository_id == repository)
+    {
+        return Ok(Some(CallerGrants::Held(Cow::Borrowed(&grants.grants))));
+    }
+    match authorizer.granted_actions(token, repository).await {
+        Ok(Some(grants)) => Ok(Some(CallerGrants::Held(Cow::Owned(grants)))),
+        Ok(None) => Ok(Some(CallerGrants::PerAction)),
+        Err(status) if is_denial(&status) => Ok(None),
+        Err(status) => Err(status),
+    }
 }
 
 /// Whether `user_id` may administer `repository`, recorded as created by

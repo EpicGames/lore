@@ -536,6 +536,10 @@ pub struct Metadata {
 /// and the tag written into the buffer cannot disagree.
 pub use crate::interface::LoreMetadataType as MetadataType;
 
+/// A key's value and type as [`Metadata::find_typed`] reads it, `None` where the metadata doesn't
+/// hold the key.
+pub type TypedEntry<'a> = Result<Option<(&'a [u8], MetadataType)>, MetadataError>;
+
 impl TryFrom<u32> for MetadataType {
     type Error = MetadataError;
 
@@ -897,6 +901,37 @@ impl Metadata {
                 resource: "metadata key".into(),
             }
             .into()
+        })
+    }
+
+    /// The value and the type tag of the first entry under each of `keys`, in their order, a key
+    /// named twice found in both its slots, `None` for a key the metadata doesn't hold, from one
+    /// scan of its entries that stops once it has found them all. Costs, per entry it reads, a
+    /// comparison with each of `keys` not found yet, and allocates nothing.
+    pub fn first_entries<const N: usize>(&self, keys: &[&str; N]) -> [Option<(&[u8], u32)>; N] {
+        let mut found = [None; N];
+        let mut missing = N;
+        for (entry, value, tag) in self.entries() {
+            for (at, key) in keys.iter().enumerate() {
+                if found[at].is_none() && key.as_bytes() == entry {
+                    found[at] = Some((value, tag));
+                    missing -= 1;
+                }
+            }
+            if missing == 0 {
+                break;
+            }
+        }
+        found
+    }
+
+    /// [`Self::find_typed`] for each of `keys`, in their order, from one scan of the entries
+    /// ([`Self::first_entries`]): a key's tag this build doesn't know fails that key alone.
+    pub fn find_typed_each<const N: usize>(&self, keys: &[&str; N]) -> [TypedEntry<'_>; N] {
+        self.first_entries(keys).map(|entry| {
+            entry
+                .map(|(value, tag)| Ok((value, MetadataType::try_from(tag)?)))
+                .transpose()
         })
     }
 

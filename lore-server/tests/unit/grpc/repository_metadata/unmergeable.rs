@@ -25,7 +25,7 @@ use lore_revision::unmergeable::Unmergeability;
 use lore_revision::unmergeable::UnmergeableSource;
 use lore_revision::unmergeable::decide;
 use lore_server::grpc::get_write_token;
-use lore_server::grpc::repository_metadata::unmergeable_extensions;
+use lore_server::grpc::repository_metadata::lock_policy;
 use lore_storage::hash::hash_string;
 
 use super::Fixture;
@@ -95,9 +95,10 @@ async fn decide_all(
     let _counting = read_counting::count(CountedRead::Name);
     let names = read_counting::thread_count(CountedRead::Name);
     let started = Instant::now();
-    let extensions = unmergeable_extensions(repository.clone())
+    let extensions = lock_policy(repository.clone())
         .await
-        .expect("the list reads");
+        .expect("the list reads")
+        .extensions;
     let list_read = started.elapsed();
     let mut decisions = Vec::with_capacity(files.len());
     for &file in files {
@@ -177,9 +178,10 @@ async fn a_value_that_is_no_text_reads_as_an_empty_list() {
                 .set_typed(UNMERGEABLE, value, kind)
                 .expect("the value sets");
             store_repository_metadata(&repository, &stored).await;
-            let extensions = unmergeable_extensions(repository.clone())
+            let extensions = lock_policy(repository.clone())
                 .await
-                .expect("the list reads");
+                .expect("the list reads")
+                .extensions;
             assert!(extensions.is_empty(), "{value:?} as {kind:?}");
         }
     })

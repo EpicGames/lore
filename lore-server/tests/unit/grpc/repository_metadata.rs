@@ -3,8 +3,10 @@
 //! Who may write repository metadata, on both repository services: every write takes write
 //! access, and a change of the unmergeable key also takes repository administration, with
 //! authentication on and off, and no write adds, changes or removes a read-only key. The server's
-//! decision against the stored list is in [`unmergeable`], and the read-only key rule on its own
-//! in [`read_only`].
+//! decision against the stored list is in [`unmergeable`], the enforcement keys and the lock
+//! policy a request reads in [`enforcement`], and the read-only key rule on its own in
+//! [`read_only`].
+mod enforcement;
 mod read_only;
 mod unmergeable;
 
@@ -15,6 +17,8 @@ use lore_base::types::Hash;
 use lore_revision::lore::RepositoryId;
 use lore_revision::metadata::Metadata;
 use lore_revision::metadata::MetadataType;
+use lore_revision::metadata::repository::CHAIN_ENFORCEMENT;
+use lore_revision::metadata::repository::LOCK_ENFORCEMENT;
 use lore_revision::metadata::repository::READ_ONLY_KEYS;
 use lore_revision::metadata::repository::UNMERGEABLE;
 use lore_revision::repository;
@@ -30,7 +34,7 @@ use lore_server::grpc::handlers::repository_metadata_set as legacy;
 use lore_server::grpc::repository::v1::repository_create as v1_create;
 use lore_server::grpc::repository::v1::repository_delete as v1_delete;
 use lore_server::grpc::repository::v1::repository_metadata_set as v1;
-use lore_server::grpc::repository_metadata::changes_unmergeable;
+use lore_server::grpc::repository_metadata::changed_keys;
 use lore_server::hooks::HookDispatcher;
 use rand::random;
 use tonic::Code;
@@ -912,6 +916,34 @@ fn a_write_changes_the_list_where_its_entry_differs() {
         (metadata("a", Some("psd")), longer, false),
         (with_other(), moved_list, true),
     ] {
-        assert_eq!(changes_unmergeable(&current, &proposed), unmergeable);
+        assert_eq!(
+            changed_keys(&current, &proposed),
+            [unmergeable, false, false]
+        );
+    }
+    let enforced = |key: &str, value: &str| {
+        let mut metadata = metadata("a", Some("psd"));
+        metadata.set_string(key, value).expect("the key sets");
+        metadata
+    };
+    for (key, expected) in [
+        (LOCK_ENFORCEMENT, [false, true, false]),
+        (CHAIN_ENFORCEMENT, [false, false, true]),
+    ] {
+        assert_eq!(
+            changed_keys(&metadata("a", Some("psd")), &enforced(key, "advisory")),
+            expected,
+            "{key} added"
+        );
+        assert_eq!(
+            changed_keys(&enforced(key, "strict"), &enforced(key, "advisory")),
+            expected,
+            "{key} changed"
+        );
+        assert_eq!(
+            changed_keys(&enforced(key, "advisory"), &enforced(key, "advisory")),
+            [false; 3],
+            "{key} kept"
+        );
     }
 }

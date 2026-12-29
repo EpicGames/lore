@@ -24,6 +24,7 @@ use crate::errors::PayloadNotFound;
 use crate::errors::SlowDown;
 use crate::errors::WriteRequired;
 use crate::event;
+use crate::lock::enforcement::LoreEnforcement;
 use crate::lore::Hash;
 use crate::metadata::Metadata;
 use crate::metadata::MetadataType;
@@ -36,6 +37,16 @@ use crate::repository::RepositoryContext;
 /// no extension is unmergeable.
 pub const UNMERGEABLE: &str = "unmergeable";
 
+/// The key holding how the repository enforces locks on unmergeable files, `strict` or
+/// `advisory`, as [`LoreEnforcement`] reads it.
+/// Absent, it's `strict`.
+pub const LOCK_ENFORCEMENT: &str = "lock-enforcement";
+
+/// The key holding how the repository enforces the edit chains of unmergeable files, `strict` or
+/// `advisory`, as [`LoreEnforcement`] reads it.
+/// Absent, it's `strict`.
+pub const CHAIN_ENFORCEMENT: &str = "chain-enforcement";
+
 /// Keys that cannot be added, modified or removed via the metadata API.
 pub const READ_ONLY_KEYS: &[&str] = &[
     repository::NAME,
@@ -45,8 +56,8 @@ pub const READ_ONLY_KEYS: &[&str] = &[
     repository::CREATED,
 ];
 
-/// All built-in keys. These cannot be removed via clear, but `description` and [`UNMERGEABLE`]
-/// can be overwritten via set.
+/// All built-in keys. These cannot be removed via clear, but `description`, [`UNMERGEABLE`],
+/// [`LOCK_ENFORCEMENT`] and [`CHAIN_ENFORCEMENT`] can be overwritten via set.
 pub const BUILT_IN_KEYS: &[&str] = &[
     repository::NAME,
     repository::DESCRIPTION,
@@ -55,6 +66,8 @@ pub const BUILT_IN_KEYS: &[&str] = &[
     repository::CREATOR,
     repository::CREATED,
     UNMERGEABLE,
+    LOCK_ENFORCEMENT,
+    CHAIN_ENFORCEMENT,
 ];
 
 #[error_set]
@@ -231,7 +244,10 @@ pub fn get_boxed(
 /// Set one or more metadata key-value pairs on the current repository. Always contacts the remote.
 ///
 /// `keys`, `values`, and `formats` must be parallel slices of equal length. For binary values,
-/// the value is treated as a file path whose contents are stored in the immutable store.
+/// the value is treated as a file path whose contents are stored in the immutable store. A value
+/// of [`LOCK_ENFORCEMENT`] or [`CHAIN_ENFORCEMENT`] other than the text `strict` or `advisory`, a
+/// binary one included, is refused with [`InvalidArguments`] before anything is read or uploaded,
+/// as the server refuses it ([`LoreEnforcement::from_value`]): at most two key comparisons per key.
 pub(crate) async fn set(
     repo: Arc<RepositoryContext>,
     keys: &[&[u8]],
@@ -250,7 +266,7 @@ pub(crate) async fn set(
         .into());
     }
 
-    for key_bytes in keys.iter() {
+    for ((key_bytes, value), format) in keys.iter().zip(values).zip(formats) {
         let key = std::str::from_utf8(key_bytes).internal("invalid key encoding")?;
         validate_key(key)?;
         if is_read_only_key(key) {
@@ -258,6 +274,10 @@ pub(crate) async fn set(
                 reason: format!("cannot set read-only key '{key}'"),
             }
             .into());
+        }
+        if key == LOCK_ENFORCEMENT || key == CHAIN_ENFORCEMENT {
+            LoreEnforcement::from_value(key, value, *format)
+                .forward::<RepositoryMetadataError>("checking an enforcement key")?;
         }
     }
 

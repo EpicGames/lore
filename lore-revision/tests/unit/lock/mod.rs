@@ -2,5 +2,6 @@
 // SPDX-License-Identifier: MIT
 
 mod causal;
+mod enforcement;
 mod file;
 mod util;

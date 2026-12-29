@@ -1287,3 +1287,22 @@ fn holds_value_refuses_a_type_this_build_does_not_know() {
         );
     }
 }
+
+/// A key asked for twice is found in each of its slots, from the one scan of the entries.
+#[test]
+fn a_key_asked_for_twice_is_found_in_both_slots() {
+    let metadata = metadata_of(&[("a", "1"), ("b", "2")]);
+    let [first, missing, second] = metadata.first_entries(&["b", "c", "b"]);
+    assert_eq!(first.map(|(value, _)| value), Some(&b"2"[..]));
+    assert_eq!(missing, None);
+    assert_eq!(second.map(|(value, _)| value), Some(&b"2"[..]));
+    let [first, second] = metadata.find_typed_each(&["a", "a"]);
+    assert_eq!(
+        first.expect("a known tag").map(|(value, _)| value),
+        Some(&b"1"[..])
+    );
+    assert_eq!(
+        second.expect("a known tag").map(|(value, _)| value),
+        Some(&b"1"[..])
+    );
+}

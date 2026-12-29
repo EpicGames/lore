@@ -12,6 +12,7 @@ use lore_base::error::InvalidArguments;
 use crate::metadata::Metadata;
 use crate::metadata::MetadataError;
 use crate::metadata::MetadataType;
+use crate::metadata::TypedEntry;
 use crate::metadata::repository::UNMERGEABLE;
 use crate::node::Node;
 use crate::node::NodeFileMode;
@@ -90,7 +91,13 @@ impl UnmergeableExtensions {
     /// The list `metadata` holds under [`UNMERGEABLE`]: empty where the key is absent, and
     /// [`InvalidArguments`] where it holds a value other than UTF-8 text.
     pub fn from_metadata(metadata: &Metadata) -> Result<Self, MetadataError> {
-        let Some((value, kind)) = metadata.find_typed(UNMERGEABLE)? else {
+        Self::from_entry(metadata.find_typed(UNMERGEABLE))
+    }
+
+    /// The list `entry`, the value and type of [`UNMERGEABLE`] as [`Metadata::find_typed`] reads
+    /// it, gives: as [`Self::from_metadata`] reads it.
+    pub fn from_entry(entry: TypedEntry<'_>) -> Result<Self, MetadataError> {
+        let Some((value, kind)) = entry? else {
             return Ok(Self::default());
         };
         match (kind, std::str::from_utf8(value)) {

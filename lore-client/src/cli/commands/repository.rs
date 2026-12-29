@@ -390,6 +390,12 @@ pub enum RepositoryCommands {
     Status(RepositoryStatusArgs),
 
     /// Get info about a repository
+    ///
+    /// Shows the repository's name, ID, description, remote URL, default branch, creator and
+    /// creation time, and, inside an instance, the instance's ID. It also shows the enforcement
+    /// the repository sets for each axis of its lock policy, `strict` or `advisory`: the lock axis
+    /// (repository metadata key `lock-enforcement`) and the chain axis (`chain-enforcement`). A
+    /// repository that sets neither key is strict on both.
     Info(RepositoryInfoArgs),
 
     /// List repositories
@@ -987,6 +993,18 @@ pub fn handle_repository_info(globals: LoreGlobalArgs, args: &RepositoryInfoArgs
                         anstyle::Reset
                     );
                 }
+                println!(
+                    "{}Lock enforcement:{} {}",
+                    CommonStyles::HEADERS,
+                    anstyle::Reset,
+                    data.lock_enforcement.as_str()
+                );
+                println!(
+                    "{}Chain enforcement:{} {}",
+                    CommonStyles::HEADERS,
+                    anstyle::Reset,
+                    data.chain_enforcement.as_str()
+                );
                 if !data.instance_id.is_zero() {
                     println!(
                         "{}Instance:{} {}",
