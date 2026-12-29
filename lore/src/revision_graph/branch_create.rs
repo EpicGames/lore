@@ -37,8 +37,8 @@ use lore_revision::repository;
 use lore_revision::repository::RepositoryContext;
 use lore_revision::scope;
 use lore_revision::util::time::timestamp;
+use lore_transport::BranchCreateError;
 use lore_transport::BranchRecord;
-use lore_transport::ProtocolError;
 use lore_transport::Revision;
 
 use crate::call_delegation::dispatch_call;
@@ -738,16 +738,18 @@ async fn create_remote(
 /// record a query of the branch's name answered after it, where the query answered one. A live
 /// record of `id` means the remote created the branch and only its answer was lost, so the create
 /// goes on with that record. A live record of another branch means the name is taken. A refusal of
-/// the caller, an overloaded remote and a lost connection keep their codes, and any other refusal
-/// can't be attributed.
+/// the create's arguments, such as the scope the branch would be in or a branch-create hook's
+/// refusal, a refusal naming a blob the remote lacks, a refusal of the caller, an overloaded remote
+/// and a lost connection keep their codes, and any other refusal can't be attributed.
 ///
 /// # Errors
 ///
-/// `BranchAlreadyExists`, `NotAuthorized`, `NotAuthenticated`, `SlowDown`, `Disconnected`,
-/// `Maintenance`, and otherwise `Internal` with the remote's message.
+/// `BranchAlreadyExists`, `InvalidArguments`, `AddressNotFound`, `NotAuthorized`,
+/// `NotAuthenticated`, `SlowDown`, `Disconnected`, `Maintenance`, and otherwise `Internal` with the
+/// remote's message.
 #[lore_macro::test_pub]
 pub(crate) fn classify_create_refusal(
-    err: ProtocolError,
+    err: BranchCreateError,
     confirming: Option<BranchRecord>,
     id: BranchId,
 ) -> Result<BranchRecord, RevisionGraphError> {
@@ -765,6 +767,9 @@ pub(crate) fn classify_create_refusal(
             ));
         }
         _ => {}
+    }
+    if err.is_invalid_arguments() || err.is_address_not_found() {
+        return Err(err).forward_any::<RevisionGraphError>("the remote refused the branch create");
     }
     Err(RevisionGraphError::remote_refusal(
         err,

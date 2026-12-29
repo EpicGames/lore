@@ -29,8 +29,10 @@ use lore_proto::lore::repository::v1::ScopePurgeResponse;
 use lore_proto::lore::repository::v1::ScopeRenameRequest;
 use lore_proto::lore::repository::v1::ScopeRenameResponse;
 use lore_proto::lore::repository::v1::repository_service_server::RepositoryService;
+use lore_revision::lock::causal::metrics::CausalLockInstrumentProvider;
 use lore_revision::notification::NotificationSender;
 use lore_telemetry::InstrumentProvider;
+use opentelemetry::metrics::Counter;
 use tonic::Request;
 use tonic::Response;
 use tonic::Status;
@@ -43,6 +45,7 @@ use super::repository_list;
 use super::repository_metadata_get;
 use super::repository_metadata_set;
 use super::repository_rename;
+use super::scope;
 use super::scope_archive;
 use super::scope_create;
 use super::scope_get;
@@ -86,8 +89,12 @@ pub struct LoreRepositoryV1Service {
     forwarded_requests: Option<Arc<dyn ForwardedRequests>>,
     rpc_timeout: Duration,
     instrument_provider: RepositoryServiceInstrumentProvider,
+    /// The counter of the scope lifecycle writes, [`scope::lifecycle_counter`].
+    lifecycle: Counter<u64>,
     /// The causal lock store, where the server's lock-store mode builds one.
     causal_lock_store: Option<CausalStore>,
+    /// The scope purges running on this server, which a purge sent again awaits.
+    purges: Arc<scope_purge::PurgesInFlight>,
 }
 
 impl LoreRepositoryV1Service {
@@ -115,7 +122,9 @@ impl LoreRepositoryV1Service {
             forwarded_requests,
             rpc_timeout,
             instrument_provider: RepositoryServiceInstrumentProvider,
+            lifecycle: scope::lifecycle_counter(&CausalLockInstrumentProvider),
             causal_lock_store,
+            purges: Arc::default(),
         }
     }
 }
@@ -254,7 +263,8 @@ impl RepositoryService for LoreRepositoryV1Service {
                 &self.authorizer,
                 self.immutable_store.clone(),
                 self.mutable_store.clone(),
-                &self.instrument_provider,
+                self.notification_sender.clone(),
+                &self.lifecycle,
             ),
         )
         .await
@@ -288,7 +298,8 @@ impl RepositoryService for LoreRepositoryV1Service {
                 &self.authorizer,
                 self.immutable_store.clone(),
                 self.mutable_store.clone(),
-                &self.instrument_provider,
+                self.notification_sender.clone(),
+                &self.lifecycle,
             ),
         )
         .await
@@ -305,7 +316,8 @@ impl RepositoryService for LoreRepositoryV1Service {
                 &self.authorizer,
                 self.immutable_store.clone(),
                 self.mutable_store.clone(),
-                &self.instrument_provider,
+                self.notification_sender.clone(),
+                &self.lifecycle,
             ),
         )
         .await
@@ -323,7 +335,9 @@ impl RepositoryService for LoreRepositoryV1Service {
                 self.immutable_store.clone(),
                 self.mutable_store.clone(),
                 self.causal_lock_store.as_ref(),
-                &self.instrument_provider,
+                self.notification_sender.clone(),
+                &self.lifecycle,
+                &self.purges,
             ),
         )
         .await

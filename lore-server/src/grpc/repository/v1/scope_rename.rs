@@ -5,9 +5,10 @@ use std::sync::Arc;
 use lore_base::runtime::LORE_CONTEXT;
 use lore_proto::lore::repository::v1::ScopeRenameRequest;
 use lore_proto::lore::repository::v1::ScopeRenameResponse;
+use lore_revision::notification::NotificationSender;
 use lore_revision::scope;
 use lore_revision::scope::ScopeVerb;
-use lore_telemetry::InstrumentProvider;
+use opentelemetry::metrics::Counter;
 use tonic::Request;
 use tonic::Response;
 use tonic::Status;
@@ -30,7 +31,8 @@ pub async fn handler(
     authorizer: &Arc<dyn RepositoryAuthorizer>,
     immutable_store: Arc<dyn lore_storage::ImmutableStore>,
     mutable_store: Arc<dyn lore_storage::MutableStore>,
-    instrument_provider: &(impl InstrumentProvider + Clone + Send + 'static),
+    notification_sender: Arc<dyn NotificationSender>,
+    lifecycle: &Counter<u64>,
 ) -> Result<Response<ScopeRenameResponse>, Status> {
     let caller = CallerContext::from_original_request(&request)?;
     let (_, extensions, req) = request.into_parts();
@@ -47,7 +49,8 @@ pub async fn handler(
             id,
             &caller.user_id,
             ScopeVerb::Rename,
-            instrument_provider.clone(),
+            lifecycle.clone(),
+            notification_sender,
             move || async move { scope::rename_stacked_in_debug(repository, id, &name).await },
         )
         .await?;

@@ -359,19 +359,20 @@ pub(crate) struct BranchWriteFollowUp<P> {
 
 /// Creates `branch` in `repository`, as `lore_revision::branch::create_at` does without a dry run
 /// or linked repositories, in the scope [`new_branch_scope`] resolves from `scope`, the scope the
-/// request names, in a task that runs to its end ([`run_detached`]). A default-scope branch
-/// stores no `scope` key, whether the request named the default scope or the branch inherited it.
-/// A create that restores the branch records the scope the request names, and keeps the branch's
-/// scope where it names none. A create that names no scope is refused with `FailedPrecondition`
-/// where the scope the restored branch keeps, or the scope a new branch inherits from an archived
-/// branch, is purged ([`lore_revision::branch::CreateScope::InheritedKnown`]): that check reads the
-/// scope's metadata key once, and not for the default scope or a scope inherited from a live
-/// branch. The scope is resolved after the create's argument checks
-/// ([`lore_revision::branch::check_create_arguments`]) and before it writes anything: where the
-/// scope is refused, the task answers that refusal and writes nothing. Once the create succeeds,
-/// the task sends its notification, spawns its post hooks and counts it, with what `follow_up`
-/// holds. A request dropped part way stops neither the create between its writes nor what follows
-/// it.
+/// request names, in a task that runs to its end ([`run_detached`]). A default-scope branch stores
+/// no `scope` key, whether the request named the default scope or the branch inherited it. A create
+/// that restores the branch records the scope the request names, and keeps the branch's scope where
+/// it names none. A create that names no scope is refused with `FailedPrecondition` where the scope
+/// the restored branch keeps, or the scope a new branch inherits from an archived branch, is purged
+/// or marked for purging when the create checks it
+/// ([`lore_revision::branch::CreateScope::InheritedUnpurged`]): that check reads the scope's
+/// metadata key and, only where the key holds metadata, the metadata, one immutable store read, and
+/// reads nothing for the default scope or a scope inherited from a live branch. The scope is resolved after the create's argument
+/// checks ([`lore_revision::branch::check_create_arguments`]) and before it writes anything: where
+/// the scope is refused, the task answers that refusal and writes nothing. Once the create
+/// succeeds, the task sends its notification, spawns its post hooks and counts it, with what
+/// `follow_up` holds. A request dropped part way stops neither the create between its writes nor
+/// what follows it.
 ///
 /// Not an `async fn`, which would hold its arguments until its first poll, and spawn only then.
 #[allow(clippy::too_many_arguments)]
@@ -443,7 +444,7 @@ async fn new_branch_scope(
         return lore_revision::branch::inherited_scope(repository.clone(), stack)
             .await
             .filter_slow_down()?
-            .map(lore_revision::branch::CreateScope::InheritedKnown)
+            .map(lore_revision::branch::CreateScope::InheritedUnpurged)
             .warn_map_err(|err| Status::internal(err.to_string()));
     };
     let live = lore_revision::scope::is_live(repository.clone(), named)
@@ -459,11 +460,11 @@ async fn new_branch_scope(
     Ok(lore_revision::branch::CreateScope::Named(named))
 }
 
-/// The status of a create refused with `err` because the branch would be in a purged scope, which
-/// names the scope as `err` describes it ([`described`]).
+/// The status of a create refused with `err` because the branch would be in a scope a purge removed
+/// or is removing, which names the scope as `err` describes it ([`described`]).
 fn purged_scope_status(err: &BranchError) -> Status {
     Status::failed_precondition(format!(
-        "The branch's scope is gone, as it was purged ({}): name another scope to restore or \
+        "The branch's scope is purged or being purged ({}): name another scope to restore or \
          create the branch, or merge the branch by its ID",
         described(err)
     ))

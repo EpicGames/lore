@@ -9,6 +9,7 @@ use futures::StreamExt;
 use lore_base::error::AddressNotFound;
 use lore_base::types::Hash;
 use lore_transport::error::ProtocolError;
+use lore_transport::error::branch_create_error;
 use lore_transport::error::branch_push_error;
 use lore_transport::error::repository_rename_error;
 use tokio_stream::wrappers::TcpListenerStream;
@@ -573,6 +574,25 @@ fn an_unmarked_refusal_of_a_branch_push_is_internal() {
     let refused = branch_push_error(Status::failed_precondition("refused by a hook"));
 
     assert!(refused.is_internal(), "{refused:?}");
+}
+
+/// A branch create the remote refuses with `FAILED_PRECONDITION` and no details, as Lore Server
+/// refuses a branch in a purged scope, is `InvalidArguments`. One it refuses for a missing fragment
+/// is `AddressNotFound`, and another status maps as any call's does.
+#[test]
+fn a_refused_branch_create_is_invalid_arguments() {
+    let refused = branch_create_error(Status::failed_precondition("the scope is purged"));
+    let missing = branch_create_error(Status::from(ProtocolError::from(missing_address())));
+    let unavailable = branch_create_error(Status::unavailable("restarting"));
+    let internal = branch_create_error(Status::internal("store write failed"));
+
+    assert!(
+        refused.is_invalid_arguments()
+            && missing.is_address_not_found()
+            && unavailable.is_disconnected()
+            && internal.is_internal(),
+        "{refused:?}; {missing:?}; {unavailable:?}; {internal:?}"
+    );
 }
 
 fn rename_error(status: Status) -> lore_transport::error::RepositoryRenameError {

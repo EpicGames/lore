@@ -25,8 +25,10 @@ use super::RequestScopedCounter;
 use super::grpc_retry;
 use super::handle_error;
 use super::handle_error_as;
+use crate::error::BranchCreateError;
 use crate::error::BranchPushError;
 use crate::error::ProtocolError;
+use crate::error::branch_create_error;
 use crate::error::branch_push_error;
 use crate::types::BranchListResponse;
 use crate::types::BranchPushResponse;
@@ -58,7 +60,8 @@ impl RevisionService {
 
     /// Creates the branch `branch` at the remote with the given name, category, creator and stack,
     /// in `scope` where it names one, and returns the remote's record of it. Without `scope` the
-    /// request names none, and the remote has the branch inherit its scope.
+    /// request names none, and the remote has the branch inherit its scope. A refusal maps as
+    /// [`branch_create_error`] describes.
     #[allow(clippy::too_many_arguments)]
     pub async fn branch_create(
         &self,
@@ -68,7 +71,7 @@ impl RevisionService {
         creator: &str,
         stack: &[BranchPoint],
         scope: Option<ScopeId>,
-    ) -> Result<BranchRecord, ProtocolError> {
+    ) -> Result<BranchRecord, BranchCreateError> {
         lore_debug!("Creating remote branch {name} ({branch}) with stack {stack:?}");
         let _ = RequestScopedCounter::new(self.request_inflight.clone());
 
@@ -89,15 +92,13 @@ impl RevisionService {
                 Ok(response) => {
                     break response.into_inner();
                 }
-                Err(status) => {
-                    handle_error(&mut retry, status).await?;
-                }
+                Err(status) => handle_error_as(&mut retry, status, branch_create_error).await?,
             }
         };
 
         let branch_record = response
             .branch
-            .ok_or_else(|| ProtocolError::internal("BranchCreate response missing branch"))?;
+            .ok_or_else(|| BranchCreateError::internal("BranchCreate response missing branch"))?;
         Ok(branch_record_from_v1(branch_record))
     }
 

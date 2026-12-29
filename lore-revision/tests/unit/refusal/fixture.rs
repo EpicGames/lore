@@ -176,8 +176,8 @@ impl Revision for RefusingRevision {
         _: &str,
         _: &[BranchPoint],
         _: Option<lore_revision::scope::ScopeId>,
-    ) -> Result<BranchRecord, ProtocolError> {
-        Err(refusal())
+    ) -> Result<BranchRecord, lore_transport::BranchCreateError> {
+        Err(refusal().into())
     }
 
     async fn branch_delete(&self, _: BranchId) -> Result<(), ProtocolError> {

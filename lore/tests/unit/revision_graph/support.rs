@@ -776,8 +776,8 @@ impl Revision for NamingRevision {
         _: &str,
         _: &[BranchPoint],
         _: Option<lore_revision::scope::ScopeId>,
-    ) -> Result<BranchRecord, ProtocolError> {
-        Err(not_served())
+    ) -> Result<BranchRecord, lore_transport::BranchCreateError> {
+        Err(not_served().into())
     }
 
     async fn branch_delete(&self, branch: BranchId) -> Result<(), ProtocolError> {

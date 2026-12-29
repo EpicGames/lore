@@ -1031,19 +1031,25 @@ A *scope*, a group of branches that share each file's lock, has the same lifecyc
 removes its name's mapping and keeps its metadata, and restoring it puts a mapping back. A scope can
 also be renamed. Unlike a branch, a scope can be purged, which can't be undone: the scope is
 archived, and its metadata and the latest entries it holds for each file are removed; locks held in
-it stay. A purge is refused while a live branch is in the scope. Once a purge has marked the scope,
-the scope can't be restored, and a purge that stopped partway is finished by purging the scope
-again. Once purged, the scope's ID is free again. A repository's default scope is the exception:
-it's implicit, with an ID derived from the repository's and no entries in the mutable store, and it
-can't be renamed, archived or purged.
+it stay. The purge runs as work that outlives its request, so a request that ends first answers
+without its outcome. A purge is refused while a live branch is in the scope. Once a purge has
+marked the scope, the scope can't be restored, a branch restore that would keep it and a branch
+create that would inherit it from an archived branch are refused where they check the scope after
+the mark, and a purge that stopped partway is finished by purging the scope again. A restore or
+create that checked the scope before the mark can still leave its branch live in the removed scope:
+no compare-and-swap spans the scope and branch keys. Where the lock store's index of a scope's
+entries is eventually consistent, the purge lists the scope again once it has cleared what it
+listed, before it removes the metadata. Once purged, the scope's ID is free again. A repository's
+default scope is the exception: it's implicit, with an ID derived from the repository's and no
+entries in the mutable store, and it can't be renamed, archived or purged.
 
 Every branch belongs to one scope, which the server assigns when it creates the branch: the scope
 the request names, or else the scope of the branch's nearest ancestor the server holds, or the
 repository's default scope. Restoring an archived branch keeps its scope unless the restore names
 another. A scope a create or restore names must be live, and one that names none is refused where
-the scope it would keep or inherit has been purged. No other write changes a branch's scope. A
-branch created on an instance reaches the server on its next push, and the instance records the
-scope the server assigns.
+the scope it would keep or inherit has been purged or is marked by a purge. No other write changes a
+branch's scope. A branch created on an instance reaches the server on its next push, and the
+instance records the scope the server assigns.
 
 #### 9.4 Atomicity via compare-and-swap
 

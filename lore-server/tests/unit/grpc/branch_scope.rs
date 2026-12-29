@@ -24,7 +24,9 @@ use lore_server::grpc::handlers;
 use lore_server::grpc::revision;
 use lore_server::hooks::HookDispatcher;
 use lore_storage::KeyType;
+use lore_storage::test_util::HookedImmutableStore;
 use lore_storage::test_util::HookedStore;
+use lore_storage::test_util::ImmutableCall;
 use lore_storage::test_util::StoreCall;
 use lore_telemetry::InstrumentProvider;
 use lore_transport::grpc::REPOSITORY_ID_KEY;
@@ -274,13 +276,19 @@ impl Fixture {
             .expect("the scope is archived");
     }
 
-    /// Purges scope `id` as a purge leaves it: archived, then with no metadata.
-    async fn purge_scope(&self, id: ScopeId) {
+    /// Archives scope `id` and marks it as being purged, as a purge that stopped after its mark
+    /// leaves it, and answers the hash of the marked metadata.
+    async fn mark_scope(&self, id: ScopeId) -> Hash {
         self.archive_scope(id).await;
-        let marked = scope::mark_purging(self.context(), id)
+        scope::mark_purging(self.context(), id)
             .await
             .expect("the mark succeeds")
-            .expect("the archived scope is marked");
+            .expect("the archived scope is marked")
+    }
+
+    /// Purges scope `id` as a purge leaves it: archived, then with no metadata.
+    async fn purge_scope(&self, id: ScopeId) {
+        let marked = self.mark_scope(id).await;
         scope::remove(self.context(), id, marked)
             .await
             .expect("the removal succeeds")
@@ -547,7 +555,10 @@ async fn a_branch_inherits_its_parents_scope_through_both_surfaces() {
 
 /// A branch off a live parent in a scope other than the default inherits the scope with no read of
 /// the scope's metadata, through either surface: a purge is refused while a live branch is in the
-/// scope. A branch off an archived parent in that scope reads the scope's metadata key once.
+/// scope. A branch off an archived parent in that scope reads the scope's metadata key once, and
+/// one off an archived parent in the default scope reads it not at all. Each read of the key is
+/// followed by one immutable store read of the scope's metadata, which the check refuses a scope a
+/// purge has marked by.
 #[tokio::test]
 async fn a_branch_off_a_live_parent_makes_no_scope_read() {
     with_fixture(|mut fixture| async move {
@@ -569,6 +580,25 @@ async fn a_branch_off_a_live_parent_makes_no_scope_read() {
             .await
             .expect("the archived parent is created");
         fixture.archive(archived).await;
+        let archived_default = new_branch();
+        fixture
+            .create_v1(archived_default, "retired-default", &stack, None)
+            .await
+            .expect("the archived parent in the default scope is created");
+        fixture.archive(archived_default).await;
+        let metadata = branch::record::metadata_key::<scope::Scopes>(fixture.context(), named)
+            .await
+            .expect("the scope's metadata key reads")
+            .expect("the scope has metadata");
+        let loads = Arc::new(AtomicUsize::new(0));
+        let loaded = loads.clone();
+        fixture.immutable_store =
+            HookedImmutableStore::wrap(fixture.immutable_store.clone(), move |call, _, address| {
+                if call == ImmutableCall::Get && address.hash == metadata {
+                    loaded.fetch_add(1, Ordering::Relaxed);
+                }
+                Ok(())
+            });
         let reads = Arc::new(AtomicUsize::new(0));
         let counted = reads.clone();
         fixture.mutable_store = HookedStore::wrap(
@@ -581,9 +611,15 @@ async fn a_branch_off_a_live_parent_makes_no_scope_read() {
             },
             None,
         );
-        for (parent, expected) in [(live, 0), (archived, 1)] {
+        let default = scope::default_scope_id(fixture.repository);
+        for (parent, inherited, expected) in [
+            (live, named, 0),
+            (archived, named, 1),
+            (archived_default, default, 0),
+        ] {
             for surface in SURFACES {
                 reads.store(0, Ordering::Relaxed);
+                loads.store(0, Ordering::Relaxed);
                 let child = new_branch();
                 fixture
                     .create(
@@ -594,10 +630,10 @@ async fn a_branch_off_a_live_parent_makes_no_scope_read() {
                     )
                     .await
                     .expect("the child is created");
-                assert_eq!(fixture.scope_of(child).await, named, "{surface:?}");
+                assert_eq!(fixture.scope_of(child).await, inherited, "{surface:?}");
                 assert_eq!(
-                    reads.load(Ordering::Relaxed),
-                    expected,
+                    (reads.load(Ordering::Relaxed), loads.load(Ordering::Relaxed)),
+                    (expected, expected),
                     "{parent} {surface:?}"
                 );
             }
@@ -1123,6 +1159,72 @@ async fn a_branch_inheriting_a_purged_scope_is_refused() {
             .expect("the parent is created");
         fixture.archive(parent).await;
         fixture.purge_scope(release).await;
+        for surface in SURFACES {
+            let child = new_branch();
+            assert_eq!(
+                code(
+                    fixture
+                        .create(surface, child, "child", &[point(parent), stack[0].clone()])
+                        .await
+                ),
+                Code::FailedPrecondition,
+                "{surface:?}"
+            );
+            assert!(fixture.metadata(child).await.is_none(), "{surface:?}");
+        }
+    })
+    .await;
+}
+
+/// A restore of an archived branch whose scope a purge has marked, naming no scope, is refused
+/// through both surfaces, as a purge that stopped after its mark leaves the scope, and leaves the
+/// branch archived.
+#[tokio::test]
+async fn a_restore_into_a_marked_scope_is_refused() {
+    with_fixture(|fixture| async move {
+        let release = fixture.scope(1, "release").await;
+        let stack = [point(fixture.main().await)];
+        let branch = new_branch();
+        fixture
+            .create_v1(branch, "feature", &stack, Some(release.data().as_slice()))
+            .await
+            .expect("the branch is created");
+        fixture.archive(branch).await;
+        fixture.mark_scope(release).await;
+        for surface in SURFACES {
+            assert_eq!(
+                code(fixture.create(surface, branch, "feature", &stack).await),
+                Code::FailedPrecondition,
+                "{surface:?}"
+            );
+            assert!(
+                !fixture.name_is_claimed("feature").await,
+                "{surface:?}: the branch stays archived"
+            );
+        }
+    })
+    .await;
+}
+
+/// A branch off an archived parent whose scope a purge has marked, naming no scope, is refused
+/// through both surfaces, and nothing is written.
+#[tokio::test]
+async fn a_branch_inheriting_a_marked_scope_is_refused() {
+    with_fixture(|fixture| async move {
+        let release = fixture.scope(1, "release").await;
+        let parent = new_branch();
+        let stack = [point(fixture.main().await)];
+        fixture
+            .create_v1(
+                parent,
+                "release-line",
+                &stack,
+                Some(release.data().as_slice()),
+            )
+            .await
+            .expect("the parent is created");
+        fixture.archive(parent).await;
+        fixture.mark_scope(release).await;
         for surface in SURFACES {
             let child = new_branch();
             assert_eq!(

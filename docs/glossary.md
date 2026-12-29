@@ -672,7 +672,7 @@ Also see: branch, push.
 
 ### Purge
 
-To permanently remove what the default form of an operation leaves in place. The `--purge` option of resetting paths or removing a layer also deletes files Lore doesn't track, and `lore scope purge` removes a scope's metadata and latest entries, which archiving the scope keeps.
+To permanently remove what the default form of an operation leaves in place. The `--purge` option of resetting paths or removing a layer also deletes files Lore doesn't track, and `lore scope purge` removes a scope's metadata and latest entries, which archiving the scope keeps. A purged scope's held locks stay until they're released, concluded or expire.
 
 Also see: reset, layer, scope.
 

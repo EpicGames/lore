@@ -1767,7 +1767,7 @@ impl Revision for PagedRemote {
         _: &str,
         _: &[BranchPoint],
         scope: Option<lore_revision::scope::ScopeId>,
-    ) -> Result<BranchRecord, ProtocolError> {
+    ) -> Result<BranchRecord, lore_transport::BranchCreateError> {
         self.created_scopes
             .lock()
             .expect("the created scopes' lock")

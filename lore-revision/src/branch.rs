@@ -2607,9 +2607,9 @@ pub enum CreateScope {
     /// The scope a new branch inherits on the server, which holds the scopes
     /// ([`inherited_scope`]). A restore keeps the scope the branch holds. A create fails with
     /// [`NotFound`] where the scope a restore keeps, or the scope a new branch inherits from an
-    /// archived branch, isn't known ([`scope::is_known`]), as a purge leaves it. A scope a purge
-    /// has marked and not yet removed is known, so it passes the check.
-    InheritedKnown(InheritedScope),
+    /// archived branch, is purged or marked for purging when the create checks it
+    /// ([`scope::is_unpurged`]).
+    InheritedUnpurged(InheritedScope),
 }
 
 impl CreateScope {
@@ -2618,21 +2618,22 @@ impl CreateScope {
         match self {
             Self::Named(scope) => scope,
             Self::Inherited => None,
-            Self::InheritedKnown(inherited) => {
+            Self::InheritedUnpurged(inherited) => {
                 (inherited.scope != scope::default_scope_id(repository)).then_some(inherited.scope)
             }
         }
     }
 }
 
-/// Fails with [`NotFound`] naming scope `id` of `repository` where the scope isn't known
-/// ([`scope::is_known`]), as a purge leaves it. A scope a purge has marked and not yet removed is
-/// known, so it passes. The default scope answers with no read.
+/// Fails with [`NotFound`] naming scope `id` of `repository` where a purge removed the scope or has
+/// marked it ([`scope::is_unpurged`]). The default scope answers with no read, and any other with a
+/// read of the scope's metadata key and, where the key holds metadata, one immutable store read of
+/// the metadata.
 async fn refuse_purged_scope(
     repository: Arc<RepositoryContext>,
     id: scope::ScopeId,
 ) -> Result<(), BranchError> {
-    if scope::is_known(repository, id)
+    if scope::is_unpurged(repository, id)
         .await
         .forward_any::<BranchError>("checking that the branch's scope isn't purged")?
     {
@@ -2668,10 +2669,11 @@ pub struct CreatedBranch {
 ///
 /// The record holds the scope `scope` gives the new branch, as `create_record` records it. A
 /// restore records a scope the create names ([`CreateScope::Named`]), and keeps the scope the
-/// branch holds otherwise. With [`CreateScope::InheritedKnown`], a restore whose kept scope is
-/// purged, and a new branch that inherits a purged scope from an archived branch, fail with
-/// [`NotFound`] before anything is written ([`refuse_purged_scope`]); a scope a purge has marked
-/// and not yet removed passes.
+/// branch holds otherwise. With [`CreateScope::InheritedUnpurged`], a restore whose kept scope is
+/// purged or marked for purging when the create checks it, and a new branch that inherits such a
+/// scope from an archived branch, fail with [`NotFound`] before anything is written
+/// ([`refuse_purged_scope`]). The check doesn't hold off a purge's mark: a create that checks
+/// before the mark writes its record in the scope whatever the purge does next.
 ///
 /// A name that isn't valid, or a zero `branch`, fails with [`InvalidArguments`] before anything is
 /// written. In step 3, a parent that is zero, the branch itself, or a personal branch, or a zero
@@ -2711,7 +2713,7 @@ pub async fn create_at(
             restored: true,
         });
     }
-    if let CreateScope::InheritedKnown(inherited) = scope
+    if let CreateScope::InheritedUnpurged(inherited) = scope
         && !inherited.from_live_branch
     {
         refuse_purged_scope(repository.clone(), inherited.scope).await?;
@@ -3057,9 +3059,9 @@ async fn has_value(
 /// and stores nothing.
 ///
 /// The first swap records a scope `scope` names ([`CreateScope::Named`]) as the branch's. With
-/// [`CreateScope::InheritedKnown`], a restore whose kept scope is purged fails with [`NotFound`]
-/// before it writes anything ([`refuse_purged_scope`]); a scope a purge has marked and not yet
-/// removed passes.
+/// [`CreateScope::InheritedUnpurged`], a restore whose kept scope is purged or marked for purging
+/// when it checks the scope fails with [`NotFound`] before it writes anything
+/// ([`refuse_purged_scope`]).
 ///
 /// Not an `async fn`, which would hold a second copy of its arguments.
 #[allow(clippy::manual_async_fn, clippy::too_many_arguments)]
@@ -3091,7 +3093,7 @@ fn restore_existing_branch(
                     branch: branch.to_string(),
                 }));
             }
-            if matches!(scope, CreateScope::InheritedKnown(_)) {
+            if matches!(scope, CreateScope::InheritedUnpurged(_)) {
                 refuse_purged_scope(
                     repository.clone(),
                     self::scope(&plan.metadata, repository.id)?,

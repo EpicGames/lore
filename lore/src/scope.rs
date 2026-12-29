@@ -240,14 +240,15 @@ fn archive_local(
 )]
 #[handler(purge_local)]
 pub struct LoreScopePurgeArgs {
-    /// ID of the scope, or name of a live scope
-    pub scope: LoreString,
+    /// ID of the scope
+    pub id: LoreString,
 }
 
-/// Purges a scope of the repository, named by its ID or by the name of a live scope: the remote
-/// removes its record, its name and every latest entry, tombstone and pending mark its lock store
-/// holds for it. The remote refuses a scope that a live branch is in, and leaves it archived. The
-/// default scope fails with the invalid-arguments error before the remote is asked to purge it.
+/// Purges a scope of the repository, named by its ID: the remote removes its record, its name and
+/// every latest entry, tombstone and pending mark its lock store holds for it, and keeps the locks
+/// held in it. The remote refuses a scope that a live branch is in, and leaves it archived. An ID
+/// that isn't valid, and the default scope's ID, fail with the invalid-arguments error before the
+/// remote is asked.
 ///
 /// # Events
 ///
@@ -284,6 +285,6 @@ fn purge_local(
         callback,
         args,
         purge,
-        |repository, args| async move { remote::purge(repository, args.scope.as_str()).await },
+        |repository, args| async move { remote::purge(repository, args.id.as_str()).await },
     )
 }

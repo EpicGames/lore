@@ -1,8 +1,12 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
-//! A causal lock store whose scope index fails, or runs a step of the test, when a test arms it.
+//! A causal lock store whose scope index fails, lags, or runs a step of the test, when a test arms
+//! it.
 
 use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use futures::StreamExt;
@@ -34,6 +38,10 @@ pub(super) type BeforeClear = Box<dyn Fn() -> BoxFuture<'static, ()> + Send + Sy
 /// A step a test runs on each entry key the store's scope index streams.
 pub(super) type OnEntry = Arc<dyn Fn() + Send + Sync>;
 
+/// A step a test runs before each listing of the store's scope index, given how many listings came
+/// before it.
+pub(super) type OnListing = Box<dyn Fn(usize) -> BoxFuture<'static, ()> + Send + Sync>;
+
 /// What a [`FaultyCausalStore`] does beside forwarding to the store it wraps.
 pub(super) enum Fault {
     /// [`CausalLockStore::scope_entries`] fails.
@@ -44,6 +52,25 @@ pub(super) enum Fault {
     BeforeClear(BeforeClear),
     /// [`CausalLockStore::scope_entries`] runs the step on each key it streams.
     OnEntry(OnEntry),
+    /// [`CausalLockStore::scope_entries`] runs `step` before each listing, counted in `listed`,
+    /// and [`CausalLockStore::scope_index_lag`] answers `lag`, or the wrapped store's lag where
+    /// `lag` is `None`.
+    Listing {
+        lag: Option<Duration>,
+        listed: AtomicUsize,
+        step: OnListing,
+    },
+}
+
+impl Fault {
+    /// [`Fault::Listing`] with `lag` and `step`, which has listed nothing yet.
+    pub(super) fn listing(lag: Option<Duration>, step: OnListing) -> Self {
+        Self::Listing {
+            lag,
+            listed: AtomicUsize::new(0),
+            step,
+        }
+    }
 }
 
 /// A causal lock store that forwards every call to `inner`, except where `fault` says otherwise.
@@ -166,7 +193,7 @@ impl CausalLockStore for FaultyCausalStore {
         match &self.fault {
             Fault::ClearLatest => return Err(failed()),
             Fault::BeforeClear(step) => step().await,
-            Fault::ScopeEntries | Fault::OnEntry(_) => {}
+            Fault::ScopeEntries | Fault::OnEntry(_) | Fault::Listing { .. } => {}
         }
         self.inner.clear_latest(repository, scope, keys).await
     }
@@ -219,6 +246,10 @@ impl CausalLockStore for FaultyCausalStore {
         let keys = match &self.fault {
             Fault::ScopeEntries => return Err(failed()),
             Fault::OnEntry(step) => step.clone(),
+            Fault::Listing { listed, step, .. } => {
+                step(listed.fetch_add(1, Ordering::Relaxed)).await;
+                return self.inner.scope_entries(repository, scope).await;
+            }
             Fault::ClearLatest | Fault::BeforeClear(_) => {
                 return self.inner.scope_entries(repository, scope).await;
             }
@@ -229,6 +260,13 @@ impl CausalLockStore for FaultyCausalStore {
             .await?
             .inspect(move |_| keys())
             .boxed())
+    }
+
+    fn scope_index_lag(&self) -> Duration {
+        match &self.fault {
+            Fault::Listing { lag: Some(lag), .. } => *lag,
+            _ => self.inner.scope_index_lag(),
+        }
     }
 
     async fn count(&self) -> Result<u64, LockError> {

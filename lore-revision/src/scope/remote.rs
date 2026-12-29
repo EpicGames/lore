@@ -94,16 +94,11 @@ fn parse_id(text: &str) -> Result<ScopeId, ScopeError> {
     }
 }
 
-/// The ID of the scope of `repository` that `text` names for a rename, an archive or a create, as
-/// [`parse_id`] reads it. The default scope, which takes none of them, fails with
+/// The ID of the scope of `repository` that `text` names for a rename, an archive, a purge or a
+/// create, as [`parse_id`] reads it. The default scope, which takes none of them, fails with
 /// [`InvalidArguments`].
 fn lifecycle_id(repository: &RepositoryContext, text: &str) -> Result<ScopeId, ScopeError> {
-    not_default(repository, parse_id(text)?)
-}
-
-/// `id`, where it isn't the default scope of `repository`. The default scope, which takes no
-/// lifecycle write, fails with [`InvalidArguments`].
-fn not_default(repository: &RepositoryContext, id: ScopeId) -> Result<ScopeId, ScopeError> {
+    let id = parse_id(text)?;
     if id == default_scope_id(repository.id) {
         return Err(ScopeError::from(InvalidArguments {
             reason: "the default scope can't be renamed, archived, purged or created with its ID"
@@ -262,17 +257,12 @@ pub async fn archive(repository: Arc<RepositoryContext>, id: &str) -> Result<(),
     Ok(())
 }
 
-/// Purges the scope `scope` names, by its ID, or by the name of a live scope, which a lookup
-/// resolves to its ID first, and sends [`LoreEvent::ScopePurge`] with the purged scope's ID. The
-/// remote removes the scope's record, its name and every entry its lock store holds in its scope
-/// index for it, and refuses a scope a live branch is in. The default scope fails with
-/// [`InvalidArguments`] before any write.
-pub async fn purge(repository: Arc<RepositoryContext>, scope: &str) -> Result<(), ScopeError> {
-    let id = match parse_id(scope) {
-        Ok(id) => id,
-        Err(_) => lookup(&repository, ScopeQuery::Name(scope)).await?.id,
-    };
-    let id = not_default(&repository, id)?;
+/// Purges scope `id`, and sends [`LoreEvent::ScopePurge`] with the purged scope's ID. The remote
+/// removes the scope's record, its name and every entry its lock store holds in its scope index for
+/// it, keeping the locks held in the scope, and refuses a scope a live branch is in. An ID that
+/// isn't valid, and the default scope's ID, fail with [`InvalidArguments`] before any request.
+pub async fn purge(repository: Arc<RepositoryContext>, id: &str) -> Result<(), ScopeError> {
+    let id = lifecycle_id(&repository, id)?;
     if !dry_run() {
         service(&repository)
             .await?

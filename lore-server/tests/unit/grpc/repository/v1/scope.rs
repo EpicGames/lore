@@ -13,6 +13,7 @@ use lore_base::types::BranchPoint;
 use lore_base::types::Context;
 use lore_base::types::Hash;
 use lore_proto::lore::model::v1 as model_v1;
+use lore_proto::lore::notification;
 use lore_proto::lore::repository::v1::ScopeArchiveRequest;
 use lore_proto::lore::repository::v1::ScopeCreateRequest;
 use lore_proto::lore::repository::v1::ScopeGetRequest;
@@ -35,25 +36,29 @@ use lore_revision::lock::causal::metrics::CausalLockInstrumentProvider;
 use lore_revision::lock::causal::metrics::CausalLockMetrics;
 use lore_revision::lore::BranchId;
 use lore_revision::lore::RepositoryId;
+use lore_revision::notification::NotificationSender;
 use lore_revision::repository::RepositoryContext;
 use lore_revision::runtime::Cancellation;
 use lore_revision::scope;
 use lore_revision::scope::Refused;
 use lore_revision::scope::ScopeId;
 use lore_revision::state::allow_all_repositories;
-use lore_revision::test_util::BranchStep;
-use lore_revision::test_util::step_branch_writes;
 use lore_server::authnz::repository_authorizer::RepositoryAuthorizer;
 use lore_server::grpc::get_write_token;
+use lore_server::grpc::repository::v1::scope::lifecycle_counter;
 use lore_server::grpc::repository::v1::scope_archive;
 use lore_server::grpc::repository::v1::scope_create;
 use lore_server::grpc::repository::v1::scope_get;
 use lore_server::grpc::repository::v1::scope_purge;
+use lore_server::grpc::repository::v1::scope_purge::PURGES_AT_ONCE;
+use lore_server::grpc::repository::v1::scope_purge::PurgeOutcome;
+use lore_server::grpc::repository::v1::scope_purge::PurgesInFlight;
 use lore_server::grpc::repository::v1::scope_rename;
 use lore_server::grpc::revision;
 use lore_server::hooks::HookDispatcher;
 use lore_server::lock::causal::CausalStore;
 use lore_server::lock::causal::LocalCausalLockStore;
+use lore_server::notification::local::NotificationSender as LocalNotificationSender;
 use lore_server::util::core_hop::with_request_cancellation;
 use lore_storage::KeyType;
 use lore_storage::test_util::HookedStore;
@@ -70,6 +75,7 @@ use super::faulty_causal_store::FaultyCausalStore;
 use crate::grpc::push_protected::TIERS;
 use crate::grpc::push_protected::Tier;
 use crate::grpc::push_protected::allow_all;
+use crate::log_capture::CapturedLogs;
 use crate::notification::testing::MockNotificationSender;
 use crate::store::test_support::test_store_create;
 use crate::util::shared_read::Recorder;
@@ -101,6 +107,12 @@ struct Fixture {
     causal_lock_store: Option<CausalStore>,
     /// The instruments a purge counts into.
     recorder: Recorder,
+    /// The built-in notification sender the scope verbs notify through.
+    notifications: Arc<dyn NotificationSender>,
+    /// A subscription to the repository's notifications on `notifications`.
+    events: tokio::sync::Mutex<tokio::sync::broadcast::Receiver<notification::Event>>,
+    /// The purges the fixture's server runs.
+    purges: Arc<PurgesInFlight>,
 }
 
 impl Fixture {
@@ -149,7 +161,8 @@ impl Fixture {
             &self.authorizer,
             self.immutable_store.clone(),
             self.mutable_store.clone(),
-            &TestInstrumentProvider,
+            self.notifications.clone(),
+            &lifecycle_counter(&TestInstrumentProvider),
         )
         .await?;
         Ok(response.into_inner().scope.expect("a scope"))
@@ -196,6 +209,16 @@ impl Fixture {
     }
 
     async fn purge(&self, id: ScopeId) -> Result<(), Status> {
+        self.purge_through(id, &self.purges).await
+    }
+
+    /// A purge of `id` sent to another server over the same stores, which runs purges of its own.
+    async fn purge_on_another_server(&self, id: ScopeId) -> Result<(), Status> {
+        self.purge_through(id, &Arc::default()).await
+    }
+
+    /// A purge of `id` by a server whose running purges are `purges`.
+    async fn purge_through(&self, id: ScopeId, purges: &Arc<PurgesInFlight>) -> Result<(), Status> {
         let request = self.request(ScopePurgeRequest { id: id.into() });
         scope_purge::handler(
             request,
@@ -203,7 +226,9 @@ impl Fixture {
             self.immutable_store.clone(),
             self.mutable_store.clone(),
             self.causal_lock_store.as_ref(),
-            &self.recorder,
+            self.notifications.clone(),
+            &lifecycle_counter(&self.recorder),
+            purges,
         )
         .await
         .map(|_| ())
@@ -241,9 +266,37 @@ impl Fixture {
         (text(branch::CREATOR), text(branch::NAME))
     }
 
-    /// How many lifecycle writes the purges counted, by verb.
+    /// The scope changes the repository's notifications carried since the last call, each scope's
+    /// ID and verb, in order. A verb sends its notification before it answers.
+    async fn notified(&self) -> Vec<(ScopeId, notification::ScopeVerb)> {
+        let mut events = self.events.lock().await;
+        let mut changes = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            if let Some(notification::event::Event::ScopeChanged(changed)) = event.event {
+                changes.push((ScopeId::from(&changed.scope_id[..]), changed.verb()));
+            }
+        }
+        changes
+    }
+
+    /// How many lifecycle writes the purges counted, by verb, under the namespace of the provider
+    /// that records them.
     fn counted(&self) -> Vec<(String, u64)> {
-        self.recorder.counter_by("test.scope.lifecycle", "verb")
+        self.recorder.counter_by(
+            &format!("{}.scope.lifecycle", self.recorder.namespace()),
+            "verb",
+        )
+    }
+
+    /// Waits until scope `id` has no metadata, as a purge that ran to its end leaves it.
+    async fn until_removed(&self, id: ScopeId) {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while scope::get(self.context(), id).await.unwrap().is_some() {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the purge runs to its end");
     }
 
     /// Replaces the causal lock store with one that forwards to it, except where `fault` says.
@@ -309,6 +362,20 @@ impl Fixture {
     /// scope, so that it inherits its parent's.
     async fn branch_on(&self, parent: BranchId, name: &str) -> BranchId {
         let branch = BranchId::from(uuid::Uuid::now_v7());
+        self.create_on(branch, parent, name)
+            .await
+            .expect("the branch is created");
+        branch
+    }
+
+    /// Creates `branch` named `name` on `parent` through the `lore.revision.v1` handler, naming no
+    /// scope: a new branch inherits its parent's scope, and an archived one is restored in its own.
+    async fn create_on(
+        &self,
+        branch: BranchId,
+        parent: BranchId,
+        name: &str,
+    ) -> Result<(), Status> {
         let mut notifications = MockNotificationSender::new();
         notifications.expect_branch_created().returning(|_, _| ());
         let parent = BranchPoint {
@@ -334,8 +401,7 @@ impl Fixture {
             &TestInstrumentProvider,
         )
         .await
-        .expect("the branch is created");
-        branch
+        .map(drop)
     }
 
     /// Archives `branch`.
@@ -412,7 +478,8 @@ impl Fixture {
             &self.authorizer,
             self.immutable_store.clone(),
             self.mutable_store.clone(),
-            &TestInstrumentProvider,
+            self.notifications.clone(),
+            &lifecycle_counter(&TestInstrumentProvider),
         )
         .await?;
         Ok(response.into_inner().scope.expect("a scope"))
@@ -425,7 +492,8 @@ impl Fixture {
             &self.authorizer,
             self.immutable_store.clone(),
             self.mutable_store.clone(),
-            &TestInstrumentProvider,
+            self.notifications.clone(),
+            &lifecycle_counter(&TestInstrumentProvider),
         )
         .await?;
         Ok(response.into_inner().scope.expect("a scope"))
@@ -456,10 +524,12 @@ where
 {
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
+    let repository = random::<RepositoryId>();
+    let notifications = Arc::new(LocalNotificationSender::default());
     let fixture = Fixture {
         immutable_store,
         mutable_store,
-        repository: random::<RepositoryId>(),
+        repository,
         authorizer: caller.map_or_else(allow_all, |(tier, _)| tier.authorizer()),
         caller,
         causal_lock_store: Some(CausalStore::Local(Arc::new(LocalCausalLockStore::new(
@@ -468,6 +538,9 @@ where
             CausalLockMetrics::new(&CausalLockInstrumentProvider),
         )))),
         recorder: Recorder::new(),
+        notifications: notifications.clone(),
+        events: tokio::sync::Mutex::new(notifications.register(repository)),
+        purges: Arc::default(),
     };
     Box::pin(LORE_CONTEXT.scope(execution, test(fixture))).await;
 }
@@ -1249,31 +1322,44 @@ async fn a_purge_that_fails_to_clear_leaves_the_scope_archived() {
 
 /// A scope restored after the purge's archive and before its mark is refused as live at the mark,
 /// stays live under the name it was restored with with every entry in place, and the purge counts
-/// the archive it made.
+/// the archive it made. The restore lands once the archive has released the scope's name, its last
+/// write.
 #[tokio::test]
 async fn a_scope_restored_during_its_purge_is_refused_as_live() {
-    with_fixture(None, async |fixture| {
+    with_fixture(None, async |mut fixture| {
         fixture.create(1, "release").await.unwrap();
         fixture.seed_entries(scope_id(1), 3).await;
-        let (reached, mut steps) = tokio::sync::mpsc::unbounded_channel();
-        let resume = Arc::new(tokio::sync::Notify::new());
-        let purge = step_branch_writes(reached, resume.clone(), fixture.purge(scope_id(1)));
-        let restore = async {
-            let mut restored = false;
-            while let Some(step) = steps.recv().await {
-                if step == BranchStep::ArchivedMetadataRead && !restored {
-                    scope::restore(fixture.context(), scope_id(1), "release")
-                        .await
-                        .expect("the restore succeeds")
-                        .expect("the archived scope is restored");
-                    restored = true;
-                }
-                resume.notify_one();
-            }
-            restored
-        };
-        let (purged, restored) = tokio::join!(purge, restore);
-        assert!(restored, "the purge reached its mark");
+        let (immutable_store, repository) = (fixture.immutable_store.clone(), fixture.repository);
+        let restored = Arc::new(AtomicBool::new(false));
+        let restores = restored.clone();
+        fixture.mutable_store = HookedStore::wrap(
+            fixture.mutable_store.clone(),
+            |_, _, _| Ok(()),
+            Some(Box::new(move |inner, _, call, _, key_type| {
+                let released = (call, key_type) == (StoreCall::CompareAndSwap, KeyType::ScopeId)
+                    && !restores.swap(true, Ordering::Relaxed);
+                let context = Arc::new(RepositoryContext::new_server_context(
+                    immutable_store.clone(),
+                    inner,
+                    repository,
+                    allow_all_repositories(),
+                ));
+                Box::pin(async move {
+                    if released {
+                        scope::restore(context, scope_id(1), "release")
+                            .await
+                            .expect("the restore succeeds")
+                            .expect("the archived scope is restored");
+                    }
+                    Ok(())
+                })
+            })),
+        );
+        let purged = fixture.purge(scope_id(1)).await;
+        assert!(
+            restored.load(Ordering::Relaxed),
+            "the archive released the name"
+        );
         assert_eq!(code(purged), Code::FailedPrecondition);
         assert!(
             !fixture
@@ -1402,52 +1488,100 @@ async fn a_purge_cancelled_before_it_starts_writes_nothing() {
     .await;
 }
 
-/// A purge whose request is cancelled while it lists the live branches reads no branch's
-/// metadata after the cancellation, and leaves the scope archived with its metadata, counting the
-/// archive it made.
+/// Holds a purge until the test opens the gate once the request has answered, or for at most thirty
+/// seconds, and records that timeout, which [`Self::assert_answered_first`] fails on.
+struct AnswerGate {
+    answered: tokio::sync::Semaphore,
+    timed_out: AtomicBool,
+}
+
+impl AnswerGate {
+    fn new() -> Self {
+        Self {
+            answered: tokio::sync::Semaphore::new(0),
+            timed_out: AtomicBool::new(false),
+        }
+    }
+
+    /// Waits until the gate opens, or for thirty seconds, recording that timeout.
+    async fn hold(&self) {
+        match tokio::time::timeout(std::time::Duration::from_secs(30), self.answered.acquire())
+            .await
+        {
+            Ok(permit) => permit.unwrap().forget(),
+            Err(_) => self.timed_out.store(true, Ordering::Relaxed),
+        }
+    }
+
+    /// Opens the gate, once the request has answered.
+    fn open(&self) {
+        self.answered
+            .add_permits(tokio::sync::Semaphore::MAX_PERMITS);
+    }
+
+    /// Asserts that no hold timed out: the request answered before the purge went on.
+    fn assert_answered_first(&self) {
+        assert!(
+            !self.timed_out.load(Ordering::Relaxed),
+            "the purge went on before the request answered"
+        );
+    }
+}
+
+/// A purge whose request is cancelled while it reads the live branches' metadata answers
+/// `CANCELLED` without waiting for the purge, which runs to its end all the same: the scope is
+/// removed with its entries, and the purge is counted. The scan's reads wait until the request has
+/// answered.
 #[tokio::test]
-async fn a_purge_cancelled_during_its_scan_stops_before_its_next_branch_read() {
+async fn a_purge_whose_request_is_cancelled_during_its_scan_runs_to_its_end() {
     with_fixture(None, async |mut fixture| {
         fixture.create(1, "release").await.unwrap();
+        fixture.seed_entries(scope_id(1), 2).await;
         for index in 0..4 {
             fixture
                 .create_branch(&format!("default-{index}"), Vec::new(), None)
                 .await;
         }
         let cancellation = Cancellation::new();
-        let reads_after = Arc::new(AtomicUsize::new(0));
-        let (cancel, reads) = (cancellation.clone(), reads_after.clone());
+        let cancel = cancellation.clone();
+        let answered = Arc::new(AnswerGate::new());
+        let held = answered.clone();
         fixture.mutable_store = HookedStore::wrap(
             fixture.mutable_store.clone(),
-            move |call, _key, key_type| {
-                match (call, key_type) {
-                    (StoreCall::List, KeyType::BranchId) => cancel.cancel(),
-                    (StoreCall::Load, KeyType::BranchMetadata) if cancel.is_cancelled() => {
-                        reads.fetch_add(1, Ordering::Relaxed);
-                    }
-                    _ => {}
+            |_, _, _| Ok(()),
+            Some(Box::new(move |_, _, call, _, key_type| {
+                let read = (call, key_type) == (StoreCall::Load, KeyType::BranchMetadata);
+                if read {
+                    cancel.cancel();
                 }
-                Ok(())
-            },
-            None,
+                let held = held.clone();
+                Box::pin(async move {
+                    if read {
+                        held.hold().await;
+                    }
+                    Ok(())
+                })
+            })),
         );
         assert_eq!(
             code(fixture.purge_cancelled_by(scope_id(1), cancellation).await),
             Code::Cancelled
         );
-        assert_eq!(reads_after.load(Ordering::Relaxed), 0);
-        assert!(fixture.is_archived(scope_id(1)).await);
-        assert_eq!(fixture.counted(), [("archive".to_string(), 1)]);
+        answered.open();
+        fixture.until_removed(scope_id(1)).await;
+        answered.assert_answered_first();
+        assert_eq!(fixture.entries(scope_id(1)).await, 0);
+        assert!(fixture.name_mapping("release").await.is_zero());
+        assert_eq!(fixture.counted(), [("purge".to_string(), 1)]);
     })
     .await;
 }
 
-/// A purge whose request is cancelled while it clears the entries stops before its next batch,
-/// leaving the scope archived and marked as being purged, which refuses a restore, with its
-/// metadata and the entries it hadn't cleared, and counting the archive it made. Purging it again
-/// finishes it.
+/// A purge whose request is cancelled while it clears the entries answers `CANCELLED` without
+/// waiting for the purge, which runs to its end all the same: every batch is cleared and the scope
+/// removed. The clear waits until the request has answered.
 #[tokio::test]
-async fn a_purge_cancelled_during_its_clear_stops_before_its_next_batch() {
+async fn a_purge_whose_request_is_cancelled_during_its_clear_runs_to_its_end() {
     with_fixture(None, async |mut fixture| {
         fixture.create(1, "release").await.unwrap();
         fixture
@@ -1455,40 +1589,127 @@ async fn a_purge_cancelled_during_its_clear_stops_before_its_next_batch() {
             .await;
         let cancellation = Cancellation::new();
         let cancel = cancellation.clone();
+        let answered = Arc::new(AnswerGate::new());
+        let held = answered.clone();
         fixture.arm(Fault::BeforeClear(Box::new(move || {
             cancel.cancel();
-            Box::pin(async {})
+            let held = held.clone();
+            Box::pin(async move { held.hold().await })
         })));
         assert_eq!(
             code(fixture.purge_cancelled_by(scope_id(1), cancellation).await),
             Code::Cancelled
         );
-        assert_eq!(fixture.entries(scope_id(1)).await, 1);
-        assert!(fixture.is_archived(scope_id(1)).await);
-        assert_eq!(fixture.counted(), [("archive".to_string(), 1)]);
-        assert_eq!(
-            scope::restore(fixture.context(), scope_id(1), "release")
-                .await
-                .unwrap(),
-            Err(Refused::Purging)
-        );
-
-        fixture.purge(scope_id(1)).await.unwrap();
+        answered.open();
+        fixture.until_removed(scope_id(1)).await;
+        answered.assert_answered_first();
         assert_eq!(fixture.entries(scope_id(1)).await, 0);
-        assert!(
-            scope::get(fixture.context(), scope_id(1))
-                .await
-                .unwrap()
-                .is_none()
-        );
+        assert_eq!(fixture.counted(), [("purge".to_string(), 1)]);
+    })
+    .await;
+}
+
+/// On a store whose scope index lags nothing, as the in-memory store's, a purge lists the scope
+/// once, and waits for nothing before its removal.
+#[tokio::test]
+async fn a_purge_on_an_index_that_lags_nothing_lists_the_scope_once() {
+    with_fixture(None, async |mut fixture| {
+        fixture.create(1, "release").await.unwrap();
+        fixture.seed_entries(scope_id(1), 3).await;
+        assert!(fixture.store().scope_index_lag().is_zero());
+        let listings = Arc::new(AtomicUsize::new(0));
+        let counted = listings.clone();
+        fixture.arm(Fault::listing(
+            None,
+            Box::new(move |_| {
+                counted.fetch_add(1, Ordering::Relaxed);
+                Box::pin(async {})
+            }),
+        ));
+        fixture.purge(scope_id(1)).await.unwrap();
+        assert_eq!(listings.load(Ordering::Relaxed), 1);
+        assert_eq!(fixture.entries(scope_id(1)).await, 0);
+    })
+    .await;
+}
+
+/// On a store whose scope index lags its writes, a purge waits out the lag, lists the scope again
+/// and clears what that listing finds: an entry written after the first listing is cleared before
+/// the scope is removed.
+#[tokio::test]
+async fn a_purge_on_a_lagging_index_clears_an_entry_its_first_listing_missed() {
+    with_fixture(None, async |mut fixture| {
+        fixture.create(1, "release").await.unwrap();
+        fixture.seed_entries(scope_id(1), 2).await;
+        let (store, repository) = (fixture.store().clone(), fixture.repository);
+        let late = entry_key(repository, scope_id(1), Context::from([5u8; 16]));
+        let listings = Arc::new(AtomicUsize::new(0));
+        let counted = listings.clone();
+        fixture.arm(Fault::listing(
+            Some(std::time::Duration::from_millis(1)),
+            Box::new(move |listed| {
+                counted.fetch_add(1, Ordering::Relaxed);
+                let store = store.clone();
+                Box::pin(async move {
+                    if listed == 1 {
+                        let seed = Seed {
+                            key: late,
+                            file: Context::from([5u8; 16]),
+                            latest: latest(None),
+                        };
+                        store
+                            .set_if_absent(repository, scope_id(1), &[seed])
+                            .await
+                            .unwrap();
+                    }
+                })
+            }),
+        ));
+        fixture.purge(scope_id(1)).await.unwrap();
+        assert_eq!(listings.load(Ordering::Relaxed), 2);
+        assert_eq!(fixture.entries(scope_id(1)).await, 0);
+    })
+    .await;
+}
+
+/// While a purge clears its scope's entries, a restore of an archived branch that keeps the scope,
+/// and a branch off it, are refused with `FAILED_PRECONDITION`, and the purge completes.
+#[tokio::test]
+async fn a_scope_being_purged_refuses_a_restore_into_it_and_a_branch_off_an_archived_branch() {
+    with_fixture(None, async |mut fixture| {
+        fixture.create(1, "release").await.unwrap();
+        fixture.seed_entries(scope_id(1), 1).await;
+        let archived = fixture.branch_in(scope_id(1), "release-line").await;
+        fixture.archive_branch(archived).await;
+        let (reached, mut reaches) = tokio::sync::mpsc::unbounded_channel();
+        let resume = Arc::new(tokio::sync::Notify::new());
+        let held = resume.clone();
+        fixture.arm(Fault::BeforeClear(Box::new(move || {
+            reached.send(()).unwrap();
+            let held = held.clone();
+            Box::pin(async move { held.notified().await })
+        })));
+        let fixture = &fixture;
+        let creates = async {
+            reaches.recv().await.expect("the purge clears");
+            let child = BranchId::from(uuid::Uuid::now_v7());
+            let created = fixture.create_on(child, archived, "child").await;
+            let restored = fixture.create_on(archived, archived, "release-line").await;
+            resume.notify_one();
+            (restored, created)
+        };
+        let (purged, (restored, created)) = tokio::join!(fixture.purge(scope_id(1)), creates);
+        assert_eq!(code(restored), Code::FailedPrecondition);
+        assert_eq!(code(created), Code::FailedPrecondition);
+        purged.unwrap();
     })
     .await;
 }
 
 /// Runs a purge of scope 1, which holds an entry for each of `files`, while its first batch is in
-/// its clear call, another purge of the scope runs to its end, and, where `create_again` says, a
-/// create makes the scope again under its ID with an entry for each of `files`. Answers the first
-/// purge's outcome.
+/// its clear call, another server's purge of the scope runs to its end, and, where `create_again`
+/// says, a create makes the scope again under its ID with an entry for each of `files`. Answers the
+/// first purge's outcome.
 async fn purge_raced_by_another(
     fixture: &mut Fixture,
     files: &[Context],
@@ -1509,7 +1730,7 @@ async fn purge_raced_by_another(
     let fixture = &*fixture;
     let other = async {
         reaches.recv().await.expect("the first purge clears");
-        fixture.purge(scope_id(1)).await.unwrap();
+        fixture.purge_on_another_server(scope_id(1)).await.unwrap();
         if create_again {
             fixture.create(1, "release").await.unwrap();
             fixture.seed_files(scope_id(1), files).await;
@@ -1696,6 +1917,516 @@ async fn a_cancelled_get_does_not_count_the_live_latest_entries() {
         )
         .await;
         assert_eq!(code(counted), Code::Cancelled);
+    })
+    .await;
+}
+
+/// Each scope verb that writes sends exactly one `scope_changed` notification naming the scope and
+/// its verb: a create, a rename, an archive, a create that restores the archived scope, and a
+/// purge.
+#[tokio::test]
+async fn each_scope_verb_notifies_its_change_once() {
+    with_fixture(None, async |fixture| {
+        let id = scope_id(1);
+        fixture.create(1, "release").await.unwrap();
+        assert_eq!(
+            fixture.notified().await,
+            [(id, notification::ScopeVerb::Create)]
+        );
+        fixture.rename(id, "release-2").await.unwrap();
+        assert_eq!(
+            fixture.notified().await,
+            [(id, notification::ScopeVerb::Rename)]
+        );
+        fixture.archive(id).await.unwrap();
+        assert_eq!(
+            fixture.notified().await,
+            [(id, notification::ScopeVerb::Archive)]
+        );
+        fixture.create(1, "release").await.unwrap();
+        assert_eq!(
+            fixture.notified().await,
+            [(id, notification::ScopeVerb::Restore)]
+        );
+        fixture.purge(id).await.unwrap();
+        assert_eq!(
+            fixture.notified().await,
+            [(id, notification::ScopeVerb::Purge)]
+        );
+    })
+    .await;
+}
+
+/// A scope verb that is refused or fails sends no `scope_changed` notification: a rename of an
+/// archived scope, an archive of an unknown one, a purge of the default scope, a create under a
+/// taken name, and a purge a live branch refuses once the scope is archived. A purge that a live
+/// branch refuses after archiving the live scope notifies that archive alone, as it counts it.
+#[tokio::test]
+async fn a_refused_or_failed_scope_verb_notifies_nothing() {
+    with_fixture(None, async |fixture| {
+        fixture.create(1, "release").await.unwrap();
+        fixture.create(2, "retired").await.unwrap();
+        fixture.archive(scope_id(2)).await.unwrap();
+        fixture.notified().await;
+
+        assert_eq!(
+            code(fixture.rename(scope_id(2), "renamed").await),
+            Code::FailedPrecondition
+        );
+        assert_eq!(code(fixture.archive(scope_id(9)).await), Code::NotFound);
+        assert_eq!(
+            code(
+                fixture
+                    .purge(scope::default_scope_id(fixture.repository))
+                    .await
+            ),
+            Code::FailedPrecondition
+        );
+        assert_eq!(
+            code(fixture.create(3, "release").await),
+            Code::AlreadyExists
+        );
+        assert_eq!(fixture.notified().await, []);
+
+        fixture.branch_in(scope_id(1), "release-line").await;
+        assert_eq!(
+            code(fixture.purge(scope_id(1)).await),
+            Code::FailedPrecondition
+        );
+        assert_eq!(
+            fixture.notified().await,
+            [(scope_id(1), notification::ScopeVerb::Archive)]
+        );
+        assert_eq!(
+            code(fixture.purge(scope_id(1)).await),
+            Code::FailedPrecondition
+        );
+        assert_eq!(fixture.notified().await, []);
+    })
+    .await;
+}
+
+/// A purge joined while one of the same scope runs awaits the running purge and shares its outcome,
+/// starting none of its own, and a purge joined once the running one has ended starts its own.
+#[tokio::test]
+async fn a_purge_joined_while_one_runs_shares_its_outcome() {
+    let purges = Arc::new(PurgesInFlight::default());
+    let key = (random::<RepositoryId>(), scope_id(1));
+    let (finish, finished) = tokio::sync::oneshot::channel::<()>();
+    let first = purges
+        .join(key, |in_flight| async move {
+            finished.await.expect("the test ends the purge");
+            drop(in_flight);
+            Err(Status::not_found("removed"))
+        })
+        .expect("the purge starts");
+    let second = purges
+        .join(key, |_| -> std::future::Ready<Result<(), Status>> {
+            panic!("a second purge of the scope starts")
+        })
+        .expect("the purge joins the running one");
+    finish.send(()).expect("the purge awaits the test");
+    let (first, second) = tokio::join!(first, second);
+    assert_eq!(
+        (code(first), code(second)),
+        (Code::NotFound, Code::NotFound)
+    );
+
+    purges
+        .join(key, |in_flight| async move {
+            drop(in_flight);
+            Ok(())
+        })
+        .expect("the purge starts")
+        .await
+        .expect("the later purge succeeds");
+}
+
+/// A purge whose task drops its entry at once, as a spawn on a runtime that is shutting down does,
+/// removes its entry while the join runs, answers what its task's join answers to the requests
+/// awaiting it, and leaves the next purge of the scope free to start.
+#[tokio::test]
+async fn a_purge_dropped_as_it_starts_frees_its_scope() {
+    let purges = Arc::new(PurgesInFlight::default());
+    let key = (random::<RepositoryId>(), scope_id(1));
+    let dropped = purges
+        .join(key, |in_flight| {
+            drop(in_flight);
+            std::future::ready(Err(Status::internal("the task was dropped")))
+        })
+        .expect("the purge starts");
+    assert_eq!(purges.awaiting(key), 0);
+    assert_eq!(code(dropped.await), Code::Internal);
+    purges
+        .join(key, |in_flight| async move {
+            drop(in_flight);
+            Ok(())
+        })
+        .expect("the purge starts")
+        .await
+        .expect("the next purge starts");
+}
+
+/// A running purge of [`fill_purges`]: its key, the sender that ends it, and its outcome.
+type Filling = (
+    (RepositoryId, ScopeId),
+    tokio::sync::oneshot::Sender<()>,
+    PurgeOutcome,
+);
+
+/// Fills `purges` with [`PURGES_AT_ONCE`] purges of distinct scopes, each running in a task of its
+/// own and holding its entry until its sender sends or is dropped.
+fn fill_purges(purges: &Arc<PurgesInFlight>) -> Vec<Filling> {
+    (0..PURGES_AT_ONCE)
+        .map(|_| {
+            let key = (random::<RepositoryId>(), scope_id(1));
+            let (finish, finished) = tokio::sync::oneshot::channel::<()>();
+            let outcome = purges
+                .join(key, |in_flight| {
+                    let task = lore_base::lore_spawn!(async move {
+                        drop(finished.await);
+                        drop(in_flight);
+                        Ok(())
+                    });
+                    async move { task.await.expect("the purge's task runs") }
+                })
+                .expect("a purge within the limit starts");
+            (key, finish, outcome)
+        })
+        .collect()
+}
+
+/// The refusal of a purge of a scope no purge runs, which must start no purge.
+fn refused_join(purges: &Arc<PurgesInFlight>) -> Status {
+    purges
+        .join(
+            (random::<RepositoryId>(), scope_id(1)),
+            |_| -> std::future::Ready<Result<(), Status>> {
+                panic!("a purge past the limit starts")
+            },
+        )
+        .expect_err("a purge past the limit is refused")
+}
+
+/// A purge of a scope while [`PURGES_AT_ONCE`] purges of other scopes run on the server is refused
+/// with `RESOURCE_EXHAUSTED` and writes nothing: its scope stays live with its entries.
+#[tokio::test]
+async fn a_purge_past_the_limit_is_refused_and_leaves_its_scope_untouched() {
+    with_fixture(None, async |fixture| {
+        fixture.create(1, "release").await.unwrap();
+        fixture.seed_entries(scope_id(1), 2).await;
+        let running = fill_purges(&fixture.purges);
+        assert_eq!(
+            code(fixture.purge(scope_id(1)).await),
+            Code::ResourceExhausted
+        );
+        assert!(!fixture.is_archived(scope_id(1)).await);
+        assert_eq!(fixture.entries(scope_id(1)).await, 2);
+        drop(running);
+    })
+    .await;
+}
+
+/// A purge whose request ended first keeps its place among the purges the server runs until its
+/// last write ends, and frees it then.
+#[tokio::test]
+async fn a_purge_whose_request_ends_first_keeps_its_place() {
+    let purges = Arc::new(PurgesInFlight::default());
+    let mut finishes = Vec::new();
+    for (_, finish, outcome) in fill_purges(&purges) {
+        drop(outcome);
+        finishes.push(finish);
+    }
+    assert_eq!(refused_join(&purges).code(), Code::ResourceExhausted);
+    finishes.pop().expect("a running purge").send(()).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let started = purges.join((random::<RepositoryId>(), scope_id(1)), |in_flight| {
+                drop(in_flight);
+                std::future::ready(Ok(()))
+            });
+            if started.is_ok() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the ended purge frees its place");
+}
+
+/// A purge of a scope whose purge runs joins it while [`PURGES_AT_ONCE`] purges run, and answers
+/// its outcome.
+#[tokio::test]
+async fn a_purge_joins_a_running_one_at_the_limit() {
+    let purges = Arc::new(PurgesInFlight::default());
+    let mut running = fill_purges(&purges);
+    assert_eq!(refused_join(&purges).code(), Code::ResourceExhausted);
+    let (key, finish, _) = running.pop().expect("a running purge");
+    let joined = purges
+        .join(key, |_| -> std::future::Ready<Result<(), Status>> {
+            panic!("a second purge of the scope starts")
+        })
+        .expect("a join is served at the limit");
+    finish.send(()).unwrap();
+    joined.await.expect("the join answers the purge's outcome");
+}
+
+/// A purge that has ended frees its place, so a purge of another scope starts.
+#[tokio::test]
+async fn a_finished_purge_frees_its_place() {
+    let purges = Arc::new(PurgesInFlight::default());
+    let mut running = fill_purges(&purges);
+    assert_eq!(refused_join(&purges).code(), Code::ResourceExhausted);
+    let (_, finish, outcome) = running.pop().expect("a running purge");
+    finish.send(()).unwrap();
+    outcome.await.expect("the purge succeeds");
+    purges
+        .join(
+            (random::<RepositoryId>(), scope_id(1)),
+            |in_flight| async move {
+                drop(in_flight);
+                Ok(())
+            },
+        )
+        .expect("a purge starts in the freed place")
+        .await
+        .expect("the purge succeeds");
+}
+
+/// Pauses the notification of the first purge it is asked to send until `resume` is notified,
+/// notifying `reached` as it starts waiting; sends every other scope notification at once.
+struct PausedPurgeNotice {
+    paused: AtomicBool,
+    reached: Arc<tokio::sync::Notify>,
+    resume: Arc<tokio::sync::Notify>,
+}
+
+#[async_trait::async_trait]
+impl NotificationSender for PausedPurgeNotice {
+    async fn branch_created(&self, _: RepositoryId, _: BranchId) {}
+
+    async fn branch_pushed(&self, _: RepositoryId, _: BranchId, _: &str, _: Hash, _: u64) {}
+
+    async fn branch_deleted(&self, _: RepositoryId, _: BranchId) {}
+
+    async fn resource_locked(
+        &self,
+        _: RepositoryId,
+        _: BranchId,
+        _: &str,
+        _: &[lore_base::types::LockResource],
+    ) {
+    }
+
+    async fn resource_unlocked(
+        &self,
+        _: RepositoryId,
+        _: BranchId,
+        _: &str,
+        _: &[lore_base::types::LockResource],
+    ) {
+    }
+
+    async fn obliterate(
+        &self,
+        _: RepositoryId,
+        _: lore_base::types::Address,
+    ) -> Result<(), lore_revision::notification::NotificationError> {
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn compliance_check(
+        &self,
+        _: &str,
+        _: RepositoryId,
+        _: BranchId,
+        _: &str,
+        _: Hash,
+        _: u64,
+        _: Option<String>,
+    ) {
+    }
+
+    async fn scope_changed(&self, _: RepositoryId, _: ScopeId, verb: scope::ScopeVerb) {
+        if verb == scope::ScopeVerb::Purge && !self.paused.swap(true, Ordering::Relaxed) {
+            self.reached.notify_one();
+            self.resume.notified().await;
+        }
+    }
+}
+
+/// A purge frees its scope among the purges running on this server once it has removed the
+/// scope, before its notification is sent: a purge sent while that notification is under way, of
+/// the scope created again under its ID, starts a purge of its own and removes the new scope,
+/// while the first request still answers its own purge's outcome.
+#[tokio::test]
+async fn a_purge_sent_while_the_last_one_notifies_starts_its_own() {
+    with_fixture(None, async |mut fixture| {
+        let reached = Arc::new(tokio::sync::Notify::new());
+        let resume = Arc::new(tokio::sync::Notify::new());
+        fixture.notifications = Arc::new(PausedPurgeNotice {
+            paused: AtomicBool::new(false),
+            reached: reached.clone(),
+            resume: resume.clone(),
+        });
+        fixture.create(1, "release").await.unwrap();
+        let fixture = &fixture;
+        let key = (fixture.repository, scope_id(1));
+        let again = async {
+            reached.notified().await;
+            assert_eq!(fixture.purges.awaiting(key), 0);
+            fixture.create(1, "again").await.unwrap();
+            tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                fixture.purge(scope_id(1)),
+            )
+            .await
+            .expect("the purge starts its own rather than awaiting the notifying one")
+            .expect("the purge succeeds");
+            assert_eq!(
+                code(fixture.get(Query::Id(scope_id(1).into())).await),
+                Code::NotFound
+            );
+            resume.notify_one();
+        };
+        let (first, ()) = tokio::join!(fixture.purge(scope_id(1)), again);
+        first.expect("the first purge answers its own outcome");
+    })
+    .await;
+}
+
+/// A purge sent while one of the same scope runs awaits the running purge: the scope is listed
+/// once, and both requests answer the purge's outcome. The first listing waits until the second
+/// purge awaits the first.
+#[tokio::test]
+async fn a_purge_sent_again_while_one_runs_awaits_it() {
+    with_fixture(None, async |mut fixture| {
+        fixture.create(1, "release").await.unwrap();
+        fixture.seed_entries(scope_id(1), 2).await;
+        let listings = Arc::new(AtomicUsize::new(0));
+        let counted = listings.clone();
+        let resume = Arc::new(tokio::sync::Notify::new());
+        let held = resume.clone();
+        fixture.arm(Fault::listing(
+            None,
+            Box::new(move |listed| {
+                counted.fetch_add(1, Ordering::Relaxed);
+                let held = held.clone();
+                Box::pin(async move {
+                    if listed == 0 {
+                        held.notified().await;
+                    }
+                })
+            }),
+        ));
+        let fixture = &fixture;
+        let key = (fixture.repository, scope_id(1));
+        let again = async {
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                while fixture.purges.awaiting(key) == 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .expect("the first purge runs");
+            let release = async {
+                tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                    while fixture.purges.awaiting(key) < 2 {
+                        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                    }
+                })
+                .await
+                .expect("the second purge awaits the first");
+                resume.notify_one();
+            };
+            tokio::join!(fixture.purge(scope_id(1)), release).0
+        };
+        let (first, second) = tokio::join!(fixture.purge(scope_id(1)), again);
+        first.expect("the purge succeeds");
+        second.expect("the purge sent again answers its outcome");
+        assert_eq!(listings.load(Ordering::Relaxed), 1);
+        assert_eq!(fixture.entries(scope_id(1)).await, 0);
+    })
+    .await;
+}
+
+/// A purge that fails at its archive, as for a scope with no metadata, logs that it ended without
+/// removing the scope, at INFO for that refusal.
+#[tokio::test]
+async fn a_purge_that_fails_at_its_archive_logs_its_outcome() {
+    with_fixture(None, async |fixture| {
+        let (logs, _guard) = CapturedLogs::start();
+        assert_eq!(code(fixture.purge(scope_id(9)).await), Code::NotFound);
+        let event = logs.event("Scope purge ended without removing the scope");
+        assert_eq!(event["code"], "NotFound");
+    })
+    .await;
+}
+
+/// A purge that a live branch refuses logs once, at INFO, that it ended without removing the scope,
+/// with the scope and the refusal's code.
+#[tokio::test]
+async fn a_purge_a_live_branch_refuses_logs_once_at_info_with_its_scope_and_code() {
+    with_fixture(None, async |fixture| {
+        fixture.create(1, "release").await.unwrap();
+        fixture.branch_in(scope_id(1), "release-line").await;
+        let (logs, _guard) = CapturedLogs::start();
+        assert_eq!(
+            code(fixture.purge(scope_id(1)).await),
+            Code::FailedPrecondition
+        );
+        let event = logs.event("Scope purge ended without removing the scope");
+        assert_eq!(event["scope"], scope_id(1).to_string());
+        assert_eq!(event["code"], "FailedPrecondition");
+    })
+    .await;
+}
+
+/// A purge that fails on a store error logs one WARN line, the failure's own, which names the
+/// scope through the request's span.
+#[tokio::test]
+async fn a_purge_that_fails_on_a_store_error_logs_one_warning_naming_the_scope() {
+    with_fixture(None, async |mut fixture| {
+        fixture.create(1, "release").await.unwrap();
+        fixture.arm(Fault::ScopeEntries);
+        let (logs, _guard) = CapturedLogs::start();
+        assert_eq!(code(fixture.purge(scope_id(1)).await), Code::Internal);
+        let warnings: Vec<_> = logs
+            .lines()
+            .into_iter()
+            .filter(|line| line["level"] == "WARN")
+            .collect();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].to_string().contains(&scope_id(1).to_string()),
+            "{warnings:?}"
+        );
+    })
+    .await;
+}
+
+/// A repeated create or archive that finds the scope already in the state it asks for answers as
+/// the first does, and sends `scope_changed` with its verb again.
+#[tokio::test]
+async fn a_repeated_scope_verb_notifies_its_change_again() {
+    with_fixture(None, async |fixture| {
+        let id = scope_id(1);
+        for _ in 0..2 {
+            fixture.create(1, "release").await.unwrap();
+            assert_eq!(
+                fixture.notified().await,
+                [(id, notification::ScopeVerb::Create)]
+            );
+        }
+        for _ in 0..2 {
+            fixture.archive(id).await.unwrap();
+            assert_eq!(
+                fixture.notified().await,
+                [(id, notification::ScopeVerb::Archive)]
+            );
+        }
     })
     .await;
 }

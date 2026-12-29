@@ -292,27 +292,36 @@ pub async fn get(
         .map(|(_, metadata)| scope_of(id, &metadata)))
 }
 
-/// Whether scope `id` of `repository` is known: the default scope, or a scope with metadata, live or
-/// archived. It reads the scope's metadata key and not the metadata, and the default scope's id
-/// answers with no read.
-pub async fn is_known(repository: Arc<RepositoryContext>, id: ScopeId) -> Result<bool, ScopeError> {
-    if id == default_scope_id(repository.id) {
-        return Ok(true);
-    }
-    Ok(record::metadata_key::<Scopes>(repository, id)
-        .await?
-        .is_some())
+/// Whether scope `id` of `repository` is neither purged nor being purged: the default scope, or a
+/// scope with metadata, live or archived, that no purge has marked ([`mark_purging`]). Reads as
+/// [`stored_holds`] does.
+pub async fn is_unpurged(
+    repository: Arc<RepositoryContext>,
+    id: ScopeId,
+) -> Result<bool, ScopeError> {
+    stored_holds(repository, id, |metadata| !is_purging(metadata)).await
 }
 
 /// Whether scope `id` of `repository` is live: the default scope, or a scope with metadata that
-/// isn't archived. The default scope's id answers with no read.
+/// isn't archived. Reads as [`stored_holds`] does.
 pub async fn is_live(repository: Arc<RepositoryContext>, id: ScopeId) -> Result<bool, ScopeError> {
+    stored_holds(repository, id, |metadata| !is_archived(metadata)).await
+}
+
+/// Whether scope `id` of `repository` is the default scope, or has metadata for which `holds` is
+/// true. The default scope's id answers with no read. Any other reads the scope's metadata key,
+/// and, where the key holds metadata, the metadata: one immutable store read.
+async fn stored_holds(
+    repository: Arc<RepositoryContext>,
+    id: ScopeId,
+    holds: fn(&Metadata) -> bool,
+) -> Result<bool, ScopeError> {
     if id == default_scope_id(repository.id) {
         return Ok(true);
     }
     Ok(stored(repository, id)
         .await?
-        .is_some_and(|(_, metadata)| !is_archived(&metadata)))
+        .is_some_and(|(_, metadata)| holds(&metadata)))
 }
 
 /// The live scope of `repository` that `name` maps to, compared regardless of case, `None` where

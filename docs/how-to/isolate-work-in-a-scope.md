@@ -71,19 +71,31 @@ archive, restore and purge it.
    lore scope create release-2.0 --id <scope-id>
    ```
 
-7. **Purge the scope once nothing uses it.** Name the scope by its ID, or by its name while it's
-   live. Purging removes the scope's record, its name and every latest entry the lock store holds
-   for it, and can't be undone. Archive every branch in the scope first: a live branch in the scope
-   refuses the purge, which then leaves the scope archived. Archived branches don't refuse it. A
-   purge that's interrupted or fails part way also leaves the scope archived, and once it has
-   passed its check for live branches, the scope can't be restored: run the purge again to finish
-   it. A purge whose scope another purge removed stops before it clears more entries or removes
-   anything, so it clears nothing more of a scope created again with the ID and leaves its record.
-   If another purge removes the scope and the ID is created again and archived while a purge checks
-   for live branches, that purge purges the new scope, and a live branch in it that the check
-   didn't see is left in the removed scope.
+7. **Purge the scope once nothing uses it.** Name the scope by its ID. Purging removes the scope's
+   record, its name and the latest entries the lock store lists for it, and can't be undone. Locks
+   held in the scope stay until they're released, concluded or expire. Archive every branch in the
+   scope first: a live branch in the scope refuses the purge, which then leaves the scope archived.
+   Archived branches don't refuse it. A purge that fails or stops part way also leaves the scope
+   archived. After its check for live branches, the purge marks the scope. From the mark on, the
+   scope can't be restored, and a restore of a branch into it, or a create off an archived branch
+   in it, that checks the scope after the mark is refused: run the purge again to finish it. A
+   restore or create that checked the scope before the mark can still put its branch in the scope,
+   and that branch is left live in the removed scope. The server runs a purge to its end even when
+   the command stops waiting for it, as at the server's request timeout, so a purge of a repository
+   with many branches still completes; `lore scope info <scope-id>` reports that the scope isn't
+   found once it's done. A purge checks the scope before each batch of entries it clears, so a
+   purge whose scope another purge removed stops at its next batch and leaves the record of a scope
+   created again with the ID. A batch already running when another purge removes the scope and the
+   ID is created again can still clear an entry the new scope writes meanwhile, and a removal
+   already running then can still release the new scope's name, so don't create the scope again
+   with its ID while another purge of it may still run. On a DynamoDB lock store, whose scope
+   listing can lag its writes, an entry written shortly before the purge can outlive it, and a
+   scope created again with the ID then finds it. If another purge removes the scope and the
+   ID is created again and archived while a purge checks for live branches, that purge purges the
+   new scope, and a live branch in it that the check didn't see is left in the removed scope.
    Afterwards a branch in the purged scope can't be restored into it: a restore of the branch, or a
-   branch created off it, must name another scope with `--scope`. The branch's work stays reachable
+   branch created off it, must name another scope with `--scope`, and a push that would restore it
+   fails with invalid arguments (exit code 3), naming the scope. The branch's work stays reachable
    by merging the branch by its ID (`lore branch merge <branch-id>`). The default scope can't be
    purged, and purging a scope that's already purged reports that the scope isn't found.
 

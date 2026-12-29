@@ -5,7 +5,6 @@
 import uuid
 
 import pytest
-from error_types import INTERNAL
 from error_types import INVALID_ARGUMENTS
 from error_types import NOT_FOUND
 from error_types import LoreException
@@ -102,8 +101,8 @@ def test_scope_create_default_is_refused(new_lore_repo):
 
 @pytest.mark.smoke
 def test_the_default_scope_takes_no_lifecycle_write(new_lore_repo):
-    """The default scope takes no rename, no archive, no purge, by id or by name, and no create
-    of its id."""
+    """The default scope takes no rename, no archive and no purge of its id, and no create of
+    its id."""
     repo: Lore = new_lore_repo()
     default = scope_event(repo.scope_info("default", json=True), "scopeInfo")
 
@@ -111,7 +110,6 @@ def test_the_default_scope_takes_no_lifecycle_write(new_lore_repo):
         lambda: repo.scope_rename(default["id"], "renamed"),
         lambda: repo.scope_archive(default["id"]),
         lambda: repo.scope_purge(default["id"]),
-        lambda: repo.scope_purge("default"),
         lambda: repo.scope_create("restored", id=default["id"]),
     ]:
         assert refused_with(refused) == INVALID_ARGUMENTS
@@ -196,8 +194,8 @@ def test_a_restore_takes_the_scope_it_names_and_keeps_its_own_otherwise(new_lore
 def test_branch_create_naming_an_archived_scope_is_refused(new_lore_repo):
     """An archived scope named by id fails as invalid arguments, and by its old name as not found,
     before the branch is created. A branch created in a scope archived before its first push is
-    refused by that push, which fails as internal and leaves the server without the branch, and
-    reaches the server once the scope is restored."""
+    refused by that push, which fails as invalid arguments and leaves the server without the
+    branch, and reaches the server once the scope is restored."""
     repo = committed_repo(new_lore_repo)
     retired = scope_event(repo.scope_create("retired", json=True), "scopeCreate")
     pending = scope_event(repo.scope_create("pending", json=True), "scopeCreate")
@@ -215,7 +213,7 @@ def test_branch_create_naming_an_archived_scope_is_refused(new_lore_repo):
     assert not listing.has_local_branch("by-id") and not listing.has_local_branch("by-name")
 
     repo.branch_switch("waiting")
-    assert refused_with(repo.branch_push) == INTERNAL
+    assert refused_with(repo.branch_push) == INVALID_ARGUMENTS
     assert not repo.branch_list(remote=True).has_remote_branch("waiting")
     repo.scope_create("pending", id=pending["id"])
     repo.branch_push()
@@ -237,9 +235,10 @@ def test_scope_info_reports_the_live_latest_count(new_lore_repo):
 
 @pytest.mark.smoke
 def test_scope_purge_waits_for_its_live_branches_and_leaves_their_restore_refused(new_lore_repo):
-    """`lore scope purge` is refused while a live branch is in the scope, which leaves the scope
-    archived, and a dry run purges nothing. Once the branch is archived the purge succeeds by the
-    scope's id: the scope is gone, and restoring the archived branch that names it is refused."""
+    """`lore scope purge` takes a scope's ID and not its name, is refused while a live branch is
+    in the scope, which leaves the scope archived, and a dry run purges nothing. Once the branch is
+    archived the purge succeeds: the scope is gone, and a push that restores the archived branch
+    that names it fails with invalid arguments."""
     repo = committed_repo(new_lore_repo)
     release = scope_event(repo.scope_create("release", json=True), "scopeCreate")
     scope_id = release["id"]
@@ -249,6 +248,9 @@ def test_scope_purge_waits_for_its_live_branches_and_leaves_their_restore_refuse
     repo.branch_switch("main")
 
     assert refused_with(lambda: repo.scope_purge("release")) == INVALID_ARGUMENTS
+    assert scope_event(repo.scope_info(scope_id, json=True), "scopeInfo") == release
+
+    assert refused_with(lambda: repo.scope_purge(scope_id)) == INVALID_ARGUMENTS
     archived = scope_event(repo.scope_info(scope_id, json=True), "scopeInfo")
     assert archived == {**release, "name": "", "archived": True}
 
@@ -261,5 +263,5 @@ def test_scope_purge_waits_for_its_live_branches_and_leaves_their_restore_refuse
     assert refused_with(lambda: repo.scope_info(scope_id)) == NOT_FOUND
 
     repo.branch_create("release-line", id=branch_id)
-    assert refused_with(repo.push) == INTERNAL
+    assert refused_with(repo.push) == INVALID_ARGUMENTS
     assert not repo.branch_list(remote=True).has_remote_branch("release-line")

@@ -10,6 +10,7 @@
 //! [`Clock`] reads as free.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use futures::stream::BoxStream;
@@ -666,6 +667,15 @@ pub trait CausalLockStore: Send + Sync {
         repository: RepositoryId,
         scope: Context,
     ) -> Result<KeyStream, LockError>;
+
+    /// How long a write of an entry usually takes to show in [`Self::scope_entries`]: zero, the
+    /// default, where the listing reads every entry as written. A caller that must find every entry
+    /// of a scope lists it again once this has passed; that listing is best effort, as a store
+    /// whose index propagates writes asynchronously, such as `DynamoDB`, answers a measured delay,
+    /// not a bound, and can still leave out an entry written later than it covers.
+    fn scope_index_lag(&self) -> Duration {
+        Duration::ZERO
+    }
 
     /// How many items the whole store holds, across every repository. What an item is, and how
     /// exact the count is, each implementation documents.

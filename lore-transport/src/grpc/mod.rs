@@ -74,6 +74,7 @@ use crate::connection::RECONNECT_MAX_DELAY;
 use crate::connection::RECONNECT_START_DELAY;
 use crate::connection::SuppliedCredentials;
 use crate::connection::authenticates_server;
+use crate::error::BranchCreateError;
 use crate::error::BranchPushError;
 use crate::error::ProtocolError;
 use crate::error::RepositoryRenameError;
@@ -1533,6 +1534,12 @@ impl Disconnects for ScopeRequestError {
     }
 }
 
+impl Disconnects for BranchCreateError {
+    fn disconnected(&self) -> bool {
+        self.is_disconnected()
+    }
+}
+
 impl Disconnects for BranchPushError {
     fn disconnected(&self) -> bool {
         self.is_disconnected()
@@ -1798,7 +1805,7 @@ impl Revision for GRPCRevision {
         creator: &str,
         stack: &[BranchPoint],
         scope: Option<ScopeId>,
-    ) -> Result<BranchRecord, ProtocolError> {
+    ) -> Result<BranchRecord, BranchCreateError> {
         with_reconnect(
             &self.connection,
             || async {

@@ -6,6 +6,7 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::time::Duration;
 use std::time::Instant;
 
 use dashmap::DashMap;
@@ -1359,6 +1360,14 @@ impl CausalStore {
         match self {
             Self::Local(store) => Either::Left(store.scope_entries(repository, scope)),
             Self::Plugin(store) => Either::Right(store.scope_entries(repository, scope)),
+        }
+    }
+
+    /// [`CausalLockStore::scope_index_lag`].
+    pub fn scope_index_lag(&self) -> Duration {
+        match self {
+            Self::Local(store) => CausalLockStore::scope_index_lag(store.as_ref()),
+            Self::Plugin(store) => store.scope_index_lag(),
         }
     }
 

@@ -20,6 +20,7 @@ mod causal_lock_store_tests {
     use lore_aws::store::causal_lock_store::DynamoDbCausalLockStore;
     use lore_aws::store::causal_lock_store::HELD_SK;
     use lore_aws::store::causal_lock_store::KEY;
+    use lore_base::runtime::LORE_CONTEXT;
     use lore_base::types::Context;
     use lore_base::types::Hash;
     use lore_revision::lock::causal::CausalLockStore;
@@ -39,6 +40,11 @@ mod causal_lock_store_tests {
     use lore_revision::lock::causal::metrics::CausalLockMetrics;
     use lore_revision::lock::causal::suite::Harness;
     use lore_revision::lore::RepositoryId;
+    use lore_revision::repository::RepositoryContext;
+    use lore_revision::scope;
+    use lore_revision::state::allow_all_repositories;
+    use lore_server::grpc::repository::v1::scope_purge::clear_entries;
+    use lore_server::lock::causal::CausalStore;
     use lore_server::plugins::LockStorePluginFactory;
     use lore_server::plugins::aws::AwsLockStorePluginFactory;
     use lore_storage::test_util::retry_store_calls_once;
@@ -348,6 +354,113 @@ mod causal_lock_store_tests {
 
         assert!(error.is_plugin_init_error(), "found {error:?}");
         Ok(())
+    }
+
+    /// A server context of a repository of its own over in-memory stores.
+    async fn server_repository() -> Arc<RepositoryContext> {
+        let immutable = lore_storage::local::immutable_store::create(
+            None::<&str>,
+            lore_storage::local::immutable_store::ImmutableStoreCreateOptions::none(),
+            false,
+            lore_storage::ImmutableStoreSettings::default(),
+        )
+        .await
+        .expect("an in-memory immutable store");
+        let mutable = lore_storage::local::mutable_store::create(
+            None::<&str>,
+            lore_storage::MutableStoreSettings::default(),
+            immutable.clone(),
+        )
+        .await
+        .expect("an in-memory mutable store");
+        Arc::new(RepositoryContext::new_server_context(
+            immutable,
+            mutable,
+            RepositoryId::from(uuid::Uuid::new_v4()),
+            allow_all_repositories(),
+        ))
+    }
+
+    /// A purge's clear of a scope on `DynamoDB`, whose `scope` index is eventually consistent,
+    /// waits out the index's lag once it has cleared what its first listing found, then lists the
+    /// scope again and clears what that listing finds: an entry written after the first listing,
+    /// while the clear waits, is cleared before the clear ends. The test waits for the index to
+    /// list the seeded entry before the clear starts, so the first listing finds it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_purge_clears_what_its_scope_listing_finds_again_after_the_index_lag()
+    -> Result<(), Box<dyn Error>> {
+        let table = fresh_table("causal-purge").await?;
+        let store = CausalStore::Plugin(Arc::new(DynamoDbCausalLockStore::new(
+            dynamodb_setup(Vec::new()).await?,
+            table.as_str(),
+            LEASE,
+            Clock::system(),
+            CausalLockMetrics::new(&CausalLockInstrumentProvider),
+        )));
+        let execution = lore_server::util::setup_execution("test", String::new(), String::new());
+        LORE_CONTEXT
+            .scope(execution, async {
+                let repository = server_repository().await;
+                let id = random_context();
+                scope::create(repository.clone(), id, "release", "creator", 1)
+                    .await?
+                    .expect("the scope is new");
+                scope::archive(repository.clone(), id)
+                    .await?
+                    .expect("the live scope is archived");
+                let marked = scope::mark_purging(repository.clone(), id)
+                    .await?
+                    .expect("the archived scope is marked");
+                let seed = |file: Context| Seed {
+                    key: entry_key(repository.id, id, file),
+                    file,
+                    latest: Latest {
+                        revision: Hash::from([1; 32]),
+                        content: Hash::from([2; 32]),
+                        deleted: None,
+                        off_protocol: None,
+                        kept: Kept::No,
+                    },
+                };
+                let (first, late) = (seed(random_context()), seed(random_context()));
+                store.set_if_absent(repository.id, id, &[first]).await?;
+                tokio::time::timeout(Duration::from_secs(30), async {
+                    loop {
+                        let listed: Vec<Hash> = futures::TryStreamExt::try_collect(
+                            store.scope_entries(repository.id, id).await?,
+                        )
+                        .await?;
+                        if listed.contains(&first.key) {
+                            return Ok::<_, Box<dyn Error>>(());
+                        }
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                })
+                .await
+                .expect("the scope index lists the seeded entry")?;
+
+                let clear = clear_entries(&store, repository.clone(), id, marked);
+                let write_late = async {
+                    tokio::time::timeout(Duration::from_secs(30), async {
+                        while store.latest(repository.id, &[first.key]).await? != [Chain::None] {
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                        store.set_if_absent(repository.id, id, &[late]).await
+                    })
+                    .await
+                    .expect("the first listing's clear ends")
+                };
+                let (cleared, written) = tokio::join!(clear, write_late);
+                written?;
+                cleared?;
+
+                assert_eq!(
+                    store.latest(repository.id, &[late.key]).await?,
+                    [Chain::None]
+                );
+                Ok::<_, Box<dyn Error>>(())
+            })
+            .await
     }
 
     /// The `held` sort key a reservation writes, and a move rewrites, as the item carries it.

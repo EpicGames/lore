@@ -14,6 +14,7 @@ use lore_revision::repository::RemoteState;
 use lore_revision::repository::RepositoryContext;
 use lore_revision::scope;
 use lore_revision::scope::Scope;
+use lore_revision::scope::ScopeError;
 use lore_revision::scope::ScopeId;
 use lore_revision::scope::remote;
 use lore_revision::scope::remote::LoreScopeEventData;
@@ -414,10 +415,11 @@ async fn a_scope_info_reports_the_live_latest_count_the_remote_reports() {
     }
 }
 
-/// A purge by the name of a live scope looks the scope up and sends [`LoreEvent::ScopePurge`] with
-/// the ID the lookup answers, having purged it, and a dry run of it writes nothing.
+/// A purge names its scope by ID alone: the name of a live scope fails with `InvalidArguments`
+/// before any request, looking nothing up, and the scope's ID purges it and sends
+/// [`LoreEvent::ScopePurge`] with that ID, where a dry run writes nothing.
 #[tokio::test]
-async fn a_purge_by_name_purges_the_scope_the_lookup_answers() {
+async fn a_purge_takes_the_scopes_id_and_not_its_name() {
     for dry_run in [0, 1] {
         let id = RepositoryId::from(uuid::Uuid::now_v7());
         let release = scope_named(ScopeId::from([4u8; 16]), "release");
@@ -445,13 +447,22 @@ async fn a_purge_by_name_purges_the_scope_the_lookup_answers() {
                     )
                     .with_write_token(in_memory::token()),
                 );
-                remote::purge(repository, "release").await.map(|()| service)
+                let by_name = remote::purge(repository.clone(), "release").await;
+                assert!(
+                    by_name
+                        .as_ref()
+                        .is_err_and(ScopeError::is_invalid_arguments),
+                    "{by_name:?}"
+                );
+                remote::purge(repository, &release.id.to_string())
+                    .await
+                    .map(|()| service)
             })
             .await;
-            (result.expect("the purge by name"), events)
+            (result.expect("the purge by ID"), events)
         };
 
-        assert_eq!(service.lookups(), 1, "dry run {dry_run}");
+        assert_eq!(service.lookups(), 0, "dry run {dry_run}");
         assert_eq!(
             service.writes(),
             usize::from(dry_run == 0),

@@ -51,6 +51,32 @@ impl From<ProtocolError> for BranchPushError {
     }
 }
 
+/// The failures of a branch create at the remote: those of any call, and the remote's refusal of
+/// the create's arguments, such as the scope the branch would be in.
+#[error_set(clone)]
+pub enum BranchCreateError {
+    Cancelled,
+    Disconnected,
+    SlowDown,
+    NotAuthorized,
+    NotAuthenticated,
+    Maintenance,
+    NotFound,
+    AddressNotFound,
+    NoRemote,
+    NotSupported,
+    Oversized,
+    InvalidArguments,
+}
+
+impl From<ProtocolError> for BranchCreateError {
+    #[track_caller]
+    fn from(err: ProtocolError) -> Self {
+        let Err(err) = Err::<Infallible, _>(err).forward::<Self>("creating a branch");
+        err
+    }
+}
+
 /// The failures of a repository rename at the remote: those of any call, a name the remote
 /// refuses, and a rename the remote can have stopped after its checks passed.
 #[error_set(clone)]
@@ -217,6 +243,24 @@ pub(crate) fn branch_push_error(status: tonic::Status) -> BranchPushError {
         return with_remote_reason(BranchPushError::from(BranchAdvanced::SYNC), &status);
     }
     BranchPushError::from(ProtocolError::from(status))
+}
+
+/// The error of a branch create the remote answered with `status`: `FAILED_PRECONDITION` without
+/// the details of an address the remote doesn't hold ([`address_not_found_details`]) is
+/// `InvalidArguments` with the remote's reason. Lore Server refuses so a branch it can't put in its
+/// scope: the restore of a branch whose scope a purge removed or has marked, a new branch that
+/// would inherit such a scope from an archived branch, and a create that names a scope that isn't
+/// live; a branch-create hook can refuse so too. Every other status maps as any call's does.
+#[lore_macro::test_pub]
+pub(crate) fn branch_create_error(status: tonic::Status) -> BranchCreateError {
+    if status.code() == tonic::Code::FailedPrecondition
+        && address_not_found_details(&status).is_none()
+    {
+        return BranchCreateError::from(InvalidArguments {
+            reason: status.message().to_string(),
+        });
+    }
+    BranchCreateError::from(ProtocolError::from(status))
 }
 
 /// The error of the scope request `verb`, such as `scope create`, that the remote answered with

@@ -94,6 +94,7 @@ use std::future::Future;
 use std::pin::pin;
 use std::sync::Arc;
 use std::sync::LazyLock;
+use std::time::Duration;
 use std::time::Instant;
 
 use async_trait::async_trait;
@@ -180,6 +181,13 @@ pub const SCOPE_SK: &str = "ss";
 pub const HELD_INDEX: &str = "held";
 /// The index of the items that carry a latest entry or a pending mark.
 pub const SCOPE_INDEX: &str = "scope";
+/// How long a write usually takes to show in the `scope` index, which
+/// [`CausalLockStore::scope_index_lag`] answers. `DynamoDB` propagates a write to a global
+/// secondary index asynchronously, with no bound on the delay: a single write shows within a
+/// fraction of a second, and after a bulk write of 100,000 rows the sharded index listed every row
+/// 5 to 7.5 seconds after the last write. Eight seconds cover that measurement, so a listing after
+/// them is best effort.
+const SCOPE_INDEX_LAG: Duration = Duration::from_secs(8);
 /// How many shards each index partition key spreads over.
 #[lore_macro::test_pub]
 const SHARDS: u8 = 64;
@@ -2377,6 +2385,11 @@ impl CausalLockStore for DynamoDbCausalLockStore {
                 Ok(keys.boxed())
             })
             .await
+    }
+
+    /// [`SCOPE_INDEX_LAG`]: the `scope` index is eventually consistent.
+    fn scope_index_lag(&self) -> Duration {
+        SCOPE_INDEX_LAG
     }
 
     /// The table's `ItemCount` from `DescribeTable`. It counts every item, rows that carry only a

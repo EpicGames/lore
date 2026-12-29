@@ -695,8 +695,8 @@ impl Revision for ServedRepository {
         _: &str,
         _: &[BranchPoint],
         _: Option<ScopeId>,
-    ) -> Result<BranchRecord, ProtocolError> {
-        Err(not_served())
+    ) -> Result<BranchRecord, lore_transport::BranchCreateError> {
+        Err(not_served().into())
     }
 
     async fn branch_delete(&self, _: BranchId) -> Result<(), ProtocolError> {

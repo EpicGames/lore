@@ -4959,14 +4959,18 @@ pub extern "C" fn lore_scope_archive_async(
 
 pub type LoreScopePurgeArgs = crate::scope::LoreScopePurgeArgs;
 
-/// Purge a scope of the repository, named by its ID or by the name of a live scope: the remote
-/// removes its record, its name and every latest entry, tombstone and pending mark its lock store
-/// holds for it. A purge can't be undone. The remote refuses with
+/// Purge a scope of the repository, named by the ID `id` holds: the remote removes its record, its
+/// name and the latest entries, tombstones and pending marks its lock store lists for it, and keeps
+/// the locks held in it. A purge can't be undone. The remote refuses with
 /// `LORE_ERROR_CODE_INVALID_ARGUMENTS` a scope that a live branch is in, and leaves it archived.
-/// A scope the remote holds no record of, as a purge that succeeded before leaves it, fails with
-/// `LORE_ERROR_CODE_NOT_FOUND`, and its ID can create a fresh scope with `lore_scope_create`. The
-/// default scope fails with `LORE_ERROR_CODE_INVALID_ARGUMENTS` before the remote is asked to
-/// purge it. A dry run asks the remote nothing beyond the lookup of a name.
+/// The remote runs a purge to its end even when the call stops waiting for it, as at the remote's
+/// request timeout, which fails the call; `lore_scope_info` with the ID fails with
+/// `LORE_ERROR_CODE_NOT_FOUND` once it's done. A scope the remote holds no record of, as a purge
+/// that succeeded before leaves it, fails with `LORE_ERROR_CODE_NOT_FOUND`, and its ID can create a
+/// fresh scope with `lore_scope_create`; on a `DynamoDB` lock store, whose scope listing can lag
+/// its writes, an entry written shortly before the purge can outlive it. An `id` that isn't a scope
+/// ID, and the default scope's ID, fail with `LORE_ERROR_CODE_INVALID_ARGUMENTS` before the remote
+/// is asked. A dry run asks the remote nothing.
 ///
 /// This call does not take a cancel yet.
 ///
@@ -13141,8 +13145,11 @@ pub type LoreRevisionGraphBranchCreateArgs =
 ///   the repository's default branch, or, with the local store alone, whose store holds no
 ///   repository metadata to tell; an unknown or closed `args->store`; location flags that
 ///   contradict each other or those `args->store` was opened with; an `args->scope` the remote
-///   doesn't hold, or holds archived; and a non-zero `args->scope` where the call doesn't create
-///   the branch at the remote;
+///   doesn't hold, or holds archived; a non-zero `args->scope` where the call doesn't create the
+///   branch at the remote; and a create the remote refuses with `FAILED_PRECONDITION`, whose
+///   message the detail carries, such as the restore of a branch whose scope a purge removed or has
+///   marked, or a refusal of a branch-create hook, other than one naming a blob the remote lacks,
+///   which fails with error code 80;
 /// - error code 111 (no remote) where `remote` is set in `globals` and `args->store` has no remote;
 /// - error code 87 (branch not found) where no location consulted holds the parent, records the
 ///   own branch of the revision `args->from` names, or holds the parent's metadata;

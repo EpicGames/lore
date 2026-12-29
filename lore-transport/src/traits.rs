@@ -12,6 +12,7 @@ use lore_base::types::*;
 use crate::auth::AuthEndpoint;
 use crate::connection::Connection;
 use crate::connection::SuppliedCredentials;
+use crate::error::BranchCreateError;
 use crate::error::BranchPushError;
 use crate::error::ProtocolError;
 use crate::error::RepositoryRenameError;
@@ -323,7 +324,10 @@ pub trait Revision: Send + Sync {
     /// Create a branch with the given identifier and name and parent branch stack, in `scope`
     /// where it names one and otherwise in the scope the remote has it inherit.
     /// Returns the branch's record, whose latest revision tells a created branch from one that
-    /// already existed.
+    /// already existed. A create the remote refuses with `FAILED_PRECONDITION`, such as for the
+    /// scope the branch would be in, is `InvalidArguments` with the remote's reason, except a
+    /// refusal carrying the details of an address the remote doesn't hold, which is
+    /// `AddressNotFound`.
     async fn branch_create(
         &self,
         branch: BranchId,
@@ -332,7 +336,7 @@ pub trait Revision: Send + Sync {
         creator: &str,
         stack: &[BranchPoint],
         scope: Option<ScopeId>,
-    ) -> Result<BranchRecord, ProtocolError>;
+    ) -> Result<BranchRecord, BranchCreateError>;
 
     /// Destroy the given branch
     async fn branch_delete(&self, branch: BranchId) -> Result<(), ProtocolError>;

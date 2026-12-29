@@ -15,4 +15,7 @@ pub mod scope_rename;
 pub mod service;
 
 mod record;
+#[cfg(not(feature = "test-util"))]
 pub(crate) mod scope;
+#[cfg(feature = "test-util")]
+pub mod scope;

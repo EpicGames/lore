@@ -49,14 +49,18 @@ pub enum ScopeCommands {
     /// scope can't be archived
     Archive(ScopeArchiveArgs),
 
-    /// Purge a scope permanently: remove its record, its name and every latest entry, tombstone
-    /// and pending mark the server's lock store holds for it. Refused while a live branch is in
-    /// the scope, which leaves the scope archived, as a purge that is interrupted or fails part
-    /// way does: purging it again finishes it. Once a purge has passed its check for live
-    /// branches, the scope can't be restored, and a purge whose scope another purge removed stops
-    /// before it clears or removes more. A scope already purged isn't found, and its ID can create
-    /// a fresh scope with `lore scope create --id`. Needs `owner` or `admin` on the repository, or
-    /// `write` on a server without authentication. The default scope can't be purged
+    /// Purge a scope permanently, by its ID: remove its record, its name and the latest entries,
+    /// tombstones and pending marks the server's lock store lists for it. Locks held in the scope
+    /// stay until they're released, concluded or expire. Refused while a live branch is in the
+    /// scope, which leaves the scope archived. Once that check passes the purge marks the scope,
+    /// and from then on it can't be restored. A purge that fails or stops part way leaves the scope
+    /// archived, and purging it again finishes it. Don't create the scope again with its ID while
+    /// another purge of it may still run. The server runs a purge to its end even when the command
+    /// stops waiting for it. A scope already purged isn't found, and its ID can create a fresh
+    /// scope with `lore scope create --id`; on a `DynamoDB` lock store, whose scope listing can lag
+    /// its writes, an entry written shortly before the purge can outlive it. Needs `owner` or
+    /// `admin` on the repository, or `write` on a server without authentication. The default scope
+    /// can't be purged
     Purge(ScopePurgeArgs),
 }
 
@@ -98,9 +102,9 @@ pub struct ScopeArchiveArgs {
 
 #[derive(Args)]
 pub struct ScopePurgeArgs {
-    /// ID of the scope, or name of a live scope
-    #[clap(value_name = "id|name")]
-    scope: String,
+    /// ID of the scope
+    #[clap(value_name = "id")]
+    id: String,
 }
 
 pub fn handle_scope_commands(cmd: &ScopeCommands, globals: LoreGlobalArgs) -> u8 {
@@ -221,7 +225,7 @@ fn handle_scope_archive(globals: LoreGlobalArgs, args: &ScopeArchiveArgs) -> u8 
 
 fn handle_scope_purge(globals: LoreGlobalArgs, args: &ScopePurgeArgs) -> u8 {
     let purge_args = LoreScopePurgeArgs {
-        scope: LoreString::from(&args.scope),
+        id: LoreString::from(&args.id),
     };
     run_scope_command(
         globals,

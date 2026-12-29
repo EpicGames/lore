@@ -28,6 +28,7 @@ use lore::storage::handle::LoreStore;
 use lore::storage::store::BoundFlags;
 use lore::storage::store::StoreInternal;
 use lore::storage::store::in_memory_for_tests;
+use lore_base::error::AddressNotFound;
 use lore_base::error::BranchAlreadyExists;
 use lore_base::error::BranchNotFound;
 use lore_base::error::Disconnected;
@@ -64,6 +65,7 @@ use lore_revision::test_util::step_branch_writes;
 use lore_revision::test_util::write_state_revision;
 use lore_storage::ReadConsistency;
 use lore_storage::local::store_lock::StoreHold;
+use lore_transport::BranchCreateError;
 use lore_transport::BranchListResponse;
 use lore_transport::BranchPushError;
 use lore_transport::BranchPushResponse;
@@ -1071,8 +1073,9 @@ async fn a_stale_mapping_is_claimed_over() {
 }
 
 /// Each refusal of the remote's create maps to its row: a confirming record of the call's own
-/// branch carries on, one of another branch is a taken name, the refusals of the caller, an
-/// overloaded remote and a lost connection keep their codes, and any other refusal is internal.
+/// branch carries on, one of another branch is a taken name, the refusals of the branch's scope and
+/// of the caller, an overloaded remote and a lost connection keep their codes, and any other
+/// refusal is internal.
 #[test]
 fn classify_create_refusal_maps_each_row() {
     let id = new_branch();
@@ -1087,7 +1090,7 @@ fn classify_create_refusal_maps_each_row() {
 
     assert_eq!(
         classify_create_refusal(
-            ProtocolError::from(Disconnected),
+            BranchCreateError::from(Disconnected),
             Some(record(id, false)),
             id
         )
@@ -1097,39 +1100,51 @@ fn classify_create_refusal_maps_each_row() {
     );
     for (refusal, confirming, expected) in [
         (
-            ProtocolError::internal("taken"),
+            BranchCreateError::internal("taken"),
             Some(record(new_branch(), false)),
             BranchAlreadyExists::FFI_CODE,
         ),
         (
-            ProtocolError::from(NotAuthorized),
+            BranchCreateError::from(NotAuthorized),
             None,
             NotAuthorized::FFI_CODE,
         ),
         (
-            ProtocolError::from(NotAuthenticated),
+            BranchCreateError::from(NotAuthenticated),
             None,
             NotAuthenticated::FFI_CODE,
         ),
-        (ProtocolError::from(SlowDown), None, SlowDown::FFI_CODE),
+        (BranchCreateError::from(SlowDown), None, SlowDown::FFI_CODE),
         (
-            ProtocolError::from(Disconnected),
+            BranchCreateError::from(Disconnected),
             None,
             Disconnected::FFI_CODE,
         ),
         (
-            ProtocolError::from(Maintenance),
+            BranchCreateError::from(Maintenance),
             None,
             Maintenance::FFI_CODE,
         ),
         (
-            ProtocolError::from(SlowDown),
+            BranchCreateError::from(SlowDown),
             Some(record(id, true)),
             SlowDown::FFI_CODE,
         ),
-        (ProtocolError::from(NotFound), None, Internal::FFI_CODE),
         (
-            ProtocolError::internal("refused"),
+            BranchCreateError::from(InvalidArguments {
+                reason: "purged scope".to_owned(),
+            }),
+            None,
+            InvalidArguments::FFI_CODE,
+        ),
+        (
+            BranchCreateError::from(AddressNotFound { address: [1; 48] }),
+            None,
+            AddressNotFound::FFI_CODE,
+        ),
+        (BranchCreateError::from(NotFound), None, Internal::FFI_CODE),
+        (
+            BranchCreateError::internal("refused"),
             Some(record(new_branch(), true)),
             Internal::FFI_CODE,
         ),
@@ -1621,7 +1636,7 @@ impl Revision for CreatingRevision {
         creator: &str,
         stack: &[BranchPoint],
         scope: Option<lore_revision::scope::ScopeId>,
-    ) -> Result<BranchRecord, ProtocolError> {
+    ) -> Result<BranchRecord, BranchCreateError> {
         self.sent.lock().unwrap().push(creator.to_owned());
         self.named.lock().unwrap().push(scope);
         Ok(BranchRecord {

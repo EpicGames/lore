@@ -4,10 +4,19 @@
 
 use std::io;
 use std::sync::Arc;
+use std::sync::LazyLock;
 use std::sync::Mutex;
 
 use tracing::subscriber::DefaultGuard;
 use tracing_subscriber::fmt::format::FmtSpan;
+
+/// A dispatcher that records nothing, registered for the life of the process. With a capture's
+/// subscriber it keeps two dispatchers registered, so `tracing` computes each callsite's interest
+/// from every registered dispatcher. With one registered, it computes the interest from the
+/// default of the thread that first reaches the callsite, and a test on another thread, with no
+/// subscriber, can leave a callsite disabled for a capture.
+static ALONGSIDE_CAPTURES: LazyLock<tracing::Dispatch> =
+    LazyLock::new(|| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()));
 
 /// The JSON lines a subscriber wrote, span creations included.
 #[derive(Clone, Default)]
@@ -21,8 +30,10 @@ impl CapturedLogs {
         Self::start_at(tracing::Level::INFO)
     }
 
-    /// As [`Self::start`], capturing events up to `max_level` rather than INFO.
+    /// As [`Self::start`], capturing events up to `max_level` rather than INFO, beside
+    /// [`ALONGSIDE_CAPTURES`].
     pub(crate) fn start_at(max_level: tracing::Level) -> (Self, DefaultGuard) {
+        LazyLock::force(&ALONGSIDE_CAPTURES);
         let logs = Self::default();
         let writer = logs.clone();
         let subscriber = tracing_subscriber::fmt()

@@ -6,6 +6,7 @@ use lore_base::types::Context;
 use lore_proto::lore::model::v1 as model_v1;
 use lore_revision::interface::ExecutionContext;
 use lore_revision::lore::RepositoryId;
+use lore_revision::notification::NotificationSender;
 use lore_revision::repository::RepositoryContext;
 use lore_revision::scope;
 use lore_revision::scope::Refused;
@@ -16,6 +17,7 @@ use lore_revision::scope::ScopeVerb;
 use lore_revision::state::no_link_traversal;
 use lore_telemetry::InstrumentProvider;
 use opentelemetry::KeyValue;
+use opentelemetry::metrics::Counter;
 use tonic::Status;
 use tracing::info;
 
@@ -32,7 +34,10 @@ use crate::util::setup_execution;
 /// succeed, by `verb`, a repeated one that writes nothing included. A create that restores an
 /// archived scope counts as a restore, and a repeat of it, which finds the scope live, as a create.
 /// A purge that completes counts as a purge alone, the archive it starts with included, and one
-/// that archived a live scope and then stopped, refused or failed, counts that archive.
+/// that archived a live scope and then was refused or failed counts that archive. The name sits
+/// under the provider's namespace, the causal lock store's in a server
+/// ([`CausalLockInstrumentProvider`](lore_revision::lock::causal::metrics::CausalLockInstrumentProvider)),
+/// as `lore.causal_lock.scope.lifecycle`.
 const LIFECYCLE: &str = "scope.lifecycle";
 
 /// The name of the task that makes the lifecycle write `verb`.
@@ -46,12 +51,28 @@ pub(super) fn task_name(verb: ScopeVerb) -> &'static str {
     }
 }
 
-/// Counts a lifecycle write of `verb` that succeeded, with the verb's name as its `verb`
-/// attribute.
-pub(super) fn count(instrument_provider: &impl InstrumentProvider, verb: ScopeVerb) {
-    instrument_provider
-        .counter(LIFECYCLE)
-        .add(1, &[KeyValue::new("verb", verb.as_str())]);
+/// The counter of [`LIFECYCLE`] under `instrument_provider`'s namespace, the causal lock store's
+/// in a server, which builds it once, with its repository service.
+pub fn lifecycle_counter(instrument_provider: &impl InstrumentProvider) -> Counter<u64> {
+    instrument_provider.counter(LIFECYCLE)
+}
+
+/// Records the lifecycle write `verb` of scope `id` of `repository` that succeeded: counts it on
+/// `lifecycle`, the counter of [`LIFECYCLE`], and sends its `scope_changed` notification with
+/// `notification_sender`, as a branch create sends its notification. It runs in the lifecycle
+/// write's detached task ([`run_detached`]), so the response follows the notification.
+///
+/// Not an `async fn`: the count is made at the call, and the future holds only the send, not
+/// `lifecycle`.
+pub(super) fn record<'a>(
+    lifecycle: &Counter<u64>,
+    notification_sender: &'a Arc<dyn NotificationSender>,
+    repository: RepositoryId,
+    id: ScopeId,
+    verb: ScopeVerb,
+) -> impl Future<Output = ()> + Send + 'a {
+    lifecycle.add(1, &[KeyValue::new("verb", verb.as_str())]);
+    notification_sender.scope_changed(repository, id, verb)
 }
 
 /// The server context of the repository `caller` names and the execution context of its call.
@@ -169,8 +190,8 @@ pub(super) async fn require_scope_administration(
 /// Makes the lifecycle write `verb` of scope `id`, which the future `write` builds makes, once the
 /// caller may administer the scope ([`require_scope_administration`]), and answers the scope it
 /// wrote. The write is built and runs to its end in a task of its own ([`run_detached`]), which
-/// counts it once it succeeds, so the request's future holds only `write`'s captures while it
-/// authorizes the caller.
+/// records it once it succeeds ([`record`]), with `notification_sender`, so the request's future
+/// holds only `write`'s captures while it authorizes the caller.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn administer<Written>(
     authorizer: &Arc<dyn RepositoryAuthorizer>,
@@ -179,17 +200,19 @@ pub(super) async fn administer<Written>(
     id: ScopeId,
     user_id: &str,
     verb: ScopeVerb,
-    instrument_provider: impl InstrumentProvider + Send + 'static,
+    lifecycle: Counter<u64>,
+    notification_sender: Arc<dyn NotificationSender>,
     write: impl FnOnce() -> Written + Send + 'static,
 ) -> Result<model_v1::Scope, Status>
 where
     Written: Future<Output = Result<Result<Scope, Refused>, ScopeError>> + Send + 'static,
 {
+    let repository_id = repository.id;
     require_scope_administration(authorizer, extensions, repository, id, user_id).await?;
     let written = run_detached(task_name(verb), async move {
         let written = write().await;
         if matches!(written, Ok(Ok(_))) {
-            count(&instrument_provider, verb);
+            record(&lifecycle, &notification_sender, repository_id, id, verb).await;
         }
         written
     })
