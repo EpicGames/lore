@@ -1,6 +1,7 @@
 ---
 status: accepted
 date: 2026-12-19
+amended: 2026-12-29
 ---
 
 # ADR-00069: A large crate's unit tests split into binaries that `cargo unit` runs in parallel
@@ -46,7 +47,11 @@ run without a new tool and without a change of what a test may rely on.
   roots from one table per crate, and checks that each file holding a test is declared by exactly
   one root; the pre-commit hook runs the check. Today that crate is `lore-revision`, in eight
   binaries: of the counts measured before this decision, eight was the one that made neither the
-  cold build nor the rebuild after an edit slower, with 44 build jobs and with 12.
+  cold build nor the rebuild after an edit slower, with 44 build jobs and with 12. **Amended
+  2026-12-29:** the builds this record measures are plain cargo's.
+  `scripts/unit-test-roots/sweep.py`, which measures a binary count, builds through the compiler
+  wrapper ([ADR-00077](00077-release-builds-for-development-compile-lore-s-crates-through-compiler-wrapper.md)),
+  so its times don't compare with them.
 - `cargo unit [cargo test options] [TESTNAME] [-- libtest options]` builds as `cargo test --release`
   builds, then runs the test binaries in parallel, longest first, within one budget of test threads
   shared out among the binaries running at once, while cargo runs the doc tests, each in a process

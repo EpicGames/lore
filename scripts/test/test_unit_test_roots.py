@@ -1,25 +1,31 @@
 # SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 # SPDX-License-Identifier: MIT
-"""Tests for the check of `scripts/unit-test-roots/generate.py`, run against scratch crates."""
+"""Tests for the check of `scripts/unit-test-roots/generate.py`, run against scratch crates, and for
+the arguments of `scripts/unit-test-roots/sweep.py`."""
 
 import importlib.util
+import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-SCRIPT = Path(__file__).resolve().parents[1] / "unit-test-roots" / "generate.py"
+SCRIPTS = Path(__file__).resolve().parents[1] / "unit-test-roots"
 
 
-def _generate():
-    spec = importlib.util.spec_from_file_location("unit_test_roots_generate", SCRIPT)
+def _script(name: str):
+    """`scripts/unit-test-roots/<name>.py` as a module, which runs nothing on import."""
+    spec = importlib.util.spec_from_file_location(
+        f"unit_test_roots_{name}", SCRIPTS / f"{name}.py"
+    )
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
 
 
-GENERATE = _generate()
+GENERATE = _script("generate")
 TEST_FILE = "#[test]\nfn passes() {}\n"
 
 
@@ -145,3 +151,24 @@ def test_only_a_root_the_script_wrote_is_stale(scratch_dir):
     (unit / "main_stage.rs").write_text(f"//! {GENERATE.WRITTEN_BY} from `x.json`.\n")
     roots = {str(unit / "main_stage.rs"): ""}
     assert GENERATE.stale_roots(unit, roots) == [unit / "main_old.rs"]
+
+
+@pytest.mark.smoke
+def test_a_sweep_of_a_crate_outside_the_repository_runs_nothing(
+    monkeypatch, scratch_dir
+):
+    """The builds run in the script's repository, so the roots of a crate elsewhere aren't theirs."""
+    pytest.importorskip("resource", reason="sweep.py runs on Unix")
+    sweep = _script("sweep")
+    crate = scratch_dir("unit-test-roots-sweep", create=True)
+    started = []
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            subprocess,
+            "run",
+            lambda command, **_: started.append(command) or sys.exit(0),
+        )
+        patch.setattr(sys, "argv", ["sweep.py", str(crate), "table.json"])
+        with pytest.raises(SystemExit):
+            sweep.main()
+    assert not started

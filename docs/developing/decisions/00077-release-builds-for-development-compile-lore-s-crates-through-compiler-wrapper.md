@@ -96,10 +96,10 @@ change with it.
   the stress harness completed 28 to 33% fewer runs in a chaos campaign's time. The store stress
   suite, whose run wasn't measured, stays plain too. So do the scripts that measure future sizes,
   run time, allocations or instructions, `scripts/type-sizes.py`,
-  `scripts/instruction-gate/gate.py` and `scripts/allocations/`, and
-  `scripts/unit-test-roots/sweep.py`, whose measurements of the unit test binaries' builds so far
-  were plain. [testing](../code-standards/testing.md#the-fastest-dev-builds) gives what each
-  command reuses.
+  `scripts/instruction-gate/gate.py` and `scripts/allocations/`.
+  `scripts/unit-test-roots/sweep.py`, which measures the builds of the unit test binaries, builds
+  through the script, with the options of developers' builds and of CI's change-request validation.
+  [testing](../code-standards/testing.md#the-fastest-dev-builds) gives what each command reuses.
 
 ## Pros and Cons of the Options
 
