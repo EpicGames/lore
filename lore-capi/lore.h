@@ -1076,9 +1076,10 @@ typedef struct lore_branch_merge_link_skipped_event_data_t {
   uint8_t reason;
 } lore_branch_merge_link_skipped_event_data_t;
 
-// Data for the event sent when a file in a merge is marked unresolved.
+// Data for the event sent when a file in a merge, or a directory with a conflict of its own, is
+// marked unresolved.
 typedef struct lore_branch_merge_unresolve_file_event_data_t {
-  // The path of the file marked unresolved.
+  // The path of the file or directory marked unresolved.
   struct lore_string_t path;
 } lore_branch_merge_unresolve_file_event_data_t;
 
@@ -1158,9 +1159,10 @@ typedef struct lore_branch_merge_into_sync_end_event_data_t {
   uintptr_t count;
 } lore_branch_merge_into_sync_end_event_data_t;
 
-// Data for the event sent when a file in a merge is marked resolved.
+// Data for the event sent when a file in a merge, or a directory with a conflict of its own, is
+// marked resolved.
 typedef struct lore_branch_merge_resolve_file_event_data_t {
-  // The path of the file marked resolved.
+  // The path of the file or directory marked resolved.
   struct lore_string_t path;
 } lore_branch_merge_resolve_file_event_data_t;
 
@@ -1254,9 +1256,10 @@ typedef struct lore_cherry_pick_conflict_file_event_data_t {
   struct lore_string_t path;
 } lore_cherry_pick_conflict_file_event_data_t;
 
-// Event data reported when a file is unresolved during a cherry-pick.
+// Event data reported when a file, or a directory with a conflict of its own, is unresolved
+// during a cherry-pick.
 typedef struct lore_cherry_pick_unresolve_file_event_data_t {
-  // Path of the file.
+  // Path of the file or directory.
   struct lore_string_t path;
 } lore_cherry_pick_unresolve_file_event_data_t;
 
@@ -1268,9 +1271,10 @@ typedef struct lore_cherry_pick_unresolve_revision_event_data_t {
   struct lore_hash_t revision;
 } lore_cherry_pick_unresolve_revision_event_data_t;
 
-// Event data reported when a file is resolved during a cherry-pick.
+// Event data reported when a file, or a directory with a conflict of its own, is resolved
+// during a cherry-pick.
 typedef struct lore_cherry_pick_resolve_file_event_data_t {
-  // Path of the file.
+  // Path of the file or directory.
   struct lore_string_t path;
 } lore_cherry_pick_resolve_file_event_data_t;
 
@@ -1316,9 +1320,10 @@ typedef struct lore_revert_abort_end_event_data_t {
   uint32_t _unused;
 } lore_revert_abort_end_event_data_t;
 
-// Event data reported when a file is resolved during a revert.
+// Event data reported when a file, or a directory with a conflict of its own, is resolved
+// during a revert.
 typedef struct lore_revert_resolve_file_event_data_t {
-  // Path of the file.
+  // Path of the file or directory.
   struct lore_string_t path;
 } lore_revert_resolve_file_event_data_t;
 
@@ -1336,9 +1341,10 @@ typedef struct lore_revert_conflict_file_event_data_t {
   struct lore_string_t path;
 } lore_revert_conflict_file_event_data_t;
 
-// Event data reported when a file is unresolved during a revert.
+// Event data reported when a file, or a directory with a conflict of its own, is unresolved
+// during a revert.
 typedef struct lore_revert_unresolve_file_event_data_t {
-  // Path of the file.
+  // Path of the file or directory.
   struct lore_string_t path;
 } lore_revert_unresolve_file_event_data_t;
 
@@ -4279,7 +4285,8 @@ enum lore_event_id_t {
   LORE_EVENT_BRANCH_MERGE_CONFLICT_FILE,
   // A link was skipped during a merge.
   LORE_EVENT_BRANCH_MERGE_LINK_SKIPPED,
-  // A file conflict was marked unresolved during a merge.
+  // A conflict at a file, or at a directory with a conflict of its own, was marked unresolved
+  // during a merge.
   LORE_EVENT_BRANCH_MERGE_UNRESOLVE_FILE,
   // A revision was marked unresolved during a merge.
   LORE_EVENT_BRANCH_MERGE_UNRESOLVE_REVISION,
@@ -4301,7 +4308,8 @@ enum lore_event_id_t {
   LORE_EVENT_BRANCH_MERGE_INTO_SYNC_BEGIN,
   // The end of synchronizing data for a merge.
   LORE_EVENT_BRANCH_MERGE_INTO_SYNC_END,
-  // A file conflict was resolved during a merge.
+  // A conflict at a file, or at a directory with a conflict of its own, was resolved during a
+  // merge.
   LORE_EVENT_BRANCH_MERGE_RESOLVE_FILE,
   // A revision was resolved during a merge.
   LORE_EVENT_BRANCH_MERGE_RESOLVE_REVISION,
@@ -4319,11 +4327,13 @@ enum lore_event_id_t {
   LORE_EVENT_CHERRY_PICK_ABORT_END,
   // A file in conflict during a cherry-pick.
   LORE_EVENT_CHERRY_PICK_CONFLICT_FILE,
-  // A file conflict was marked unresolved during a cherry-pick.
+  // A conflict at a file, or at a directory with a conflict of its own, was marked unresolved
+  // during a cherry-pick.
   LORE_EVENT_CHERRY_PICK_UNRESOLVE_FILE,
   // A revision was marked unresolved during a cherry-pick.
   LORE_EVENT_CHERRY_PICK_UNRESOLVE_REVISION,
-  // A file conflict was resolved during a cherry-pick.
+  // A conflict at a file, or at a directory with a conflict of its own, was resolved during a
+  // cherry-pick.
   LORE_EVENT_CHERRY_PICK_RESOLVE_FILE,
   // A revision was resolved during a cherry-pick.
   LORE_EVENT_CHERRY_PICK_RESOLVE_REVISION,
@@ -4335,13 +4345,15 @@ enum lore_event_id_t {
   LORE_EVENT_REVERT_ABORT_BEGIN,
   // The end of a revert abort.
   LORE_EVENT_REVERT_ABORT_END,
-  // A file conflict was resolved during a revert.
+  // A conflict at a file, or at a directory with a conflict of its own, was resolved during a
+  // revert.
   LORE_EVENT_REVERT_RESOLVE_FILE,
   // A revision was resolved during a revert.
   LORE_EVENT_REVERT_RESOLVE_REVISION,
   // A file in conflict during a revert.
   LORE_EVENT_REVERT_CONFLICT_FILE,
-  // A file conflict was marked unresolved during a revert.
+  // A conflict at a file, or at a directory with a conflict of its own, was marked unresolved
+  // during a revert.
   LORE_EVENT_REVERT_UNRESOLVE_FILE,
   // A revision was marked unresolved during a revert.
   LORE_EVENT_REVERT_UNRESOLVE_REVISION,
@@ -8849,7 +8861,7 @@ void lore_branch_merge_conflicts_list_async(const struct lore_global_args_t *glo
 //
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
-// | `LORE_EVENT_BRANCH_MERGE_UNRESOLVE_FILE` | `lore_branch_merge_unresolve_file_event_data_t` | Emitted for each file that was marked as unresolved |
+// | `LORE_EVENT_BRANCH_MERGE_UNRESOLVE_FILE` | `lore_branch_merge_unresolve_file_event_data_t` | Emitted for each path marked as unresolved: each conflict named, and each directory above it that carries a conflict of its own and was marked resolved |
 // | `LORE_EVENT_BRANCH_MERGE_UNRESOLVE_REVISION` | `lore_branch_merge_unresolve_revision_event_data_t` | Emitted with the updated staged revision after unresolve completes |
 int32_t lore_branch_merge_unresolve(const struct lore_global_args_t *globals,
                                     const struct lore_branch_merge_unresolve_args_t *args,
@@ -8884,7 +8896,7 @@ int32_t lore_branch_merge_unresolve(const struct lore_global_args_t *globals,
 //
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
-// | `LORE_EVENT_BRANCH_MERGE_UNRESOLVE_FILE` | `lore_branch_merge_unresolve_file_event_data_t` | Emitted for each file that was marked as unresolved |
+// | `LORE_EVENT_BRANCH_MERGE_UNRESOLVE_FILE` | `lore_branch_merge_unresolve_file_event_data_t` | Emitted for each path marked as unresolved: each conflict named, and each directory above it that carries a conflict of its own and was marked resolved |
 // | `LORE_EVENT_BRANCH_MERGE_UNRESOLVE_REVISION` | `lore_branch_merge_unresolve_revision_event_data_t` | Emitted with the updated staged revision after unresolve completes |
 void lore_branch_merge_unresolve_async(const struct lore_global_args_t *globals,
                                        const struct lore_branch_merge_unresolve_args_t *args,
@@ -8999,10 +9011,12 @@ void lore_branch_merge_into_async(const struct lore_global_args_t *globals,
 // it resolves nothing: the working tree and the staged changes stay as they were. The reads in
 // flight finish first, which bounds the time from the cancel to `LORE_EVENT_COMPLETE`. From its
 // first write to the end of the call it takes no cancel: it marks each file resolved, moving the
-// current branch's file to the path resolved or removing it, settles the links, stores the staged
-// changes and creates the branches of the links on the remote, which the paths named and the links
-// bound. Events sent before the cancel are still delivered. On a virtual instance the call does
-// not take a cancel yet.
+// current branch's file to the path resolved or removing it, settles the links, marks resolved
+// each directory above the files and link mounts it settles that carries a conflict of its own and
+// holds no conflict left, stores the staged changes and creates the branches of the links on the
+// remote, which the paths named, the links and what is staged below each such directory bound.
+// Events sent before the cancel are still delivered. On a virtual instance the call does not take
+// a cancel yet.
 //
 // # Events
 //
@@ -9022,7 +9036,7 @@ void lore_branch_merge_into_async(const struct lore_global_args_t *globals,
 //
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
-// | `LORE_EVENT_BRANCH_MERGE_RESOLVE_FILE` | `lore_branch_merge_resolve_file_event_data_t` | Emitted for each file that was marked as resolved |
+// | `LORE_EVENT_BRANCH_MERGE_RESOLVE_FILE` | `lore_branch_merge_resolve_file_event_data_t` | Emitted for each path marked as resolved: each file, and each directory that carries a conflict of its own, once nothing below it is in conflict |
 // | `LORE_EVENT_BRANCH_MERGE_LINK_PIN_RESOLVED` | `lore_branch_merge_link_pin_resolved_event_data_t` | Emitted for each link row settled, naming the side it was settled to |
 // | `LORE_EVENT_BRANCH_MERGE_RESOLVE_REVISION` | `lore_branch_merge_resolve_revision_event_data_t` | Emitted with the updated staged revision after resolve completes |
 int32_t lore_branch_merge_resolve(const struct lore_global_args_t *globals,
@@ -9049,10 +9063,12 @@ int32_t lore_branch_merge_resolve(const struct lore_global_args_t *globals,
 // it resolves nothing: the working tree and the staged changes stay as they were. The reads in
 // flight finish first, which bounds the time from the cancel to `LORE_EVENT_COMPLETE`. From its
 // first write to the end of the call it takes no cancel: it marks each file resolved, moving the
-// current branch's file to the path resolved or removing it, settles the links, stores the staged
-// changes and creates the branches of the links on the remote, which the paths named and the links
-// bound. Events sent before the cancel are still delivered. On a virtual instance the call does
-// not take a cancel yet.
+// current branch's file to the path resolved or removing it, settles the links, marks resolved
+// each directory above the files and link mounts it settles that carries a conflict of its own and
+// holds no conflict left, stores the staged changes and creates the branches of the links on the
+// remote, which the paths named, the links and what is staged below each such directory bound.
+// Events sent before the cancel are still delivered. On a virtual instance the call does not take
+// a cancel yet.
 //
 // # Events
 //
@@ -9072,7 +9088,7 @@ int32_t lore_branch_merge_resolve(const struct lore_global_args_t *globals,
 //
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
-// | `LORE_EVENT_BRANCH_MERGE_RESOLVE_FILE` | `lore_branch_merge_resolve_file_event_data_t` | Emitted for each file that was marked as resolved |
+// | `LORE_EVENT_BRANCH_MERGE_RESOLVE_FILE` | `lore_branch_merge_resolve_file_event_data_t` | Emitted for each path marked as resolved: each file, and each directory that carries a conflict of its own, once nothing below it is in conflict |
 // | `LORE_EVENT_BRANCH_MERGE_LINK_PIN_RESOLVED` | `lore_branch_merge_link_pin_resolved_event_data_t` | Emitted for each link row settled, naming the side it was settled to |
 // | `LORE_EVENT_BRANCH_MERGE_RESOLVE_REVISION` | `lore_branch_merge_resolve_revision_event_data_t` | Emitted with the updated staged revision after resolve completes |
 void lore_branch_merge_resolve_async(const struct lore_global_args_t *globals,
@@ -9088,22 +9104,21 @@ void lore_branch_merge_resolve_async(const struct lore_global_args_t *globals,
 // stops in the reads of the paths it resolves and of the side it takes, and once just before its
 // first write. Those reads find what it writes at and beside each path, and refuse where that
 // loses local work, with `LORE_ERROR_CODE_LOCAL_MODIFICATIONS`, or keeps a file of the instance's
-// repository twice, with `LORE_ERROR_CODE_NOT_SUPPORTED`. Where the side it takes holds a file in
-// place of a directory the view includes, it removes the whole directory, and those reads don't
-// check the entries below it that the view leaves out: local work there is lost without
-// `LORE_ERROR_CODE_LOCAL_MODIFICATIONS`. Where a direct read doesn't find the current revision's
-// copy of a conflicted file, as where the branches recorded the file under different internal
-// identifiers or the current revision lacks it, those reads also compare the current revision with
-// the side it doesn't take, once, until they find each such copy, and to the end where the current
-// revision lacks one. Where a direct read finds no copy in a side of a file it keeps or deletes,
-// those reads also walk the directories holding staged changes, once, for another copy of each
-// such file. Stopped there, it resolves nothing: the working tree and the staged changes stay as
-// they were. The reads in flight finish first, which bounds the time from the cancel to
-// `LORE_EVENT_COMPLETE`. From its first write to the end of the call it takes no cancel: it writes
-// the side it takes over each path, stages the files and directories, not links, that the view
-// leaves out below a directory it puts back, settles the links and stores the staged changes,
-// which the paths named, those directories and the links bound. Events sent before the cancel are
-// still delivered. On a virtual instance the call does not take a cancel yet.
+// repository twice, with `LORE_ERROR_CODE_NOT_SUPPORTED`. Where a direct read doesn't find the
+// current revision's copy of a conflicted file, as where the branches recorded the file under
+// different internal identifiers or the current revision lacks it, those reads also compare the
+// current revision with the side it doesn't take, once, until they find each such copy, and to the
+// end where the current revision lacks one. Where a direct read finds no copy in a side of a file
+// it keeps or deletes, those reads also walk the directories holding staged changes, once, for
+// another copy of each such file. Stopped there, it resolves nothing: the working tree and the
+// staged changes stay as they were. The reads in flight finish first, which bounds the time from
+// the cancel to `LORE_EVENT_COMPLETE`. From its first write to the end of the call it takes no
+// cancel: it writes the side it takes over each path, stages the files and directories, not links,
+// that the view leaves out below a directory it puts back, settles the links, marks resolved each
+// directory above the conflicts it settles that carries a conflict of its own and holds no
+// conflict left, and stores the staged changes, which the paths named, the directories it puts
+// back, the links and what is staged below each directory it marks bound. Events sent before the
+// cancel are still delivered. On a virtual instance the call does not take a cancel yet.
 //
 // # Events
 //
@@ -9123,7 +9138,7 @@ void lore_branch_merge_resolve_async(const struct lore_global_args_t *globals,
 //
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
-// | `LORE_EVENT_BRANCH_MERGE_RESOLVE_FILE` | `lore_branch_merge_resolve_file_event_data_t` | Emitted for each file resolved by keeping "mine" |
+// | `LORE_EVENT_BRANCH_MERGE_RESOLVE_FILE` | `lore_branch_merge_resolve_file_event_data_t` | Emitted for each directory with a conflict of its own that holds a conflict the resolve settles by keeping "mine", once nothing below it is in conflict; not for the conflicts it settles, nor for a directory it settles whole, which held no conflict below it, or deletes as it empties it |
 // | `LORE_EVENT_BRANCH_MERGE_LINK_PIN_RESOLVED` | `lore_branch_merge_link_pin_resolved_event_data_t` | Emitted for each link row settled, naming the side it was settled to |
 // | `LORE_EVENT_BRANCH_MERGE_RESOLVE_REVISION` | `lore_branch_merge_resolve_revision_event_data_t` | Emitted with the updated staged revision |
 int32_t lore_branch_merge_resolve_mine(const struct lore_global_args_t *globals,
@@ -9139,22 +9154,21 @@ int32_t lore_branch_merge_resolve_mine(const struct lore_global_args_t *globals,
 // stops in the reads of the paths it resolves and of the side it takes, and once just before its
 // first write. Those reads find what it writes at and beside each path, and refuse where that
 // loses local work, with `LORE_ERROR_CODE_LOCAL_MODIFICATIONS`, or keeps a file of the instance's
-// repository twice, with `LORE_ERROR_CODE_NOT_SUPPORTED`. Where the side it takes holds a file in
-// place of a directory the view includes, it removes the whole directory, and those reads don't
-// check the entries below it that the view leaves out: local work there is lost without
-// `LORE_ERROR_CODE_LOCAL_MODIFICATIONS`. Where a direct read doesn't find the current revision's
-// copy of a conflicted file, as where the branches recorded the file under different internal
-// identifiers or the current revision lacks it, those reads also compare the current revision with
-// the side it doesn't take, once, until they find each such copy, and to the end where the current
-// revision lacks one. Where a direct read finds no copy in a side of a file it keeps or deletes,
-// those reads also walk the directories holding staged changes, once, for another copy of each
-// such file. Stopped there, it resolves nothing: the working tree and the staged changes stay as
-// they were. The reads in flight finish first, which bounds the time from the cancel to
-// `LORE_EVENT_COMPLETE`. From its first write to the end of the call it takes no cancel: it writes
-// the side it takes over each path, stages the files and directories, not links, that the view
-// leaves out below a directory it puts back, settles the links and stores the staged changes,
-// which the paths named, those directories and the links bound. Events sent before the cancel are
-// still delivered. On a virtual instance the call does not take a cancel yet.
+// repository twice, with `LORE_ERROR_CODE_NOT_SUPPORTED`. Where a direct read doesn't find the
+// current revision's copy of a conflicted file, as where the branches recorded the file under
+// different internal identifiers or the current revision lacks it, those reads also compare the
+// current revision with the side it doesn't take, once, until they find each such copy, and to the
+// end where the current revision lacks one. Where a direct read finds no copy in a side of a file
+// it keeps or deletes, those reads also walk the directories holding staged changes, once, for
+// another copy of each such file. Stopped there, it resolves nothing: the working tree and the
+// staged changes stay as they were. The reads in flight finish first, which bounds the time from
+// the cancel to `LORE_EVENT_COMPLETE`. From its first write to the end of the call it takes no
+// cancel: it writes the side it takes over each path, stages the files and directories, not links,
+// that the view leaves out below a directory it puts back, settles the links, marks resolved each
+// directory above the conflicts it settles that carries a conflict of its own and holds no
+// conflict left, and stores the staged changes, which the paths named, the directories it puts
+// back, the links and what is staged below each directory it marks bound. Events sent before the
+// cancel are still delivered. On a virtual instance the call does not take a cancel yet.
 //
 // # Events
 //
@@ -9174,7 +9188,7 @@ int32_t lore_branch_merge_resolve_mine(const struct lore_global_args_t *globals,
 //
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
-// | `LORE_EVENT_BRANCH_MERGE_RESOLVE_FILE` | `lore_branch_merge_resolve_file_event_data_t` | Emitted for each file resolved by keeping "mine" |
+// | `LORE_EVENT_BRANCH_MERGE_RESOLVE_FILE` | `lore_branch_merge_resolve_file_event_data_t` | Emitted for each directory with a conflict of its own that holds a conflict the resolve settles by keeping "mine", once nothing below it is in conflict; not for the conflicts it settles, nor for a directory it settles whole, which held no conflict below it, or deletes as it empties it |
 // | `LORE_EVENT_BRANCH_MERGE_LINK_PIN_RESOLVED` | `lore_branch_merge_link_pin_resolved_event_data_t` | Emitted for each link row settled, naming the side it was settled to |
 // | `LORE_EVENT_BRANCH_MERGE_RESOLVE_REVISION` | `lore_branch_merge_resolve_revision_event_data_t` | Emitted with the updated staged revision |
 void lore_branch_merge_resolve_mine_async(const struct lore_global_args_t *globals,
@@ -9190,25 +9204,24 @@ void lore_branch_merge_resolve_mine_async(const struct lore_global_args_t *globa
 // stops in the reads of the paths it resolves and of the side it takes, and once just before its
 // first write. Those reads find what it writes at and beside each path, and refuse where that
 // loses local work, with `LORE_ERROR_CODE_LOCAL_MODIFICATIONS`, or keeps a file of the instance's
-// repository twice, with `LORE_ERROR_CODE_NOT_SUPPORTED`. Where the side it takes holds a file in
-// place of a directory the view includes, it removes the whole directory, and those reads don't
-// check the entries below it that the view leaves out: local work there is lost without
-// `LORE_ERROR_CODE_LOCAL_MODIFICATIONS`. Where a direct read doesn't find the current revision's
-// copy of a conflicted file, as where the branches recorded the file under different internal
-// identifiers or the current revision lacks it, those reads also compare the current revision with
-// the side it takes, once, until they find each such copy, and to the end where the current
-// revision lacks one. For a path the view leaves out, where a direct read doesn't settle whether
-// the side it takes holds the current revision's file there elsewhere, they also compare that side
-// with the current revision, once, until they find each such file, and to the end where that side
-// lacks one. Where a direct read finds no copy in a side of a file it keeps, they also walk the
-// directories holding staged changes, once, for another copy of each such file. Stopped there, it
-// resolves nothing: the working tree and the staged changes stay as they were. The reads in flight
-// finish first, which bounds the time from the cancel to `LORE_EVENT_COMPLETE`. From its first
-// write to the end of the call it takes no cancel: it writes the side it takes over each path,
-// stages the files and directories, not links, that the view leaves out below a directory it puts
-// back, settles the links and stores the staged changes, which the paths named, those directories
-// and the links bound. Events sent before the cancel are still delivered. On a virtual instance
-// the call does not take a cancel yet.
+// repository twice, with `LORE_ERROR_CODE_NOT_SUPPORTED`. Where a direct read doesn't find the
+// current revision's copy of a conflicted file, as where the branches recorded the file under
+// different internal identifiers or the current revision lacks it, those reads also compare the
+// current revision with the side it takes, once, until they find each such copy, and to the end
+// where the current revision lacks one. For a path the view leaves out, where a direct read
+// doesn't settle whether the side it takes holds the current revision's file there elsewhere, they
+// also compare that side with the current revision, once, until they find each such file, and to
+// the end where that side lacks one. Where a direct read finds no copy in a side of a file it
+// keeps, they also walk the directories holding staged changes, once, for another copy of each
+// such file. Stopped there, it resolves nothing: the working tree and the staged changes stay as
+// they were. The reads in flight finish first, which bounds the time from the cancel to
+// `LORE_EVENT_COMPLETE`. From its first write to the end of the call it takes no cancel: it writes
+// the side it takes over each path, stages the files and directories, not links, that the view
+// leaves out below a directory it puts back, settles the links, marks resolved each directory
+// above the conflicts it settles that carries a conflict of its own and holds no conflict left,
+// and stores the staged changes, which the paths named, the directories it puts back, the links
+// and what is staged below each directory it marks bound. Events sent before the cancel are still
+// delivered. On a virtual instance the call does not take a cancel yet.
 //
 // # Events
 //
@@ -9228,7 +9241,7 @@ void lore_branch_merge_resolve_mine_async(const struct lore_global_args_t *globa
 //
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
-// | `LORE_EVENT_BRANCH_MERGE_RESOLVE_FILE` | `lore_branch_merge_resolve_file_event_data_t` | Emitted for each file resolved by keeping "theirs" |
+// | `LORE_EVENT_BRANCH_MERGE_RESOLVE_FILE` | `lore_branch_merge_resolve_file_event_data_t` | Emitted for each directory with a conflict of its own that holds a conflict the resolve settles by keeping "theirs", once nothing below it is in conflict; not for the conflicts it settles, nor for a directory it settles whole, which held no conflict below it, or deletes as it empties it |
 // | `LORE_EVENT_BRANCH_MERGE_LINK_PIN_RESOLVED` | `lore_branch_merge_link_pin_resolved_event_data_t` | Emitted for each link row settled, naming the side it was settled to |
 // | `LORE_EVENT_BRANCH_MERGE_RESOLVE_REVISION` | `lore_branch_merge_resolve_revision_event_data_t` | Emitted with the updated staged revision |
 int32_t lore_branch_merge_resolve_theirs(const struct lore_global_args_t *globals,
@@ -9244,25 +9257,24 @@ int32_t lore_branch_merge_resolve_theirs(const struct lore_global_args_t *global
 // stops in the reads of the paths it resolves and of the side it takes, and once just before its
 // first write. Those reads find what it writes at and beside each path, and refuse where that
 // loses local work, with `LORE_ERROR_CODE_LOCAL_MODIFICATIONS`, or keeps a file of the instance's
-// repository twice, with `LORE_ERROR_CODE_NOT_SUPPORTED`. Where the side it takes holds a file in
-// place of a directory the view includes, it removes the whole directory, and those reads don't
-// check the entries below it that the view leaves out: local work there is lost without
-// `LORE_ERROR_CODE_LOCAL_MODIFICATIONS`. Where a direct read doesn't find the current revision's
-// copy of a conflicted file, as where the branches recorded the file under different internal
-// identifiers or the current revision lacks it, those reads also compare the current revision with
-// the side it takes, once, until they find each such copy, and to the end where the current
-// revision lacks one. For a path the view leaves out, where a direct read doesn't settle whether
-// the side it takes holds the current revision's file there elsewhere, they also compare that side
-// with the current revision, once, until they find each such file, and to the end where that side
-// lacks one. Where a direct read finds no copy in a side of a file it keeps, they also walk the
-// directories holding staged changes, once, for another copy of each such file. Stopped there, it
-// resolves nothing: the working tree and the staged changes stay as they were. The reads in flight
-// finish first, which bounds the time from the cancel to `LORE_EVENT_COMPLETE`. From its first
-// write to the end of the call it takes no cancel: it writes the side it takes over each path,
-// stages the files and directories, not links, that the view leaves out below a directory it puts
-// back, settles the links and stores the staged changes, which the paths named, those directories
-// and the links bound. Events sent before the cancel are still delivered. On a virtual instance
-// the call does not take a cancel yet.
+// repository twice, with `LORE_ERROR_CODE_NOT_SUPPORTED`. Where a direct read doesn't find the
+// current revision's copy of a conflicted file, as where the branches recorded the file under
+// different internal identifiers or the current revision lacks it, those reads also compare the
+// current revision with the side it takes, once, until they find each such copy, and to the end
+// where the current revision lacks one. For a path the view leaves out, where a direct read
+// doesn't settle whether the side it takes holds the current revision's file there elsewhere, they
+// also compare that side with the current revision, once, until they find each such file, and to
+// the end where that side lacks one. Where a direct read finds no copy in a side of a file it
+// keeps, they also walk the directories holding staged changes, once, for another copy of each
+// such file. Stopped there, it resolves nothing: the working tree and the staged changes stay as
+// they were. The reads in flight finish first, which bounds the time from the cancel to
+// `LORE_EVENT_COMPLETE`. From its first write to the end of the call it takes no cancel: it writes
+// the side it takes over each path, stages the files and directories, not links, that the view
+// leaves out below a directory it puts back, settles the links, marks resolved each directory
+// above the conflicts it settles that carries a conflict of its own and holds no conflict left,
+// and stores the staged changes, which the paths named, the directories it puts back, the links
+// and what is staged below each directory it marks bound. Events sent before the cancel are still
+// delivered. On a virtual instance the call does not take a cancel yet.
 //
 // # Events
 //
@@ -9282,7 +9294,7 @@ int32_t lore_branch_merge_resolve_theirs(const struct lore_global_args_t *global
 //
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
-// | `LORE_EVENT_BRANCH_MERGE_RESOLVE_FILE` | `lore_branch_merge_resolve_file_event_data_t` | Emitted for each file resolved by keeping "theirs" |
+// | `LORE_EVENT_BRANCH_MERGE_RESOLVE_FILE` | `lore_branch_merge_resolve_file_event_data_t` | Emitted for each directory with a conflict of its own that holds a conflict the resolve settles by keeping "theirs", once nothing below it is in conflict; not for the conflicts it settles, nor for a directory it settles whole, which held no conflict below it, or deletes as it empties it |
 // | `LORE_EVENT_BRANCH_MERGE_LINK_PIN_RESOLVED` | `lore_branch_merge_link_pin_resolved_event_data_t` | Emitted for each link row settled, naming the side it was settled to |
 // | `LORE_EVENT_BRANCH_MERGE_RESOLVE_REVISION` | `lore_branch_merge_resolve_revision_event_data_t` | Emitted with the updated staged revision |
 void lore_branch_merge_resolve_theirs_async(const struct lore_global_args_t *globals,
@@ -14860,7 +14872,7 @@ void lore_revision_revert_abort_async(const struct lore_global_args_t *globals,
 //
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
-// | `LORE_EVENT_REVERT_UNRESOLVE_FILE` | `lore_revert_unresolve_file_event_data_t` | Emitted for each file marked as unresolved |
+// | `LORE_EVENT_REVERT_UNRESOLVE_FILE` | `lore_revert_unresolve_file_event_data_t` | Emitted for each path marked as unresolved: each conflict named, and each directory above it that carries a conflict of its own and was marked resolved |
 // | `LORE_EVENT_REVERT_UNRESOLVE_REVISION` | `lore_revert_unresolve_revision_event_data_t` | Emitted with the updated staged revision |
 int32_t lore_revision_revert_unresolve(const struct lore_global_args_t *globals,
                                        const struct lore_revision_revert_unresolve_args_t *args,
@@ -14895,7 +14907,7 @@ int32_t lore_revision_revert_unresolve(const struct lore_global_args_t *globals,
 //
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
-// | `LORE_EVENT_REVERT_UNRESOLVE_FILE` | `lore_revert_unresolve_file_event_data_t` | Emitted for each file marked as unresolved |
+// | `LORE_EVENT_REVERT_UNRESOLVE_FILE` | `lore_revert_unresolve_file_event_data_t` | Emitted for each path marked as unresolved: each conflict named, and each directory above it that carries a conflict of its own and was marked resolved |
 // | `LORE_EVENT_REVERT_UNRESOLVE_REVISION` | `lore_revert_unresolve_revision_event_data_t` | Emitted with the updated staged revision |
 void lore_revision_revert_unresolve_async(const struct lore_global_args_t *globals,
                                           const struct lore_revision_revert_unresolve_args_t *args,
@@ -14999,10 +15011,12 @@ void lore_revision_revert_restart_async(const struct lore_global_args_t *globals
 // it resolves nothing: the working tree and the staged changes stay as they were. The reads in
 // flight finish first, which bounds the time from the cancel to `LORE_EVENT_COMPLETE`. From its
 // first write to the end of the call it takes no cancel: it marks each file resolved, moving the
-// current branch's file to the path resolved or removing it, settles the links, stores the staged
-// changes and creates the branches of the links on the remote, which the paths named and the links
-// bound. Events sent before the cancel are still delivered. On a virtual instance the call does
-// not take a cancel yet.
+// current branch's file to the path resolved or removing it, settles the links, marks resolved
+// each directory above the files and link mounts it settles that carries a conflict of its own and
+// holds no conflict left, stores the staged changes and creates the branches of the links on the
+// remote, which the paths named, the links and what is staged below each such directory bound.
+// Events sent before the cancel are still delivered. On a virtual instance the call does not take
+// a cancel yet.
 //
 // # Events
 //
@@ -15022,7 +15036,7 @@ void lore_revision_revert_restart_async(const struct lore_global_args_t *globals
 //
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
-// | `LORE_EVENT_REVERT_RESOLVE_FILE` | `lore_revert_resolve_file_event_data_t` | Emitted for each file marked as resolved |
+// | `LORE_EVENT_REVERT_RESOLVE_FILE` | `lore_revert_resolve_file_event_data_t` | Emitted for each path marked as resolved: each file, and each directory that carries a conflict of its own, once nothing below it is in conflict |
 // | `LORE_EVENT_REVERT_RESOLVE_REVISION` | `lore_revert_resolve_revision_event_data_t` | Emitted with the updated staged revision |
 int32_t lore_revision_revert_resolve(const struct lore_global_args_t *globals,
                                      const struct lore_revision_revert_resolve_args_t *args,
@@ -15048,10 +15062,12 @@ int32_t lore_revision_revert_resolve(const struct lore_global_args_t *globals,
 // it resolves nothing: the working tree and the staged changes stay as they were. The reads in
 // flight finish first, which bounds the time from the cancel to `LORE_EVENT_COMPLETE`. From its
 // first write to the end of the call it takes no cancel: it marks each file resolved, moving the
-// current branch's file to the path resolved or removing it, settles the links, stores the staged
-// changes and creates the branches of the links on the remote, which the paths named and the links
-// bound. Events sent before the cancel are still delivered. On a virtual instance the call does
-// not take a cancel yet.
+// current branch's file to the path resolved or removing it, settles the links, marks resolved
+// each directory above the files and link mounts it settles that carries a conflict of its own and
+// holds no conflict left, stores the staged changes and creates the branches of the links on the
+// remote, which the paths named, the links and what is staged below each such directory bound.
+// Events sent before the cancel are still delivered. On a virtual instance the call does not take
+// a cancel yet.
 //
 // # Events
 //
@@ -15071,7 +15087,7 @@ int32_t lore_revision_revert_resolve(const struct lore_global_args_t *globals,
 //
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
-// | `LORE_EVENT_REVERT_RESOLVE_FILE` | `lore_revert_resolve_file_event_data_t` | Emitted for each file marked as resolved |
+// | `LORE_EVENT_REVERT_RESOLVE_FILE` | `lore_revert_resolve_file_event_data_t` | Emitted for each path marked as resolved: each file, and each directory that carries a conflict of its own, once nothing below it is in conflict |
 // | `LORE_EVENT_REVERT_RESOLVE_REVISION` | `lore_revert_resolve_revision_event_data_t` | Emitted with the updated staged revision |
 void lore_revision_revert_resolve_async(const struct lore_global_args_t *globals,
                                         const struct lore_revision_revert_resolve_args_t *args,
@@ -15086,22 +15102,21 @@ void lore_revision_revert_resolve_async(const struct lore_global_args_t *globals
 // stops in the reads of the paths it resolves and of the side it takes, and once just before its
 // first write. Those reads find what it writes at and beside each path, and refuse where that
 // loses local work, with `LORE_ERROR_CODE_LOCAL_MODIFICATIONS`, or keeps a file of the instance's
-// repository twice, with `LORE_ERROR_CODE_NOT_SUPPORTED`. Where the side it takes holds a file in
-// place of a directory the view includes, it removes the whole directory, and those reads don't
-// check the entries below it that the view leaves out: local work there is lost without
-// `LORE_ERROR_CODE_LOCAL_MODIFICATIONS`. Where a direct read doesn't find the current revision's
-// copy of a conflicted file, as where the branches recorded the file under different internal
-// identifiers or the current revision lacks it, those reads also compare the current revision with
-// the side it doesn't take, once, until they find each such copy, and to the end where the current
-// revision lacks one. Where a direct read finds no copy in a side of a file it keeps or deletes,
-// those reads also walk the directories holding staged changes, once, for another copy of each
-// such file. Stopped there, it resolves nothing: the working tree and the staged changes stay as
-// they were. The reads in flight finish first, which bounds the time from the cancel to
-// `LORE_EVENT_COMPLETE`. From its first write to the end of the call it takes no cancel: it writes
-// the side it takes over each path, stages the files and directories, not links, that the view
-// leaves out below a directory it puts back, settles the links and stores the staged changes,
-// which the paths named, those directories and the links bound. Events sent before the cancel are
-// still delivered. On a virtual instance the call does not take a cancel yet.
+// repository twice, with `LORE_ERROR_CODE_NOT_SUPPORTED`. Where a direct read doesn't find the
+// current revision's copy of a conflicted file, as where the branches recorded the file under
+// different internal identifiers or the current revision lacks it, those reads also compare the
+// current revision with the side it doesn't take, once, until they find each such copy, and to the
+// end where the current revision lacks one. Where a direct read finds no copy in a side of a file
+// it keeps or deletes, those reads also walk the directories holding staged changes, once, for
+// another copy of each such file. Stopped there, it resolves nothing: the working tree and the
+// staged changes stay as they were. The reads in flight finish first, which bounds the time from
+// the cancel to `LORE_EVENT_COMPLETE`. From its first write to the end of the call it takes no
+// cancel: it writes the side it takes over each path, stages the files and directories, not links,
+// that the view leaves out below a directory it puts back, settles the links, marks resolved each
+// directory above the conflicts it settles that carries a conflict of its own and holds no
+// conflict left, and stores the staged changes, which the paths named, the directories it puts
+// back, the links and what is staged below each directory it marks bound. Events sent before the
+// cancel are still delivered. On a virtual instance the call does not take a cancel yet.
 //
 // # Events
 //
@@ -15121,7 +15136,7 @@ void lore_revision_revert_resolve_async(const struct lore_global_args_t *globals
 //
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
-// | `LORE_EVENT_REVERT_RESOLVE_FILE` | `lore_revert_resolve_file_event_data_t` | Emitted for each file resolved by keeping "mine" |
+// | `LORE_EVENT_REVERT_RESOLVE_FILE` | `lore_revert_resolve_file_event_data_t` | Emitted for each directory with a conflict of its own that holds a conflict the resolve settles by keeping "mine", once nothing below it is in conflict; not for the conflicts it settles, nor for a directory it settles whole, which held no conflict below it, or deletes as it empties it |
 // | `LORE_EVENT_REVERT_RESOLVE_REVISION` | `lore_revert_resolve_revision_event_data_t` | Emitted with the updated staged revision |
 int32_t lore_revision_revert_resolve_mine(const struct lore_global_args_t *globals,
                                           const struct lore_revision_revert_resolve_mine_args_t *args,
@@ -15136,22 +15151,21 @@ int32_t lore_revision_revert_resolve_mine(const struct lore_global_args_t *globa
 // stops in the reads of the paths it resolves and of the side it takes, and once just before its
 // first write. Those reads find what it writes at and beside each path, and refuse where that
 // loses local work, with `LORE_ERROR_CODE_LOCAL_MODIFICATIONS`, or keeps a file of the instance's
-// repository twice, with `LORE_ERROR_CODE_NOT_SUPPORTED`. Where the side it takes holds a file in
-// place of a directory the view includes, it removes the whole directory, and those reads don't
-// check the entries below it that the view leaves out: local work there is lost without
-// `LORE_ERROR_CODE_LOCAL_MODIFICATIONS`. Where a direct read doesn't find the current revision's
-// copy of a conflicted file, as where the branches recorded the file under different internal
-// identifiers or the current revision lacks it, those reads also compare the current revision with
-// the side it doesn't take, once, until they find each such copy, and to the end where the current
-// revision lacks one. Where a direct read finds no copy in a side of a file it keeps or deletes,
-// those reads also walk the directories holding staged changes, once, for another copy of each
-// such file. Stopped there, it resolves nothing: the working tree and the staged changes stay as
-// they were. The reads in flight finish first, which bounds the time from the cancel to
-// `LORE_EVENT_COMPLETE`. From its first write to the end of the call it takes no cancel: it writes
-// the side it takes over each path, stages the files and directories, not links, that the view
-// leaves out below a directory it puts back, settles the links and stores the staged changes,
-// which the paths named, those directories and the links bound. Events sent before the cancel are
-// still delivered. On a virtual instance the call does not take a cancel yet.
+// repository twice, with `LORE_ERROR_CODE_NOT_SUPPORTED`. Where a direct read doesn't find the
+// current revision's copy of a conflicted file, as where the branches recorded the file under
+// different internal identifiers or the current revision lacks it, those reads also compare the
+// current revision with the side it doesn't take, once, until they find each such copy, and to the
+// end where the current revision lacks one. Where a direct read finds no copy in a side of a file
+// it keeps or deletes, those reads also walk the directories holding staged changes, once, for
+// another copy of each such file. Stopped there, it resolves nothing: the working tree and the
+// staged changes stay as they were. The reads in flight finish first, which bounds the time from
+// the cancel to `LORE_EVENT_COMPLETE`. From its first write to the end of the call it takes no
+// cancel: it writes the side it takes over each path, stages the files and directories, not links,
+// that the view leaves out below a directory it puts back, settles the links, marks resolved each
+// directory above the conflicts it settles that carries a conflict of its own and holds no
+// conflict left, and stores the staged changes, which the paths named, the directories it puts
+// back, the links and what is staged below each directory it marks bound. Events sent before the
+// cancel are still delivered. On a virtual instance the call does not take a cancel yet.
 //
 // # Events
 //
@@ -15171,7 +15185,7 @@ int32_t lore_revision_revert_resolve_mine(const struct lore_global_args_t *globa
 //
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
-// | `LORE_EVENT_REVERT_RESOLVE_FILE` | `lore_revert_resolve_file_event_data_t` | Emitted for each file resolved by keeping "mine" |
+// | `LORE_EVENT_REVERT_RESOLVE_FILE` | `lore_revert_resolve_file_event_data_t` | Emitted for each directory with a conflict of its own that holds a conflict the resolve settles by keeping "mine", once nothing below it is in conflict; not for the conflicts it settles, nor for a directory it settles whole, which held no conflict below it, or deletes as it empties it |
 // | `LORE_EVENT_REVERT_RESOLVE_REVISION` | `lore_revert_resolve_revision_event_data_t` | Emitted with the updated staged revision |
 void lore_revision_revert_resolve_mine_async(const struct lore_global_args_t *globals,
                                              const struct lore_revision_revert_resolve_mine_args_t *args,
@@ -15186,25 +15200,24 @@ void lore_revision_revert_resolve_mine_async(const struct lore_global_args_t *gl
 // stops in the reads of the paths it resolves and of the side it takes, and once just before its
 // first write. Those reads find what it writes at and beside each path, and refuse where that
 // loses local work, with `LORE_ERROR_CODE_LOCAL_MODIFICATIONS`, or keeps a file of the instance's
-// repository twice, with `LORE_ERROR_CODE_NOT_SUPPORTED`. Where the side it takes holds a file in
-// place of a directory the view includes, it removes the whole directory, and those reads don't
-// check the entries below it that the view leaves out: local work there is lost without
-// `LORE_ERROR_CODE_LOCAL_MODIFICATIONS`. Where a direct read doesn't find the current revision's
-// copy of a conflicted file, as where the branches recorded the file under different internal
-// identifiers or the current revision lacks it, those reads also compare the current revision with
-// the side it takes, once, until they find each such copy, and to the end where the current
-// revision lacks one. For a path the view leaves out, where a direct read doesn't settle whether
-// the side it takes holds the current revision's file there elsewhere, they also compare that side
-// with the current revision, once, until they find each such file, and to the end where that side
-// lacks one. Where a direct read finds no copy in a side of a file it keeps, they also walk the
-// directories holding staged changes, once, for another copy of each such file. Stopped there, it
-// resolves nothing: the working tree and the staged changes stay as they were. The reads in flight
-// finish first, which bounds the time from the cancel to `LORE_EVENT_COMPLETE`. From its first
-// write to the end of the call it takes no cancel: it writes the side it takes over each path,
-// stages the files and directories, not links, that the view leaves out below a directory it puts
-// back, settles the links and stores the staged changes, which the paths named, those directories
-// and the links bound. Events sent before the cancel are still delivered. On a virtual instance
-// the call does not take a cancel yet.
+// repository twice, with `LORE_ERROR_CODE_NOT_SUPPORTED`. Where a direct read doesn't find the
+// current revision's copy of a conflicted file, as where the branches recorded the file under
+// different internal identifiers or the current revision lacks it, those reads also compare the
+// current revision with the side it takes, once, until they find each such copy, and to the end
+// where the current revision lacks one. For a path the view leaves out, where a direct read
+// doesn't settle whether the side it takes holds the current revision's file there elsewhere, they
+// also compare that side with the current revision, once, until they find each such file, and to
+// the end where that side lacks one. Where a direct read finds no copy in a side of a file it
+// keeps, they also walk the directories holding staged changes, once, for another copy of each
+// such file. Stopped there, it resolves nothing: the working tree and the staged changes stay as
+// they were. The reads in flight finish first, which bounds the time from the cancel to
+// `LORE_EVENT_COMPLETE`. From its first write to the end of the call it takes no cancel: it writes
+// the side it takes over each path, stages the files and directories, not links, that the view
+// leaves out below a directory it puts back, settles the links, marks resolved each directory
+// above the conflicts it settles that carries a conflict of its own and holds no conflict left,
+// and stores the staged changes, which the paths named, the directories it puts back, the links
+// and what is staged below each directory it marks bound. Events sent before the cancel are still
+// delivered. On a virtual instance the call does not take a cancel yet.
 //
 // # Events
 //
@@ -15224,7 +15237,7 @@ void lore_revision_revert_resolve_mine_async(const struct lore_global_args_t *gl
 //
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
-// | `LORE_EVENT_REVERT_RESOLVE_FILE` | `lore_revert_resolve_file_event_data_t` | Emitted for each file resolved by keeping "theirs" |
+// | `LORE_EVENT_REVERT_RESOLVE_FILE` | `lore_revert_resolve_file_event_data_t` | Emitted for each directory with a conflict of its own that holds a conflict the resolve settles by keeping "theirs", once nothing below it is in conflict; not for the conflicts it settles, nor for a directory it settles whole, which held no conflict below it, or deletes as it empties it |
 // | `LORE_EVENT_REVERT_RESOLVE_REVISION` | `lore_revert_resolve_revision_event_data_t` | Emitted with the updated staged revision |
 int32_t lore_revision_revert_resolve_theirs(const struct lore_global_args_t *globals,
                                             const struct lore_revision_revert_resolve_theirs_args_t *args,
@@ -15239,25 +15252,24 @@ int32_t lore_revision_revert_resolve_theirs(const struct lore_global_args_t *glo
 // stops in the reads of the paths it resolves and of the side it takes, and once just before its
 // first write. Those reads find what it writes at and beside each path, and refuse where that
 // loses local work, with `LORE_ERROR_CODE_LOCAL_MODIFICATIONS`, or keeps a file of the instance's
-// repository twice, with `LORE_ERROR_CODE_NOT_SUPPORTED`. Where the side it takes holds a file in
-// place of a directory the view includes, it removes the whole directory, and those reads don't
-// check the entries below it that the view leaves out: local work there is lost without
-// `LORE_ERROR_CODE_LOCAL_MODIFICATIONS`. Where a direct read doesn't find the current revision's
-// copy of a conflicted file, as where the branches recorded the file under different internal
-// identifiers or the current revision lacks it, those reads also compare the current revision with
-// the side it takes, once, until they find each such copy, and to the end where the current
-// revision lacks one. For a path the view leaves out, where a direct read doesn't settle whether
-// the side it takes holds the current revision's file there elsewhere, they also compare that side
-// with the current revision, once, until they find each such file, and to the end where that side
-// lacks one. Where a direct read finds no copy in a side of a file it keeps, they also walk the
-// directories holding staged changes, once, for another copy of each such file. Stopped there, it
-// resolves nothing: the working tree and the staged changes stay as they were. The reads in flight
-// finish first, which bounds the time from the cancel to `LORE_EVENT_COMPLETE`. From its first
-// write to the end of the call it takes no cancel: it writes the side it takes over each path,
-// stages the files and directories, not links, that the view leaves out below a directory it puts
-// back, settles the links and stores the staged changes, which the paths named, those directories
-// and the links bound. Events sent before the cancel are still delivered. On a virtual instance
-// the call does not take a cancel yet.
+// repository twice, with `LORE_ERROR_CODE_NOT_SUPPORTED`. Where a direct read doesn't find the
+// current revision's copy of a conflicted file, as where the branches recorded the file under
+// different internal identifiers or the current revision lacks it, those reads also compare the
+// current revision with the side it takes, once, until they find each such copy, and to the end
+// where the current revision lacks one. For a path the view leaves out, where a direct read
+// doesn't settle whether the side it takes holds the current revision's file there elsewhere, they
+// also compare that side with the current revision, once, until they find each such file, and to
+// the end where that side lacks one. Where a direct read finds no copy in a side of a file it
+// keeps, they also walk the directories holding staged changes, once, for another copy of each
+// such file. Stopped there, it resolves nothing: the working tree and the staged changes stay as
+// they were. The reads in flight finish first, which bounds the time from the cancel to
+// `LORE_EVENT_COMPLETE`. From its first write to the end of the call it takes no cancel: it writes
+// the side it takes over each path, stages the files and directories, not links, that the view
+// leaves out below a directory it puts back, settles the links, marks resolved each directory
+// above the conflicts it settles that carries a conflict of its own and holds no conflict left,
+// and stores the staged changes, which the paths named, the directories it puts back, the links
+// and what is staged below each directory it marks bound. Events sent before the cancel are still
+// delivered. On a virtual instance the call does not take a cancel yet.
 //
 // # Events
 //
@@ -15277,7 +15289,7 @@ int32_t lore_revision_revert_resolve_theirs(const struct lore_global_args_t *glo
 //
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
-// | `LORE_EVENT_REVERT_RESOLVE_FILE` | `lore_revert_resolve_file_event_data_t` | Emitted for each file resolved by keeping "theirs" |
+// | `LORE_EVENT_REVERT_RESOLVE_FILE` | `lore_revert_resolve_file_event_data_t` | Emitted for each directory with a conflict of its own that holds a conflict the resolve settles by keeping "theirs", once nothing below it is in conflict; not for the conflicts it settles, nor for a directory it settles whole, which held no conflict below it, or deletes as it empties it |
 // | `LORE_EVENT_REVERT_RESOLVE_REVISION` | `lore_revert_resolve_revision_event_data_t` | Emitted with the updated staged revision |
 void lore_revision_revert_resolve_theirs_async(const struct lore_global_args_t *globals,
                                                const struct lore_revision_revert_resolve_theirs_args_t *args,

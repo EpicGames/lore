@@ -29,6 +29,8 @@ use lore_revision::stage;
 use lore_revision::stage::StageOptions;
 use lore_revision::state;
 
+use crate::fs::filesystem_provider::calls_of;
+use crate::fs::filesystem_provider::recorded_calls;
 use crate::helper::*;
 
 /// The names the directory holds that fold to `name`, sorted, read straight off the
@@ -5526,6 +5528,69 @@ async fn spellings_are_asked_for_each_name_of_a_provider_that_answers_per_name()
     assert_eq!(listings.load(std::sync::atomic::Ordering::Acquire), 0);
 }
 
+/// Two checks for local work of one resolve that walk up from files of one directory at once share
+/// the record's listing of it: while the first holds its read of the directory, the second waits for
+/// it rather than reading it again, and each of the directory and the root is listed once.
+#[tokio::test]
+async fn checks_for_local_work_at_once_list_their_directory_once() {
+    use lore_revision::fs::filesystem_provider::test_util::PathCall;
+    use lore_revision::fs::filesystem_provider::test_util::PathHook;
+    use lore_revision::stage::LocalWorkListings;
+
+    let temp = lore_base::test_util::TempDir::new("local-work-checks-at-once-");
+    write_files(temp.path(), &["Dir/a.txt", "Dir/b.txt"]);
+    let (calls, record) = recorded_calls();
+    let (hold, on_read, release) = holding_hook(PathCall::Listing, "Dir");
+    let hook: PathHook = Arc::new(move |call, path| {
+        let (recorded, held) = (record(call, path), hold(call, path));
+        Box::pin(async move {
+            recorded.await;
+            held.await;
+        })
+    });
+    let operation = test_operation(temp.path(), false, Some(hook));
+    let listings = LocalWorkListings::default();
+    let (a, b) = (relative("Dir/a.txt"), relative("Dir/b.txt"));
+    let mut first = std::pin::pin!(stage::followed_at_or_above(
+        operation.read_operation(),
+        &listings,
+        &a
+    ));
+    let mut second = std::pin::pin!(stage::followed_at_or_above(
+        operation.read_operation(),
+        &listings,
+        &b
+    ));
+
+    tokio::select! {
+        _ = first.as_mut() => panic!("the first check ended while its read was held"),
+        read = on_read => read.expect("the read of the directory"),
+    }
+    assert!(
+        futures::poll!(second.as_mut()).is_pending(),
+        "the second check ended while the first held its read of the directory"
+    );
+    release.send(()).expect("release the read");
+    let (first, second) = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        tokio::join!(first, second)
+    })
+    .await
+    .expect("both checks end");
+
+    assert_eq!((first, second), (None, None));
+    let calls = calls.lock();
+    assert_eq!(
+        calls_of(&calls, &[PathCall::Listing], &["Dir"]),
+        1,
+        "{calls:?}"
+    );
+    assert_eq!(
+        calls_of(&calls, &[PathCall::Listing], &[""]),
+        1,
+        "{calls:?}"
+    );
+}
+
 /// A listing a walk read of a directory before a merge into it ended, and records after, is not
 /// answered from: the walk finds the merge among the renames made since its read began and reads
 /// the directory again, so it finds the name the merge brought in.
@@ -7573,47 +7638,6 @@ fn reading_through(
         )
         .with_write_token(fixture.write_token.share()),
     )
-}
-
-/// The calls a stage makes through [`ReadingThrough`], each with the path it answers for.
-type RecordedCalls = Arc<
-    parking_lot::Mutex<
-        Vec<(
-            lore_revision::fs::filesystem_provider::test_util::PathCall,
-            String,
-        )>,
-    >,
->;
-
-/// The calls a stage makes through [`ReadingThrough`], each with the path it answers for, and a
-/// hook that records them.
-fn recorded_calls() -> (
-    RecordedCalls,
-    lore_revision::fs::filesystem_provider::test_util::PathHook,
-) {
-    let calls = Arc::new(parking_lot::Mutex::new(Vec::new()));
-    let recorded = calls.clone();
-    let hook: lore_revision::fs::filesystem_provider::test_util::PathHook =
-        Arc::new(move |call, path| {
-            recorded.lock().push((call, path.as_str().to_string()));
-            Box::pin(async {})
-        });
-    (calls, hook)
-}
-
-/// How many of `calls` are `call` for one of `paths`.
-fn calls_of(
-    calls: &[(
-        lore_revision::fs::filesystem_provider::test_util::PathCall,
-        String,
-    )],
-    call: &[lore_revision::fs::filesystem_provider::test_util::PathCall],
-    paths: &[&str],
-) -> usize {
-    calls
-        .iter()
-        .filter(|(made, path)| call.contains(made) && paths.contains(&path.as_str()))
-        .count()
 }
 
 /// A stage of tracked files deleted below one directory, held under no other spelling, lists

@@ -5444,6 +5444,82 @@ async fn a_cancelled_remote_list_check_answers_nothing() {
     assert_eq!(tracker.lookups(), 0);
 }
 
+/// Whether the working tree holds a symbolic link or a special file at `path`
+/// ([`holds_untracked_kind`]), asserting that [`UntrackedKinds`] read from the parent answers alike.
+async fn untracked_kind_at(operation: &InstanceWriteOperationImpl, path: &str) -> Option<bool> {
+    let path = RelativePath::new_from_initial_path(path).expect("a relative path");
+    let streamed = holds_untracked_kind(operation.read_operation(), &path).await;
+    let kept = UntrackedKinds::read(operation.read_operation(), &path.parent_path())
+        .await
+        .map(|kinds| kinds.holds(path.name(), path.name_lowercase()));
+    assert_eq!(kept, streamed, "{path}: UntrackedKinds answers otherwise");
+    streamed
+}
+
+/// A symbolic link is found at a path from the listing of its parent by a name that folds to the
+/// path's as paths fold names, a letter outside ASCII included, and a parent the working tree lacks
+/// answers nothing ([`untracked_kind_at`]).
+#[cfg(unix)]
+#[tokio::test]
+async fn a_symbolic_link_is_found_by_its_name_folded_as_paths_fold_names() {
+    let dir = lore_base::test_util::TempDir::new("lore-state-test-symbolic-link-");
+    let repository = working_tree_repository(dir.path()).await;
+    std::os::unix::fs::symlink("missing", dir.path().join("\u{e4}")).expect("a symbolic link");
+    let operation = working_operation(&repository).await;
+    crate::helper::in_execution(async {
+        let held = async |path: &str| untracked_kind_at(&operation, path).await;
+        assert_eq!(
+            held("\u{c4}").await,
+            Some(true),
+            "the symbolic link by another case"
+        );
+        assert_eq!(
+            held("\u{e4}").await,
+            Some(true),
+            "the symbolic link by its own name"
+        );
+        assert_eq!(held("a").await, Some(false), "no entry of that name");
+        assert_eq!(
+            held("missing/a").await,
+            None,
+            "a parent the working tree lacks"
+        );
+    })
+    .await;
+}
+
+/// On a file system that tells case apart, the entry of a path's own name decides whether it is a
+/// symbolic link: a directory beside a symbolic link whose name differs in case alone is not taken
+/// for the link, and the link is still found by its own name; a name of neither entry's spelling
+/// folds to the link ([`untracked_kind_at`]).
+#[cfg(unix)]
+#[tokio::test]
+async fn an_entry_of_the_paths_own_name_decides_over_a_symbolic_link_of_another_case() {
+    let dir = lore_base::test_util::TempDir::new("lore-state-test-own-name-");
+    if crate::helper::case_insensitive(dir.path()) {
+        return;
+    }
+    let repository = working_tree_repository(dir.path()).await;
+    std::fs::create_dir(dir.path().join("O")).expect("a directory");
+    std::os::unix::fs::symlink("missing", dir.path().join("o")).expect("a symbolic link");
+    std::fs::create_dir(dir.path().join("Ab")).expect("a directory");
+    std::os::unix::fs::symlink("missing", dir.path().join("ab")).expect("a symbolic link");
+    let operation = working_operation(&repository).await;
+    crate::helper::in_execution(async {
+        let held = async |path: &str| untracked_kind_at(&operation, path).await;
+        assert_eq!(held("O").await, Some(false), "the directory");
+        assert_eq!(held("o").await, Some(true), "the symbolic link");
+        assert_eq!(held("Ab").await, Some(false), "the other directory");
+        assert_eq!(held("ab").await, Some(true), "the other symbolic link");
+        assert_eq!(
+            held("AB").await,
+            Some(true),
+            "the other symbolic link by another case"
+        );
+    })
+    .await;
+}
+
 /// A link whose revision cannot be opened answers for nothing in its mount, so a mount holding a
 /// file, or a file standing in its place, holds what cannot be told from local work, and an
 /// absent or empty one holds nothing.

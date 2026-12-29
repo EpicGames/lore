@@ -225,6 +225,8 @@ pub enum ListedEntry {
     Tracked(DirectoryEntry),
     /// A symbolic link or a special file, which the repository cannot track, by its name.
     Untracked(String),
+    /// A symbolic link or a special file whose name is not text, which no path names.
+    Unnamed,
 }
 
 /// Wraps every type a provider lists a directory with, so a listing dispatches statically for
@@ -279,7 +281,8 @@ impl DirectoryListing {
     }
 
     /// The next entry as [`next`](Self::next) answers it, a symbolic link and a special file
-    /// included. A name that could not be read is still left out.
+    /// included, one whose name is not text as [`ListedEntry::Unnamed`]. An entry that could not
+    /// be read is still left out.
     pub async fn next_with_untracked(&mut self) -> Option<Result<ListedEntry, FsError>> {
         match &mut self.dispatch {
             StaticDispatchDirectoryListing::Os(this) => this.next_with_untracked().await,

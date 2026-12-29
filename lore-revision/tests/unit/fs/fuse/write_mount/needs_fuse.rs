@@ -1219,6 +1219,82 @@ async fn a_merge_adding_only_a_new_name_lists_it_through_the_mount() {
     m.unmount().await;
 }
 
+/// A merge onto a FUSE instance of a branch that changes `Dir/x.txt`, into one that deleted `Dir`
+/// through the mount, leaves a conflict at the file; resolved taking their side, at once or after
+/// taking our side, and committed, the merge revision's delta records `Dir` and its file as added,
+/// as on an ordinary instance.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_conflicted_merge_bringing_in_a_directory_commits_it_as_added() {
+    use lore_revision::change::FileAction;
+
+    use crate::revision::merge_deletions::delta_entries_in;
+
+    skip_without_fuse!();
+    for mine_first in [false, true] {
+        let instance = Instance::new(&[("Dir/x.txt", b"base\n"), ("Top.txt", b"Top.txt")]).await;
+        let m = instance.mount().await;
+        let feature = crate::helper::in_place(LORE_CONTEXT.scope(
+            fuse_fixture::setup_test_execution(),
+            async {
+                let feature = create_branch_id_through(&instance, &m.fs, "feature").await;
+                switch_through(&instance, &m.fs, "feature")
+                    .await
+                    .expect("switch to feature");
+                let root = m.root.clone();
+                blocking(move || {
+                    std::fs::write(root.join("Dir/x.txt"), b"theirs\n").expect("write Dir/x.txt");
+                })
+                .await;
+                commit_through(&instance, &m.fs, false)
+                    .await
+                    .expect("commit on feature");
+                switch_through(
+                    &instance,
+                    &m.fs,
+                    lore_revision::branch::DEFAULT_DEFAULT_NAME,
+                )
+                .await
+                .expect("switch back");
+                let root = m.root.clone();
+                blocking(move || std::fs::remove_dir_all(root.join("Dir")).expect("remove Dir"))
+                    .await;
+                commit_through(&instance, &m.fs, false)
+                    .await
+                    .expect("commit on main");
+                feature
+            },
+        ))
+        .await;
+
+        merge_through(&instance, &m.fs, feature)
+            .await
+            .expect("the merge");
+        if mine_first {
+            resolve_side_through(&instance, &m.fs, "Dir/x.txt", false).await;
+        }
+        resolve_side_through(&instance, &m.fs, "Dir/x.txt", true).await;
+        let merged = commit_staged(&instance, &m.fs)
+            .await
+            .expect("the merge commit");
+
+        let mut recorded: Vec<(u16, String)> =
+            delta_entries_in(&instance.fixture.repository, merged)
+                .await
+                .into_iter()
+                .filter(|(action, ..)| *action != FileAction::Keep as u16)
+                .map(|(action, path, ..)| (action, path))
+                .collect();
+        recorded.sort_unstable();
+        let added = FileAction::Add as u16;
+        assert_eq!(
+            recorded,
+            ["Dir", "Dir/x.txt"].map(|path| (added, path.to_string())),
+            "mine first {mine_first}"
+        );
+        m.unmount().await;
+    }
+}
+
 /// Every namespace change an instance operation makes in a directory whose listing the kernel
 /// cached shows in the next listing through the mount, as the provider lists it, a new name the
 /// kernel never looked up too.

@@ -242,6 +242,7 @@
     "scope_races"
   ],
   "fixture_reexport": {
+    "revision/merge_deletions/": "pub(crate)",
     "revision/": "pub(in crate::revision)"
   },
   "tail": [

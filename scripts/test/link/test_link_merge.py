@@ -3312,6 +3312,26 @@ def test_resolving_a_mount_conflict_refuses_losing_work_or_a_path_inside_it(
 
 
 @pytest.mark.smoke
+def test_resolving_a_mount_conflict_refuses_losing_an_untracked_file_the_view_leaves_out(
+    new_lore_repo,
+):
+    """A resolve replacing the folder the mount holds with the link is refused where the folder
+    holds an untracked file the instance's view leaves out, which stays with the conflict."""
+    parent, _source, _merged, _sides = mount_conflict(
+        new_lore_repo, "folder_changed", "folder"
+    )
+    parent.write_files({"shared/notes.txt": "local work\n"})
+    with open(os.path.join(parent.dot_path(), "view"), "w") as view_file:
+        view_file.write("/shared/notes.txt\n")
+
+    with pytest.raises(LocalChanges):
+        parent.branch_merge_resolve_theirs("shared")
+
+    assert parent.unresolved_paths() == {"shared"}
+    assert read_text(parent, "shared/notes.txt") == "local work\n"
+
+
+@pytest.mark.smoke
 @pytest.mark.parametrize(
     ("other", "into", "side"),
     [
@@ -4995,3 +5015,43 @@ def test_link_merge_alone_of_a_link_pinned_to_another_branch_is_refused(new_lore
     assert_nothing_staged(repo)
     assert link_pin(repo, source_repo.get_id()) == one
     assert source_repo.branch_info("main").remote_latest == linked_main
+
+
+@pytest.mark.smoke
+@pytest.mark.skipif(sys.platform != "linux", reason="Requires case-sensitive filesystem")
+@pytest.mark.parametrize("resolve", ["mine", "marked"])
+def test_a_directory_in_conflict_above_a_mount_conflict_is_resolved_with_the_mount(
+    new_lore_repo, resolve
+):
+    """A directory this branch deletes, which the merged branch renames only in case while editing
+    a file in it and replacing a folder in it with a link, conflicts at the directory, the file and
+    the mount. Once the file is resolved, the directory stays in conflict until the mount is
+    resolved, which resolves the directory with it, taking this branch's side or marking the
+    conflicts resolved. On a file system that doesn't tell case apart the merge leaves no conflict
+    in this layout, so the test runs where the file system tells case apart."""
+    source = make_repo(new_lore_repo, {"a.txt": "a\n"})
+    parent = make_repo(
+        new_lore_repo,
+        {"Dir/Sub/c.txt": "c\n", "Dir/Sub/shared/a.txt": "a\n", "Top.txt": "top\n"},
+    )
+    parent.branch_create("feature")
+    parent.move("Dir/Sub", "Dir/sub")
+    parent.stage_move("Dir/Sub", "Dir/sub")
+    parent.write_files({"Dir/sub/c.txt": "feature\n"})
+    parent.stage("Dir/sub/c.txt")
+    replace_folder_with_a_link(parent, source, link_path="Dir/sub/shared")
+    parent.branch_switch("main")
+    parent.rmtree("Dir/Sub")
+    parent.stage("Dir/Sub", scan=True)
+    parent.commit("Delete Dir/Sub")
+    parent.branch_merge_start("feature", message="Merge feature", check=False)
+    assert parent.unresolved_paths() == {"Dir/sub", "Dir/sub/c.txt", "Dir/sub/shared"}
+
+    settle = {
+        "mine": parent.branch_merge_resolve_mine,
+        "marked": parent.branch_merge_resolve,
+    }[resolve]
+    settle("Dir/sub/c.txt")
+    assert parent.unresolved_paths() == {"Dir/sub", "Dir/sub/shared"}
+    settle("Dir/sub/shared")
+    assert parent.unresolved_paths() == set(), "the resolve must settle the directory"

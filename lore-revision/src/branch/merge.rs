@@ -392,12 +392,13 @@ pub struct LoreBranchMergeLinkPinResolvedEventData {
     pub resolution: LoreLinkPinResolution,
 }
 
-/// Data for the event sent when a file in a merge is marked unresolved.
+/// Data for the event sent when a file in a merge, or a directory with a conflict of its own, is
+/// marked unresolved.
 #[repr(C)]
 #[derive(Clone, PartialEq, Serialize, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct LoreBranchMergeUnresolveFileEventData {
-    /// The path of the file marked unresolved.
+    /// The path of the file or directory marked unresolved.
     pub path: LoreString,
 }
 
@@ -412,12 +413,13 @@ pub struct LoreBranchMergeUnresolveRevisionEventData {
     pub revision: Hash,
 }
 
-/// Data for the event sent when a file in a merge is marked resolved.
+/// Data for the event sent when a file in a merge, or a directory with a conflict of its own, is
+/// marked resolved.
 #[repr(C)]
 #[derive(Clone, PartialEq, Serialize, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct LoreBranchMergeResolveFileEventData {
-    /// The path of the file marked resolved.
+    /// The path of the file or directory marked resolved.
     pub path: LoreString,
 }
 
@@ -6289,6 +6291,72 @@ impl MergeType {
             MergeType::None | MergeType::BranchMerge => "lore branch merge abort",
         }
     }
+
+    /// Sends the event of `path` marked resolved in the merge, cherry-pick or revert this names;
+    /// none where no merge is in progress.
+    pub(crate) fn send_resolved(self, path: RelativePath) {
+        match self {
+            MergeType::CherryPick => {
+                event::LoreEvent::CherryPickResolveFile(LoreCherryPickResolveFileEventData {
+                    path: path.into(),
+                })
+                .send();
+            }
+            MergeType::BranchMerge => {
+                event::LoreEvent::BranchMergeResolveFile(LoreBranchMergeResolveFileEventData {
+                    path: path.into(),
+                })
+                .send();
+            }
+            MergeType::Revert => {
+                event::LoreEvent::RevertResolveFile(LoreRevertResolveFileEventData {
+                    path: path.into(),
+                })
+                .send();
+            }
+            MergeType::None => {}
+        }
+    }
+
+    /// Sends the event of `path` marked unresolved again in the merge, cherry-pick or revert this
+    /// names; none where no merge is in progress.
+    pub(crate) fn send_unresolved(self, path: RelativePath) {
+        match self {
+            MergeType::CherryPick => {
+                event::LoreEvent::CherryPickUnresolveFile(LoreCherryPickUnresolveFileEventData {
+                    path: path.into(),
+                })
+                .send();
+            }
+            MergeType::BranchMerge => {
+                event::LoreEvent::BranchMergeUnresolveFile(LoreBranchMergeUnresolveFileEventData {
+                    path: path.into(),
+                })
+                .send();
+            }
+            MergeType::Revert => {
+                event::LoreEvent::RevertUnresolveFile(LoreRevertUnresolveFileEventData {
+                    path: path.into(),
+                })
+                .send();
+            }
+            MergeType::None => {}
+        }
+    }
+
+    /// [`Self::send_resolved`] at each path one of `mounts` shows `path` at, a path of the
+    /// repository they mount.
+    pub(crate) fn send_resolved_at<'a>(
+        self,
+        mounts: impl IntoIterator<Item = &'a Mount>,
+        path: &RelativePath,
+    ) {
+        for mount in mounts {
+            if let Some(shown) = mount.spell(path) {
+                self.send_resolved(shown);
+            }
+        }
+    }
 }
 
 /// Node counts from reconciling one grafted subtree.
@@ -9156,7 +9224,9 @@ pub fn branch_merge_unresolve_boxed_in_debug(
     branch_merge_unresolve(repository, token, paths)
 }
 
-/// Marks `paths` unresolved in the merge in progress that `merge_type` names.
+/// Marks `paths` unresolved in the merge in progress that `merge_type` names, and each directory
+/// above them that carries a conflict of its own and is marked resolved
+/// ([`reopen_conflicted_directories_above`]), sending the unresolve event of each.
 ///
 /// A cancel of the call stops it before each path it marks and at one check before it stores the
 /// staged state, which takes no cancel.
@@ -9178,6 +9248,7 @@ pub async fn merge_unresolve(
         return Err(MergeError::internal("No conflict to unresolve"));
     }
 
+    let mut walked = HashSet::new();
     let cancellation = CancellationCheck::current();
     for path in paths.as_slice().iter() {
         cancellation.check()?;
@@ -9232,12 +9303,10 @@ pub async fn merge_unresolve(
             continue;
         }
 
-        state_staged.node_change_in_place(
-            &block,
-            node_id,
-            (node.parent, node.name_hash),
-            |content| content.set_merge_resolved(false),
-        );
+        let parent = node.parent;
+        state_staged.node_change_in_place(&block, node_id, (parent, node.name_hash), |content| {
+            content.set_merge_resolved(false)
+        });
 
         lore_debug!(
             "Conflicted {}, node flags {:?}",
@@ -9245,29 +9314,18 @@ pub async fn merge_unresolve(
             block.node(node_index).flags
         );
 
-        match merge_type {
-            MergeType::CherryPick => {
-                event::LoreEvent::CherryPickUnresolveFile(LoreCherryPickUnresolveFileEventData {
-                    path: relative_path.into(),
-                })
-                .send();
-            }
-            MergeType::BranchMerge => {
-                event::LoreEvent::BranchMergeUnresolveFile(LoreBranchMergeUnresolveFileEventData {
-                    path: relative_path.into(),
-                })
-                .send();
-            }
-            MergeType::Revert => {
-                event::LoreEvent::RevertUnresolveFile(LoreRevertUnresolveFileEventData {
-                    path: relative_path.into(),
-                })
-                .send();
-            }
-            MergeType::None => {
-                return Err(MergeError::internal("No merge is in progress"));
-            }
+        if merge_type == MergeType::None {
+            return Err(MergeError::internal("No merge is in progress"));
         }
+        merge_type.send_unresolved(relative_path);
+        reopen_conflicted_directories_above(
+            &repository,
+            &state_staged,
+            parent,
+            merge_type,
+            &mut walked,
+        )
+        .await?;
     }
 
     check_cancelled()?;
@@ -9314,6 +9372,49 @@ pub async fn merge_unresolve(
     Ok(())
 }
 
+/// Marks unresolved again each directory at and above `directory` in `state` that carries a
+/// conflict of its own and is marked resolved, as a conflict below it is reopened: a resolve marks
+/// such a directory resolved only once nothing below it is left in conflict. Sends the unresolve
+/// event of `merge_type` for each, after one path lookup. Stops at a directory in `walked`, the
+/// directories the earlier walks of the call passed, whose directories above are reopened already,
+/// and adds those it passes.
+async fn reopen_conflicted_directories_above(
+    repository: &Arc<RepositoryContext>,
+    state: &State,
+    directory: NodeID,
+    merge_type: MergeType,
+    walked: &mut HashSet<NodeID>,
+) -> Result<(), MergeError> {
+    let mut node_id = directory;
+    while node_id.is_valid_node_id() && walked.insert(node_id) {
+        let block = state
+            .block(repository.clone(), NodeBlock::index(node_id))
+            .await
+            .forward::<MergeError>("reading a directory above an unresolved node")?;
+        let (place, resolved) = {
+            let node = block.node(Node::index(node_id));
+            (
+                (node.parent, node.name_hash),
+                node.is_staged_merge_resolved(),
+            )
+        };
+        if resolved
+            && state.node_change_in_place(&block, node_id, place, |content| {
+                content.set_merge_resolved(false)
+            })
+        {
+            let path = state
+                .node_path(repository.clone(), node_id)
+                .await
+                .forward::<MergeError>("reading the path of a directory reopened")?;
+            let Ok(path) = RelativePath::from_str(&path);
+            merge_type.send_unresolved(path);
+        }
+        node_id = place.0;
+    }
+    Ok(())
+}
+
 /// The conflicts a resolve or an abort still has to act on, a directory replaced by a file as one.
 const UNRESOLVED_CONFLICTS: stage::MergeWalk = stage::MergeWalk {
     nodes: stage::MergeNodes::Unresolved,
@@ -9352,6 +9453,10 @@ struct ResolvedFile {
     /// Whether the working tree lacks the file.
     absent: bool,
 }
+
+/// A file a resolve marks resolved, with the State of its tree, its path and its node there, as read
+/// before the resolve writes anything ([`read_resolved_file`]).
+type ReadFile = (NodeMapping, RelativePath, NodeLink, ResolvedFile);
 
 /// Reads the conflict of the file at `relative_path`, which `node_link` finds in the State of
 /// `mapping`, that a resolve marks resolved. `None`, reported, where the node is no staged merge
@@ -9407,7 +9512,7 @@ async fn read_resolved_file(
 /// of `mapping` and `resolved` holds as read. A file staged for deletion, or one the working tree
 /// lacks, is staged from the working tree first ([`stage_resolved_from_working_tree`]); `side` is the
 /// current revision, the tree the merge was staged on, where the resolve reaches the parent's own
-/// tree.
+/// tree. Answers the parent of the node it marked resolved, `None` where it marked none.
 async fn resolve_single_file(
     operation: &Arc<InstanceWriteOperationImpl>,
     mapping: &NodeMapping,
@@ -9415,7 +9520,7 @@ async fn resolve_single_file(
     (relative_path, node_link): (RelativePath, NodeLink),
     resolved: ResolvedFile,
     merge_type: MergeType,
-) -> Result<(), MergeError> {
+) -> Result<Option<NodeID>, MergeError> {
     let state_staged = &mapping.state;
     let ResolvedFile {
         block,
@@ -9432,7 +9537,7 @@ async fn resolve_single_file(
         .await?;
     }
 
-    state_staged.node_change_in_place(
+    let marked = state_staged.node_change_in_place(
         &block,
         node_link.node,
         (node.parent, node.name_hash),
@@ -9444,38 +9549,20 @@ async fn resolve_single_file(
         relative_path.as_str(),
         block.node(Node::index(node_link.node)).flags
     );
-    send_resolved_file(relative_path, merge_type)
+    send_resolved_file(relative_path, merge_type)?;
+    Ok(marked.then_some(node.parent))
 }
 
 /// Sends the event of the merge, cherry-pick or revert `merge_type` names that reports the file at
-/// `relative_path` resolved.
+/// `relative_path` resolved ([`MergeType::send_resolved`]).
 fn send_resolved_file(
     relative_path: RelativePath,
     merge_type: MergeType,
 ) -> Result<(), MergeError> {
-    match merge_type {
-        MergeType::CherryPick => {
-            event::LoreEvent::CherryPickResolveFile(LoreCherryPickResolveFileEventData {
-                path: relative_path.into(),
-            })
-            .send();
-        }
-        MergeType::BranchMerge => {
-            event::LoreEvent::BranchMergeResolveFile(LoreBranchMergeResolveFileEventData {
-                path: relative_path.into(),
-            })
-            .send();
-        }
-        MergeType::Revert => {
-            event::LoreEvent::RevertResolveFile(LoreRevertResolveFileEventData {
-                path: relative_path.into(),
-            })
-            .send();
-        }
-        MergeType::None => {
-            return Err(MergeError::internal("No merge is in progress"));
-        }
+    if merge_type == MergeType::None {
+        return Err(MergeError::internal("No merge is in progress"));
     }
+    merge_type.send_resolved(relative_path);
     Ok(())
 }
 
@@ -9490,7 +9577,7 @@ async fn current_files_of(
     operation: &Arc<InstanceWriteOperationImpl>,
     (repository, state_staged, state_current): (&Arc<RepositoryContext>, &Arc<State>, &Arc<State>),
     refusal: &stage::ResolveRefusal,
-    resolving: &[(NodeMapping, RelativePath, NodeLink, ResolvedFile)],
+    resolving: &[ReadFile],
 ) -> Result<
     (
         Option<stage::PlainResolveTrees>,
@@ -9523,10 +9610,13 @@ async fn current_files_of(
             held(mapping, read).then_some((file_path, node_link.node, &read.node))
         })
         .collect();
-    let currents =
-        stage::plain_resolve_current_files((operation, repository, state_staged), &trees, &files)
-            .await
-            .forward::<MergeError>("finding the current branch's copies of the resolved files")?;
+    let currents = stage::plain_resolve_current_files(
+        (operation, repository, state_staged),
+        (&trees, refusal.local_work_listings()),
+        &files,
+    )
+    .await
+    .forward::<MergeError>("finding the current branch's copies of the resolved files")?;
     Ok((Some(trees), currents))
 }
 
@@ -9536,7 +9626,8 @@ async fn current_files_of(
 /// ([`stage::keep_plain_resolved_once`]), which moves the current branch's node there, or, where
 /// the working tree alone holds that copy, removes it. Unless the node moved, the conflict is then
 /// marked resolved ([`resolve_single_file`]), with `side`, the current revision, where the file is
-/// the instance's own repository's.
+/// the instance's own repository's. Answers the parent of the node it left resolved at
+/// `relative_path`, `None` where it left none.
 async fn resolve_file(
     operation: &Arc<InstanceWriteOperationImpl>,
     (mapping, side): (&NodeMapping, Option<&State>),
@@ -9546,7 +9637,7 @@ async fn resolve_file(
         Option<(stage::CurrentFile, &stage::PlainResolveTrees)>,
     ),
     merge_type: MergeType,
-) -> Result<(), MergeError> {
+) -> Result<Option<NodeID>, MergeError> {
     if let Some((current, trees)) = moved
         && Box::pin(stage::keep_plain_resolved_once(
             (operation, &mapping.repository, &mapping.state),
@@ -9561,7 +9652,8 @@ async fn resolve_file(
         .await
         .forward::<MergeError>("keeping the resolved file once")?
     {
-        return send_resolved_file(relative_path, merge_type);
+        send_resolved_file(relative_path, merge_type)?;
+        return Ok(Some(resolved.node.parent));
     }
     resolve_single_file(
         operation,
@@ -9693,6 +9785,10 @@ struct TouchedLink {
     link_context: Arc<RepositoryContext>,
     /// The state every mount of it pinning the merge shares.
     state: Arc<State>,
+    /// The directories of `state` that carry an unresolved conflict of their own, found above the
+    /// files resolved and the conflicts at link mounts settled in it. [`pin_touched_links`] marks
+    /// each resolved where nothing below it is left in conflict, before it serializes the state.
+    directories: stage::ConflictedDirectories,
     /// Each mount reached, by its link node.
     mounts: HashMap<NodeID, TouchedMount>,
     /// The refusal for the links nested in this one.
@@ -9738,6 +9834,22 @@ struct ResolveCache {
     links: Option<Vec<LinkMount>>,
     /// Where each mount of the repository holding the links materializes them.
     mounted: MountedLinks,
+}
+
+impl ResolveCache {
+    /// The linked repository whose state is `state`, among those this cache and the caches nested
+    /// in it reached.
+    fn touched_holding(&mut self, state: &Arc<State>) -> Option<&mut TouchedLink> {
+        for touched in self.touched_links.values_mut().flatten() {
+            if Arc::ptr_eq(&touched.state, state) {
+                return Some(touched);
+            }
+            if let Some(nested) = touched.nested.touched_holding(state) {
+                return Some(nested);
+            }
+        }
+        None
+    }
 }
 
 /// The links of `state_staged`, the merge of `repository`, read once, with where `mount`
@@ -9827,9 +9939,10 @@ async fn files_to_resolve_in_link(
                         .await
                         .forward::<MergeError>("deserializing link state")?;
                 Some(TouchedLink {
-                    refusal: stage::ResolveRefusal::new(&link_context, &link_state),
+                    refusal: refusal.linked(&link_context, &link_state),
                     link_context,
                     state: link_state,
+                    directories: stage::ConflictedDirectories::default(),
                     mounts: HashMap::new(),
                     link_branch: link_mount.link.branch,
                     nested: ResolveCache::default(),
@@ -9923,7 +10036,9 @@ async fn files_to_resolve_in_link(
         &mounted.state,
         relative_path,
         node_link,
-        linked.clone().unwrap_or_else(|| refusal.inside_link()),
+        linked
+            .clone()
+            .unwrap_or_else(|| nested_refusal.inside_link()),
     )
     .await?;
     for shown in &collected.mounts {
@@ -9953,12 +10068,17 @@ async fn files_to_resolve_in_link(
 
 /// Serializes each linked state `cache` reached, after the links nested in it, and pins every
 /// mount of `state`, the state of the repository holding the links, that pinned it at the result,
-/// as [`stage::LinkedMountResolves::repin_and_realize`] does.
+/// as [`stage::LinkedMountResolves::repin_and_realize`] does. Before it serializes a state, it
+/// marks resolved the directories found in it ([`TouchedLink::directories`]) below which nothing
+/// is left in conflict, so its caller runs it once the files are resolved and the conflicts at
+/// link mounts settled ([`settle_nested_mounts`]). It reports each directory it marks with the
+/// resolve event of `merge_type`, at each mount of the state the resolve reached that shows it.
 async fn pin_touched_links(
     operation: &Arc<InstanceWriteOperationImpl>,
     (repository, state): (&Arc<RepositoryContext>, &Arc<State>),
     token: &RepositoryWriteToken,
     cache: ResolveCache,
+    merge_type: MergeType,
 ) -> Result<(), MergeError> {
     for ((link_repository, pinned), touched) in cache.touched_links {
         let Some(touched) = touched else {
@@ -9970,8 +10090,19 @@ async fn pin_touched_links(
             (link_context, &touched.state),
             token,
             touched.nested,
+            merge_type,
         ))
         .await?;
+        let mounts = &touched.mounts;
+        touched
+            .directories
+            .settle(link_context, &touched.state, |path| {
+                merge_type.send_resolved_at(mounts.values().map(|mounted| &mounted.mount), path);
+            })
+            .await
+            .forward::<MergeError>(
+                "marking the conflicted directories of a linked state resolved",
+            )?;
         let signature = touched
             .state
             .serialize(link_context.clone(), token)
@@ -9993,7 +10124,10 @@ async fn pin_touched_links(
 /// Resolves each of `paths` against the state that holds it, which for a path inside a link is
 /// the link's own rather than the parent's. Checks the conflicts at link mounts they name for
 /// keeping this branch's side, for the caller to settle: those of the main repository, answered,
-/// and those inside each repository it links, kept in `cache`.
+/// and those inside each repository it links, kept in `cache`. Answers as well the directories of
+/// the main repository above the files resolved that carry an unresolved conflict of their own,
+/// for the caller to settle with the conflicts at link mounts
+/// ([`stage::MountResolve::settle_with_directories`]).
 ///
 /// Where more than one path is named, a file the named paths reach twice, as a directory and a path
 /// below it do, is resolved once ([`RelativePath::keep_first_of_each`]).
@@ -10009,7 +10143,7 @@ async fn resolve_paths(
     paths: &LoreArray<LoreString>,
     merge_type: MergeType,
     cache: &mut ResolveCache,
-) -> Result<(stage::MountResolve, NoCancel), MergeError> {
+) -> Result<(stage::MountResolve, stage::ConflictedDirectories, NoCancel), MergeError> {
     let refusal = stage::ResolveRefusal::new(repository, state_staged);
     // Every path is checked before any is marked, so a refused resolve reports nothing resolved.
     let mut files = Vec::new();
@@ -10156,23 +10290,81 @@ async fn resolve_paths(
     }
     check_cancelled()?;
     let writing = no_cancel();
+    let directories = resolve_files(
+        operation,
+        (repository, state_current),
+        (resolving, currents, trees.as_ref()),
+        merge_type,
+        cache,
+    )
+    .await?;
+    Ok((mounts, directories, writing))
+}
+
+/// Resolves each of `resolving`, the conflicts of files a resolve marks resolved as read, where
+/// `currents` holds the current branch's copy of each at another path, which `trees` found
+/// ([`resolve_file`]), and answers the directories of the main repository's merge above them that
+/// carry an unresolved conflict of their own; `state_current` is the side [`resolve_single_file`]
+/// takes for a file of `repository`, the main repository. Those of a linked repository's merge go
+/// to its entry in `cache`, which [`pin_touched_links`] settles, looked up once for consecutive
+/// files of one linked repository. A function of its own, so that what it holds across its awaits
+/// is not reserved in every state of [`resolve_paths`].
+async fn resolve_files(
+    operation: &Arc<InstanceWriteOperationImpl>,
+    (repository, state_current): (&Arc<RepositoryContext>, &Arc<State>),
+    (resolving, currents, trees): (
+        Vec<ReadFile>,
+        Vec<Option<stage::CurrentFile>>,
+        Option<&stage::PlainResolveTrees>,
+    ),
+    merge_type: MergeType,
+    cache: &mut ResolveCache,
+) -> Result<stage::ConflictedDirectories, MergeError> {
+    let mut directories = stage::ConflictedDirectories::default();
+    let mut last_touched: Option<&mut TouchedLink> = None;
     for ((mapping, file_path, node_link, read), current) in resolving.into_iter().zip(currents) {
         let side = (mapping.repository.id == repository.id).then_some(state_current.as_ref());
-        resolve_file(
+        let resolved = resolve_file(
             operation,
             (&mapping, side),
             (file_path, node_link),
-            (read, current.zip(trees.as_ref())),
+            (read, current.zip(trees)),
             merge_type,
         )
         .await?;
+        let Some(parent) = resolved else {
+            continue;
+        };
+        let found_in = if side.is_some() {
+            &mut directories
+        } else {
+            if !last_touched
+                .as_ref()
+                .is_some_and(|touched| Arc::ptr_eq(&touched.state, &mapping.state))
+            {
+                last_touched = cache.touched_holding(&mapping.state);
+            }
+            match last_touched.as_mut() {
+                Some(touched) => &mut touched.directories,
+                None => {
+                    return Err(MergeError::internal(
+                        "A file resolved inside a link holds a state the resolve did not reach",
+                    ));
+                }
+            }
+        };
+        found_in
+            .find_from(&mapping.repository, &mapping.state, parent)
+            .await
+            .forward::<MergeError>("finding the conflicted directories above a resolved file")?;
     }
-    Ok((mounts, writing))
+    Ok(directories)
 }
 
 /// Settles the conflicts at link mounts checked inside each repository `cache` reached, in its
-/// staged state, which [`pin_touched_links`] pins. Answers the branches the links taken need, by
-/// repository.
+/// staged state, which [`pin_touched_links`] pins, finding the directories above them that carry
+/// a conflict of their own into [`TouchedLink::directories`]. Answers the branches the links taken
+/// need, by repository.
 async fn settle_nested_mounts(
     operation: &Arc<InstanceWriteOperationImpl>,
     token: &RepositoryWriteToken,
@@ -10190,20 +10382,28 @@ async fn settle_nested_mounts(
             .await
             .forward::<MergeError>("reading the linked repository's branch")?;
         missing.extend(
-            Box::pin(touched.mount_resolves.settle(operation, token, branch))
-                .await
-                .forward::<MergeError>("resolving the conflicts at link mounts")?,
+            Box::pin(touched.mount_resolves.settle(
+                operation,
+                token,
+                branch,
+                &mut touched.directories,
+            ))
+            .await
+            .forward::<MergeError>("resolving the conflicts at link mounts")?,
         );
     }
     Ok(missing)
 }
 
-/// Marks `paths` resolved in the merge in progress that `merge_type` names.
+/// Marks `paths` resolved in the merge in progress that `merge_type` names, and each directory
+/// above a file it marks or a conflict at a link mount it settles that carries a conflict of its
+/// own, where nothing below the directory is left in conflict ([`stage::ConflictedDirectories`]).
 ///
 /// A cancel of the call stops it in its reads and refusals ([`resolve_paths`]) and at one check
-/// before its first write; from there to the end it takes no cancel, a stretch the paths and the
-/// links bound. The reads include one diff of the current revision against the merged side, where
-/// a resolved file's copy in the current revision is found by its file ID
+/// before its first write; from there to the end it takes no cancel, a stretch the paths, the
+/// links and the staged nodes below each conflicted directory above the conflicts it settles
+/// bound. The reads include one diff of the current revision against the merged side, where a
+/// resolved file's copy in the current revision is found by its file ID
 /// ([`stage::plain_resolve_current_files`]), and one walk of the merge's staged directories, where
 /// a side holds no node of a file the resolve keeps by node ID
 /// ([`stage::ResolveRefusal::refuse_keeping_twice`]).
@@ -10245,7 +10445,7 @@ pub async fn merge_resolve(
         (None, no_cancel())
     } else {
         let (missing, resolving) = with_write_operation(&repository, token, async |operation| {
-            let (mounts, resolving) = resolve_paths(
+            let (mounts, directories, resolving) = resolve_paths(
                 &operation,
                 &repository,
                 &state_staged,
@@ -10255,10 +10455,17 @@ pub async fn merge_resolve(
                 &mut cache,
             )
             .await?;
-            let (mut missing, _) =
-                Box::pin(mounts.settle(&operation, token, branch))
-                    .await
-                    .forward::<MergeError>("resolving the conflicts at link mounts")?;
+            let (mut missing, _) = Box::pin(mounts.settle_with_directories(
+                &operation,
+                token,
+                branch,
+                directories,
+                merge_type,
+            ))
+            .await
+            .forward::<MergeError>(
+                "resolving the conflicts at link mounts and the directories above them",
+            )?;
             // On a dry run the checks stand for settling the conflicts at link mounts inside
             // linked repositories, which writes their staged states and merges.
             if !execution_context().globals().dry_run() {
@@ -10270,6 +10477,7 @@ pub async fn merge_resolve(
                 (&repository, &state_staged),
                 token,
                 cache,
+                merge_type,
             ))
             .await?;
             Ok::<_, MergeError>((missing, resolving))

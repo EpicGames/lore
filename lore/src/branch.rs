@@ -638,7 +638,7 @@ pub struct LoreBranchMergeUnresolveArgs {
 ///
 /// | Event | Description |
 /// |-------|-------------|
-/// | [`LoreEvent::BranchMergeUnresolveFile`](crate::interface::LoreEvent::BranchMergeUnresolveFile) | Emitted for each file that was marked as unresolved |
+/// | [`LoreEvent::BranchMergeUnresolveFile`](crate::interface::LoreEvent::BranchMergeUnresolveFile) | Emitted for each path marked as unresolved: each conflict named, and each directory above it that carries a conflict of its own and was marked resolved |
 /// | [`LoreEvent::BranchMergeUnresolveRevision`](crate::interface::LoreEvent::BranchMergeUnresolveRevision) | Emitted with the updated staged revision after unresolve completes |
 pub fn merge_unresolve(
     globals: LoreGlobalArgs,
@@ -871,7 +871,7 @@ pub struct LoreBranchMergeResolveArgs {
 ///
 /// | Event | Description |
 /// |-------|-------------|
-/// | [`LoreEvent::BranchMergeResolveFile`](crate::interface::LoreEvent::BranchMergeResolveFile) | Emitted for each file that was marked as resolved |
+/// | [`LoreEvent::BranchMergeResolveFile`](crate::interface::LoreEvent::BranchMergeResolveFile) | Emitted for each path marked as resolved: each file, and each directory that carries a conflict of its own, once nothing below it is in conflict |
 /// | [`LoreEvent::BranchMergeResolveRevision`](crate::interface::LoreEvent::BranchMergeResolveRevision) | Emitted with the updated staged revision after resolve completes |
 pub fn merge_resolve(
     globals: LoreGlobalArgs,
@@ -926,7 +926,7 @@ pub struct LoreBranchMergeResolveMineArgs {
 ///
 /// | Event | Description |
 /// |-------|-------------|
-/// | [`LoreEvent::BranchMergeResolveFile`](crate::interface::LoreEvent::BranchMergeResolveFile) | Emitted for each file resolved by keeping "mine" |
+/// | [`LoreEvent::BranchMergeResolveFile`](crate::interface::LoreEvent::BranchMergeResolveFile) | Emitted for each directory with a conflict of its own that holds a conflict the resolve settles by keeping "mine", once nothing below it is in conflict; not for the conflicts it settles, nor for a directory it settles whole, which held no conflict below it, or deletes as it empties it |
 /// | [`LoreEvent::BranchMergeResolveRevision`](crate::interface::LoreEvent::BranchMergeResolveRevision) | Emitted with the updated staged revision |
 pub fn merge_resolve_mine(
     globals: LoreGlobalArgs,
@@ -981,7 +981,7 @@ pub struct LoreBranchMergeResolveTheirsArgs {
 ///
 /// | Event | Description |
 /// |-------|-------------|
-/// | [`LoreEvent::BranchMergeResolveFile`](crate::interface::LoreEvent::BranchMergeResolveFile) | Emitted for each file resolved by keeping "theirs" |
+/// | [`LoreEvent::BranchMergeResolveFile`](crate::interface::LoreEvent::BranchMergeResolveFile) | Emitted for each directory with a conflict of its own that holds a conflict the resolve settles by keeping "theirs", once nothing below it is in conflict; not for the conflicts it settles, nor for a directory it settles whole, which held no conflict below it, or deletes as it empties it |
 /// | [`LoreEvent::BranchMergeResolveRevision`](crate::interface::LoreEvent::BranchMergeResolveRevision) | Emitted with the updated staged revision |
 pub fn merge_resolve_theirs(
     globals: LoreGlobalArgs,

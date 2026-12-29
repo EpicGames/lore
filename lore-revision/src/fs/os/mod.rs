@@ -367,15 +367,16 @@ impl OsDirectoryListing {
         loop {
             match self.next_with_untracked().await? {
                 Ok(ListedEntry::Tracked(entry)) => return Some(Ok(entry)),
-                Ok(ListedEntry::Untracked(_)) => {}
+                Ok(ListedEntry::Untracked(_) | ListedEntry::Unnamed) => {}
                 Err(err) => return Some(Err(err)),
             }
         }
     }
 
-    /// The next entry whose name could be read, a symbolic link and a special file included. Of
-    /// those, one whose name is not text is passed over, as [`file_list_item`] passes over all of
-    /// them.
+    /// The next entry, a symbolic link and a special file included, one of those whose name is not
+    /// text as [`ListedEntry::Unnamed`], which the repository holds nothing for either way. An
+    /// entry that could not be read is passed over, and any other entry whose name is not text is
+    /// an error.
     pub(crate) async fn next_with_untracked(&mut self) -> Option<Result<ListedEntry, FsError>> {
         while let Some(entry) = self.entries.next().await {
             if let Ok(found) = &entry
@@ -385,10 +386,10 @@ impl OsDirectoryListing {
                         .as_ref()
                         .is_some_and(|metadata| metadata.kind == StatKind::Other))
             {
-                if let Ok(name) = entry_name(found.file_name.clone()) {
-                    return Some(Ok(ListedEntry::Untracked(name)));
-                }
-                continue;
+                return Some(Ok(match entry_name(found.file_name.clone()) {
+                    Ok(name) => ListedEntry::Untracked(name),
+                    Err(_) => ListedEntry::Unnamed,
+                }));
             }
             match file_list_item(entry)
                 .forward_any::<FsError>("A directory entry names what is not text")

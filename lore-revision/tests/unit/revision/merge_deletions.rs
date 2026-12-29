@@ -10,36 +10,56 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use lore_base::types::Hash;
+use lore_revision::BoxFuture;
 use lore_revision::branch;
 use lore_revision::branch::BranchLatestStatus;
 use lore_revision::change;
 use lore_revision::change::FileAction;
 use lore_revision::interface::LoreArray;
+use lore_revision::interface::LoreEvent;
+use lore_revision::interface::LoreGlobalArgs;
 use lore_revision::interface::LoreString;
 use lore_revision::node::Node;
 use lore_revision::node::NodeFlags;
 use lore_revision::repository::status::StatusOptions;
 use lore_revision::repository::status::status_boxed;
-use lore_revision::state::State;
 
+use super::instance::CHERRY_PICK_RESOLUTIONS;
 use super::instance::Edit;
 use super::instance::Instance;
+use super::instance::MERGE_RESOLUTIONS;
+use super::instance::RESOLUTION_NAMES;
+use super::instance::REVERT_RESOLUTIONS;
+use super::instance::Resolution;
+use super::instance::UNRESOLVES;
+use super::instance::branch_merge_resolve;
+use super::instance::cherry_pick;
 use super::instance::commit;
 use super::instance::commit_edits;
 use super::instance::create_branch;
 use super::instance::current;
 use super::instance::first_parent_history;
-use super::instance::named;
+use super::instance::mark_resolved;
+use super::instance::merge_resolve_theirs;
 use super::instance::node_at;
+use super::instance::node_in;
+use super::instance::paths_and_nodes;
+use super::instance::resolve_mine;
+use super::instance::resolve_theirs;
+use super::instance::revert;
 use super::instance::revision_state;
 use super::instance::run;
+use super::instance::settle_all;
 use super::instance::stage;
+use super::instance::staged_revision;
 use super::instance::start_merge;
 use super::instance::switch_to;
 use super::instance::sync_to;
 use super::instance::with_flags;
 use super::instance::working_tree;
 use super::instance::write;
+use crate::helper::in_place;
+use crate::helper::recorded;
 use crate::helper::test_filter;
 use crate::helper::test_staged_by_intent;
 
@@ -47,7 +67,7 @@ use crate::helper::test_staged_by_intent;
 /// part of them.
 #[allow(dead_code)]
 mod fixture;
-pub(in crate::revision) use fixture::*;
+pub(crate) use fixture::*;
 
 /// The files every fixture starts from, each holding its own path.
 const TREE: [&str; 2] = ["Dir/x.txt", "Top.txt"];
@@ -69,55 +89,21 @@ async fn merge_over(instance: &Instance, here: Edit) {
         .expect("Failed to merge");
 }
 
+/// The resolutions of the conflict of a file this branch deletes that keep the deletion: taking
+/// our side, and marking it resolved with no file there.
+const KEEPING_THE_DELETION: [(Resolution, &str); 2] = [
+    (resolve_mine, "resolved taking our side"),
+    (mark_resolved, "marked resolved"),
+];
+
 /// [`merge_over`] the deletion of `Dir/x.txt` on main.
 async fn merge_deleted_here(instance: &Instance) {
     merge_over(instance, Edit::Delete("Dir/x.txt")).await;
 }
 
-/// Resolves the conflict at `path`, taking our side where `mine` asks, and otherwise marking it
-/// resolved as the working tree holds it.
-async fn resolve(instance: &Instance, path: &str, mine: bool) {
-    let paths = named(instance, path);
-    if mine {
-        branch::merge::merge_resolve_mine(
-            instance.repository.clone(),
-            &instance.write_token,
-            paths,
-        )
-        .await
-        .expect("Failed to resolve taking our side");
-    } else {
-        branch::merge::branch_merge_resolve(
-            instance.repository.clone(),
-            &instance.write_token,
-            paths,
-        )
-        .await
-        .expect("Failed to resolve");
-    }
-}
-
 /// The node the staged revision holds at `path`.
 async fn staged_node(instance: &Instance, path: &str) -> Node {
-    let revision = lore_revision::instance::load_staged_revision(&instance.repository)
-        .await
-        .expect("Failed to load the staged revision")
-        .expect("A merge left a staged revision");
-    let state = revision_state(instance, revision).await;
-    node_in(instance, &state, path).await
-}
-
-/// The node `state` holds at `path`.
-async fn node_in(instance: &Instance, state: &State, path: &str) -> Node {
-    let node = state
-        .find_node_link(instance.repository.clone(), path)
-        .await
-        .expect("Failed to find the path")
-        .node;
-    state
-        .node(instance.repository.clone(), node)
-        .await
-        .expect("Failed to read the node")
+    node_at(instance, staged_revision(instance).await, path).await
 }
 
 /// The adds, deletes and moves the delta of the current revision records, as the action and the
@@ -196,19 +182,19 @@ async fn a_file_deleted_here_and_changed_there_is_staged_deleted_in_conflict() {
 /// records no change at the path, which neither parent it descends from first holds.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_resolved_deletion_commits_without_the_copies() {
-    for mine in [true, false] {
+    for (resolve, resolution) in KEEPING_THE_DELETION {
         run(
             "a_resolved_deletion_commits_without_the_copies",
             &TREE,
             move |instance| async move {
                 merge_deleted_here(&instance).await;
-                resolve(&instance, "Dir/x.txt", mine).await;
+                resolve(&instance, "Dir/x.txt").await;
 
                 commit(&instance, "Merge")
                     .await
                     .expect("The resolved merge commits");
-                assert_eq!(working_tree(&instance.path), without_x(), "mine {mine}");
-                assert_eq!(delta(&instance).await, [], "mine {mine}");
+                assert_eq!(working_tree(&instance.path), without_x(), "{resolution}");
+                assert_eq!(delta(&instance).await, [], "{resolution}");
             },
         )
         .await;
@@ -223,12 +209,10 @@ async fn a_resolved_deletion_commits_without_the_copies() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_merge_records_only_the_deletions_its_self_parent_holds() {
     const TREE: [&str; 3] = ["Dir/b.txt", "Dir/x.txt", "Top.txt"];
-    for (deleted, mine) in [
-        ("Dir/x.txt", true),
-        ("Dir", true),
-        ("Dir/x.txt", false),
-        ("Dir", false),
-    ] {
+    for ((resolve, resolution), deleted) in KEEPING_THE_DELETION
+        .into_iter()
+        .flat_map(|settled| [(settled, "Dir/x.txt"), (settled, "Dir")])
+    {
         run(
             "a_merge_records_only_the_deletions_its_self_parent_holds",
             &TREE,
@@ -245,12 +229,12 @@ async fn a_merge_records_only_the_deletions_its_self_parent_holds() {
                 start_merge(&instance, "feature", true)
                     .await
                     .expect("Failed to merge");
-                resolve(&instance, "Dir/x.txt", mine).await;
+                resolve(&instance, "Dir/x.txt").await;
 
                 commit(&instance, "Merge")
                     .await
                     .expect("The resolved merge commits");
-                let context = format!("{deleted} deleted, resolved to mine {mine}");
+                let context = format!("{deleted} deleted, {resolution}");
                 assert_eq!(
                     delta(&instance).await,
                     [(FileAction::Delete as u16, "Top.txt".to_string())],
@@ -296,6 +280,29 @@ async fn a_committed_subtree_deletion_records_every_node() {
     .await;
 }
 
+/// Plain staging, outside any merge, of a file by its path below a new directory in another
+/// commits the file and the two new directories above it, which the delta records as added.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_staged_file_in_new_directories_commits_each_directory_as_added() {
+    run(
+        "a_staged_file_in_new_directories_commits_each_directory_as_added",
+        &TREE,
+        |instance| async move {
+            write(&instance, "New/Deep/n.txt", "new");
+            stage(&instance, &instance.path.join("New/Deep/n.txt")).await;
+            commit(&instance, "Add").await.expect("The commit succeeds");
+            let mut recorded = delta(&instance).await;
+            recorded.sort_unstable();
+            let added = FileAction::Add as u16;
+            assert_eq!(
+                recorded,
+                ["New", "New/Deep", "New/Deep/n.txt"].map(|path| (added, path.to_string()))
+            );
+        },
+    )
+    .await;
+}
+
 /// A file this branch deletes, which the working tree holds again when its conflict is marked
 /// resolved, is staged from the working tree as the add it is, and committed with its content.
 #[tokio::test(flavor = "multi_thread")]
@@ -306,13 +313,7 @@ async fn a_resolved_deletion_the_working_tree_holds_commits_the_file() {
         |instance| async move {
             merge_deleted_here(&instance).await;
             write(&instance, "Dir/x.txt", "recreated");
-            branch::merge::branch_merge_resolve(
-                instance.repository.clone(),
-                &instance.write_token,
-                named(&instance, "Dir/x.txt"),
-            )
-            .await
-            .expect("Failed to resolve");
+            mark_resolved(&instance, "Dir/x.txt").await;
 
             let node = staged_node(&instance, "Dir/x.txt").await;
             assert!(!node.is_staged_delete(), "flags {:#x}", node.flags);
@@ -356,13 +357,7 @@ async fn a_deletion_resolved_to_our_side_and_then_again_stays_an_add() {
             &TREE,
             move |instance| async move {
                 merge_deleted_here(&instance).await;
-                branch::merge::merge_resolve_mine(
-                    instance.repository.clone(),
-                    &instance.write_token,
-                    named(&instance, "Dir/x.txt"),
-                )
-                .await
-                .expect("Failed to resolve taking our side");
+                resolve_mine(&instance, "Dir/x.txt").await;
                 let node = staged_node(&instance, "Dir/x.txt").await;
                 assert!(
                     node.is_staged_delete() && node.is_staged_add(),
@@ -370,24 +365,11 @@ async fn a_deletion_resolved_to_our_side_and_then_again_stays_an_add() {
                     node.flags
                 );
 
-                let paths = named(&instance, "Dir/x.txt");
                 if theirs {
-                    branch::merge::merge_resolve_theirs(
-                        instance.repository.clone(),
-                        &instance.write_token,
-                        paths,
-                    )
-                    .await
-                    .expect("Failed to resolve taking their side");
+                    resolve_theirs(&instance, "Dir/x.txt").await;
                 } else {
                     write(&instance, "Dir/x.txt", "recreated");
-                    branch::merge::branch_merge_resolve(
-                        instance.repository.clone(),
-                        &instance.write_token,
-                        paths,
-                    )
-                    .await
-                    .expect("Failed to resolve");
+                    mark_resolved(&instance, "Dir/x.txt").await;
                 }
 
                 let node = staged_node(&instance, "Dir/x.txt").await;
@@ -395,6 +377,842 @@ async fn a_deletion_resolved_to_our_side_and_then_again_stays_an_add() {
                 assert!(node.is_staged_add(), "{context}");
                 assert!(!node.is_staged_delete(), "{context}");
                 assert!(!node.is_staged_modify(), "{context}");
+            },
+        )
+        .await;
+    }
+}
+
+/// A directory this branch deletes, whose file the incoming branch changes, resolved taking our
+/// side and then resolved again, taking their side or as the file the working tree holds once
+/// more, is staged as the add it was, never a modify of a directory the self parent lacks: the
+/// merge revision's delta records the directory and its file as added.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_directory_deleted_here_resolved_to_our_side_and_then_again_is_committed_as_added() {
+    for theirs in [false, true] {
+        run(
+            "a_directory_deleted_here_resolved_to_our_side_and_then_again_is_committed_as_added",
+            &TREE,
+            move |instance| async move {
+                merge_over(&instance, Edit::Delete("Dir")).await;
+                resolve_mine(&instance, "Dir/x.txt").await;
+                let directory = staged_node(&instance, "Dir").await;
+                assert!(
+                    directory.is_staged_delete() && directory.is_staged_add(),
+                    "theirs {theirs}: flags {:#x}",
+                    directory.flags
+                );
+
+                if theirs {
+                    resolve_theirs(&instance, "Dir/x.txt").await;
+                } else {
+                    write(&instance, "Dir/x.txt", "recreated");
+                    mark_resolved(&instance, "Dir/x.txt").await;
+                }
+
+                let directory = staged_node(&instance, "Dir").await;
+                let context = format!("theirs {theirs}: flags {:#x}", directory.flags);
+                assert!(directory.is_staged_add(), "{context}");
+                assert!(!directory.is_staged_delete(), "{context}");
+                assert!(!directory.is_staged_modify(), "{context}");
+
+                commit(&instance, "Merge")
+                    .await
+                    .expect("The resolved merge commits");
+                let mut recorded = delta(&instance).await;
+                recorded.sort_unstable();
+                let added = FileAction::Add as u16;
+                assert_eq!(
+                    recorded,
+                    ["Dir", "Dir/x.txt"].map(|path| (added, path.to_string())),
+                    "theirs {theirs}"
+                );
+            },
+        )
+        .await;
+    }
+}
+
+/// The files of the fixtures of a directory this branch deletes and an incoming change renames
+/// only in case: `Dir/Sub`, holding two files and a directory holding a third.
+const RENAMED_TREE: [&str; 4] = [
+    "Dir/Sub/Deep/e.txt",
+    "Dir/Sub/c.txt",
+    "Dir/Sub/d.txt",
+    "Top.txt",
+];
+
+/// The renames only in case of `Dir/Sub` and of the directory in it, with an edit of each file
+/// below them.
+const RENAMING: [Edit; 5] = [
+    Edit::Move("Dir/Sub", "Dir/sub"),
+    Edit::Move("Dir/sub/Deep", "Dir/sub/deep"),
+    Edit::Write("Dir/sub/c.txt", "renamed"),
+    Edit::Write("Dir/sub/d.txt", "renamed"),
+    Edit::Write("Dir/sub/deep/e.txt", "renamed"),
+];
+
+/// The conflicts a [`RenamingOperation`] leaves: each renamed directory and each file below it,
+/// sorted.
+const RENAMED_CONFLICTS: [&str; 5] = [
+    "Dir/sub",
+    "Dir/sub/c.txt",
+    "Dir/sub/d.txt",
+    "Dir/sub/deep",
+    "Dir/sub/deep/e.txt",
+];
+
+/// The files below the directories [`RENAMING`] renames, as it spells them.
+const RENAMED_FILES: [&str; 3] = ["Dir/sub/c.txt", "Dir/sub/d.txt", "Dir/sub/deep/e.txt"];
+
+/// An operation that brings [`RENAMING`] onto the main branch, which deletes `Dir/Sub`, and leaves
+/// the conflicts [`RENAMED_CONFLICTS`] names staged, and the resolutions of a conflict it leaves.
+struct RenamingOperation {
+    /// The operation, for the assertion messages.
+    name: &'static str,
+    /// Commits the operation's revisions and the deletion on the main branch, and runs the
+    /// operation there.
+    run: for<'a> fn(&'a Instance) -> BoxFuture<'a, ()>,
+    /// Taking our side, marking the conflict resolved as the working tree holds it, and taking
+    /// their side, as [`RESOLUTION_NAMES`] names them.
+    resolutions: [Resolution; 3],
+}
+
+/// A merge, a cherry-pick and a revert bringing [`RENAMING`] onto the main branch.
+const RENAMING_OPERATIONS: [RenamingOperation; 3] = [
+    RenamingOperation {
+        name: "merge",
+        run: |instance| Box::pin(merge_renamed_over_deleted(instance)),
+        resolutions: MERGE_RESOLUTIONS,
+    },
+    RenamingOperation {
+        name: "cherry-pick",
+        run: |instance| Box::pin(cherry_pick_renamed_over_deleted(instance)),
+        resolutions: CHERRY_PICK_RESOLUTIONS,
+    },
+    RenamingOperation {
+        name: "revert",
+        run: |instance| Box::pin(revert_renamed_over_deleted(instance)),
+        resolutions: REVERT_RESOLUTIONS,
+    },
+];
+
+/// Commits [`RENAMING`] on a feature branch and the deletion of `Dir/Sub` on main, and merges the
+/// feature branch into main without committing.
+async fn merge_renamed_over_deleted(instance: &Instance) {
+    create_branch(instance, "feature").await;
+    commit_edits(instance, &RENAMING, "Feature").await;
+    switch_to(instance, branch::DEFAULT_DEFAULT_NAME).await;
+    commit_edits(instance, &[Edit::Delete("Dir/Sub")], "Main").await;
+    start_merge(instance, "feature", true)
+        .await
+        .expect("Failed to merge");
+}
+
+/// Commits [`RENAMING`] on a feature branch and the deletion of `Dir/Sub` on main, and
+/// cherry-picks the feature branch's revision onto main, which the conflicts leave uncommitted.
+async fn cherry_pick_renamed_over_deleted(instance: &Instance) {
+    create_branch(instance, "feature").await;
+    let picked = commit_edits(instance, &RENAMING, "Feature").await;
+    switch_to(instance, branch::DEFAULT_DEFAULT_NAME).await;
+    commit_edits(instance, &[Edit::Delete("Dir/Sub")], "Main").await;
+    cherry_pick(instance, picked, "Cherry-pick").await;
+}
+
+/// Commits on main [`RENAMING`], a revision renaming the two directories back with the files'
+/// first content, and the deletion of `Dir/Sub`, and reverts the revision renaming them back,
+/// which the conflicts leave uncommitted.
+async fn revert_renamed_over_deleted(instance: &Instance) {
+    commit_edits(instance, &RENAMING, "Rename").await;
+    let reverted = commit_edits(
+        instance,
+        &[
+            Edit::Move("Dir/sub/deep", "Dir/sub/Deep"),
+            Edit::Move("Dir/sub", "Dir/Sub"),
+            Edit::Write("Dir/Sub/Deep/e.txt", "Dir/Sub/Deep/e.txt"),
+            Edit::Write("Dir/Sub/c.txt", "Dir/Sub/c.txt"),
+            Edit::Write("Dir/Sub/d.txt", "Dir/Sub/d.txt"),
+        ],
+        "Rename back",
+    )
+    .await;
+    commit_edits(instance, &[Edit::Delete("Dir/Sub")], "Delete").await;
+    revert(instance, reverted).await;
+}
+
+/// The paths at which the staged revision holds a merge conflict, a deletion's included: those not
+/// yet resolved, and those resolved, each sorted.
+async fn conflicts(instance: &Instance) -> (Vec<String>, Vec<String>) {
+    let (mut unresolved, mut resolved) = (Vec::new(), Vec::new());
+    for (path, node) in paths_and_nodes(instance, staged_revision(instance).await, |_| true).await {
+        if node.is_staged_merge_unresolved() {
+            unresolved.push(path);
+        } else if node.is_staged_merge_resolved() {
+            resolved.push(path);
+        }
+    }
+    unresolved.sort();
+    resolved.sort();
+    (unresolved, resolved)
+}
+
+/// Runs `operation`, then each of `steps`, a resolve with the resolution of `operation` at its
+/// index, of the path it names, after which the conflicts it lists are still open, and commits.
+/// Checks the conflicts open after each step, and what the commit records: each renamed file a
+/// step resolved other than taking our side, added with the content the incoming change gave it,
+/// with the renamed directories holding them, and nothing else changed.
+async fn resolve_renamed(
+    instance: &Instance,
+    operation: &RenamingOperation,
+    steps: &[(usize, &'static str, &'static [&'static str])],
+) {
+    let context = format!("{} {steps:?}", operation.name);
+    (operation.run)(instance).await;
+    assert_eq!(
+        conflicts(instance).await,
+        (RENAMED_CONFLICTS.map(String::from).to_vec(), Vec::new()),
+        "{context}: the operation"
+    );
+    let mut kept = [true; RENAMED_FILES.len()];
+    for &(resolution, named, left) in steps {
+        (operation.resolutions[resolution])(instance, named).await;
+        let resolved = RENAMED_CONFLICTS
+            .into_iter()
+            .filter(|path| !left.contains(path))
+            .map(String::from)
+            .collect();
+        assert_eq!(
+            conflicts(instance).await,
+            (left.iter().map(|path| path.to_string()).collect(), resolved),
+            "{context}: after {} {named:?}",
+            RESOLUTION_NAMES[resolution]
+        );
+        for (file, kept) in RENAMED_FILES.iter().zip(&mut kept) {
+            if named.is_empty() || *file == named || file.starts_with(&format!("{named}/")) {
+                *kept = resolution != 0;
+            }
+        }
+    }
+    let committed = commit(instance, "Resolved")
+        .await
+        .unwrap_or_else(|err| panic!("{context}: {err}"));
+
+    let held: Vec<&str> = RENAMED_FILES
+        .iter()
+        .zip(kept)
+        .filter_map(|(file, kept)| kept.then_some(*file))
+        .collect();
+    let mut tree = BTreeMap::from([("Top.txt".to_string(), b"Top.txt".to_vec())]);
+    tree.extend(
+        held.iter()
+            .map(|file| (file.to_string(), b"renamed".to_vec())),
+    );
+    assert_eq!(working_tree(&instance.path), tree, "{context}");
+    let mut added: Vec<&str> = held.clone();
+    if !held.is_empty() {
+        added.push("Dir/sub");
+    }
+    if held.contains(&"Dir/sub/deep/e.txt") {
+        added.push("Dir/sub/deep");
+    }
+    added.sort_unstable();
+    let mut recorded: Vec<(u16, String, bool)> = delta_entries(instance, committed)
+        .await
+        .into_iter()
+        .filter(|(action, ..)| *action != FileAction::Keep as u16)
+        .map(|(action, path, flags, _)| (action, path, flags & change::Flags::Modify.bits() != 0))
+        .collect();
+    recorded.sort_unstable();
+    assert_eq!(
+        recorded,
+        added
+            .iter()
+            .map(|path| (FileAction::Add as u16, path.to_string(), false))
+            .collect::<Vec<_>>(),
+        "{context}"
+    );
+}
+
+/// A directory this branch deletes and an incoming change renames only in case, editing the files
+/// below it, carries a conflict of its own, as does the directory in it that the change renames as
+/// well. A resolve marks each of the two resolved once nothing below it is in conflict, and not
+/// before, whether it names the files one by one, in either order, a directory, the directory
+/// above them, which holds no conflict, or the whole tree: the inner directory with its file, and
+/// the outer one with the last conflict below it, the inner directory's included. This holds for a
+/// merge, a cherry-pick and a revert, taking our side, marking the conflicts resolved, taking their
+/// side, and with the sides mixed so that the last resolve takes our side of a file in a directory
+/// that keeps another, which no deletion of an emptied directory resolves. The operation then
+/// commits each file not resolved taking our side, added, with the directories holding it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_conflicted_directory_is_resolved_once_nothing_below_it_is_in_conflict() {
+    type Step = (&'static str, &'static [&'static str]);
+    const OUTER_LEFT: &[&str] = &["Dir/sub", "Dir/sub/c.txt", "Dir/sub/d.txt"];
+    const INNER_LEFT: &[&str] = &["Dir/sub", "Dir/sub/deep", "Dir/sub/deep/e.txt"];
+    const ONE_FILE_LEFT_OUTSIDE: &[&str] = &[
+        "Dir/sub",
+        "Dir/sub/d.txt",
+        "Dir/sub/deep",
+        "Dir/sub/deep/e.txt",
+    ];
+    const SEQUENCES: [&[Step]; 7] = [
+        &[
+            ("Dir/sub/deep/e.txt", OUTER_LEFT),
+            ("Dir/sub/c.txt", &["Dir/sub", "Dir/sub/d.txt"]),
+            ("Dir/sub/d.txt", &[]),
+        ],
+        &[
+            ("Dir/sub/c.txt", ONE_FILE_LEFT_OUTSIDE),
+            ("Dir/sub/d.txt", INNER_LEFT),
+            ("Dir/sub/deep/e.txt", &[]),
+        ],
+        &[("Dir/sub/deep", OUTER_LEFT), ("Dir/sub", &[])],
+        &[
+            ("Dir/sub/c.txt", ONE_FILE_LEFT_OUTSIDE),
+            ("Dir/sub/d.txt", INNER_LEFT),
+            ("Dir/sub/deep", &[]),
+        ],
+        &[("Dir/sub", &[])],
+        &[("Dir", &[])],
+        &[("", &[])],
+    ];
+    const MIXED: [(usize, &str, &[&str]); 3] = [
+        (0, "Dir/sub/deep/e.txt", OUTER_LEFT),
+        (2, "Dir/sub/d.txt", &["Dir/sub", "Dir/sub/c.txt"]),
+        (0, "Dir/sub/c.txt", &[]),
+    ];
+    for operation in &RENAMING_OPERATIONS {
+        for resolution in 0..RESOLUTION_NAMES.len() {
+            for sequence in SEQUENCES {
+                let steps = sequence
+                    .iter()
+                    .map(|&(named, left)| (resolution, named, left))
+                    .collect::<Vec<_>>();
+                run(
+                    "a_conflicted_directory_is_resolved_once_nothing_below_it_is_in_conflict",
+                    &RENAMED_TREE,
+                    move |instance| async move {
+                        resolve_renamed(&instance, operation, &steps).await;
+                    },
+                )
+                .await;
+            }
+        }
+        run(
+            "a_conflicted_directory_is_resolved_once_nothing_below_it_is_in_conflict",
+            &RENAMED_TREE,
+            move |instance| async move {
+                resolve_renamed(&instance, operation, &MIXED).await;
+            },
+        )
+        .await;
+    }
+}
+
+/// Marking the file below both renamed directories unresolved again, once resolves of the three
+/// files have marked both directories resolved, reopens the two directories, which carry a conflict
+/// of their own, and sends the operation's unresolve event for the file and for each directory, the
+/// inner one first; the other files stay resolved. Resolving the file again marks both resolved,
+/// and the operation commits. This holds for a merge, a cherry-pick and a revert, each resolved
+/// taking our side, marking the conflicts resolved and taking their side.
+#[tokio::test(flavor = "multi_thread")]
+async fn unresolving_a_file_reopens_the_conflicted_directories_above_it() {
+    const REOPENED: [&str; 3] = ["Dir/sub", "Dir/sub/deep", "Dir/sub/deep/e.txt"];
+    const STILL_RESOLVED: [&str; 2] = ["Dir/sub/c.txt", "Dir/sub/d.txt"];
+    for (operation, unresolve) in RENAMING_OPERATIONS.iter().zip(UNRESOLVES) {
+        for (resolve, resolution) in operation.resolutions.into_iter().zip(RESOLUTION_NAMES) {
+            run(
+                "unresolving_a_file_reopens_the_conflicted_directories_above_it",
+                &RENAMED_TREE,
+                move |instance| async move {
+                    let context = format!("{} {resolution}", operation.name);
+                    let resolved_all = (Vec::new(), RENAMED_CONFLICTS.map(String::from).to_vec());
+                    (operation.run)(&instance).await;
+                    for file in RENAMED_FILES {
+                        resolve(&instance, file).await;
+                    }
+                    assert_eq!(conflicts(&instance).await, resolved_all, "{context}");
+                    let events = resolve_events(unresolve(&instance, "Dir/sub/deep/e.txt")).await;
+                    assert_eq!(
+                        events,
+                        ["Dir/sub/deep/e.txt", "Dir/sub/deep", "Dir/sub"].map(|path| (
+                            operation.name,
+                            false,
+                            path.to_string()
+                        )),
+                        "{context}"
+                    );
+                    assert_eq!(
+                        conflicts(&instance).await,
+                        (
+                            REOPENED.map(String::from).to_vec(),
+                            STILL_RESOLVED.map(String::from).to_vec()
+                        ),
+                        "{context}, after the unresolve"
+                    );
+                    resolve(&instance, "Dir/sub/deep/e.txt").await;
+                    assert_eq!(
+                        conflicts(&instance).await,
+                        resolved_all,
+                        "{context}, resolved again"
+                    );
+                    commit(&instance, "Resolved")
+                        .await
+                        .unwrap_or_else(|err| panic!("{context}: {err}"));
+                },
+            )
+            .await;
+        }
+    }
+}
+
+/// Runs `command` offline, as [`with_flags`] does, and answers the resolve and unresolve events it
+/// sends, in the order they were sent: for each, the operation it belongs to (`"merge"`,
+/// `"cherry-pick"` or `"revert"`), whether it marks the path resolved rather than unresolved, and
+/// the path.
+pub(super) async fn resolve_events(
+    command: impl Future<Output = ()>,
+) -> Vec<(&'static str, bool, String)> {
+    let ((), events) = in_place(recorded(LoreGlobalArgs::default().set_offline(), command)).await;
+    events
+        .iter()
+        .filter_map(|event| {
+            let (operation, resolved, path) = match event {
+                LoreEvent::BranchMergeResolveFile(sent) => ("merge", true, &sent.path),
+                LoreEvent::CherryPickResolveFile(sent) => ("cherry-pick", true, &sent.path),
+                LoreEvent::RevertResolveFile(sent) => ("revert", true, &sent.path),
+                LoreEvent::BranchMergeUnresolveFile(sent) => ("merge", false, &sent.path),
+                LoreEvent::CherryPickUnresolveFile(sent) => ("cherry-pick", false, &sent.path),
+                LoreEvent::RevertUnresolveFile(sent) => ("revert", false, &sent.path),
+                _ => return None,
+            };
+            Some((operation, resolved, path.to_string()))
+        })
+        .collect()
+}
+
+/// A row of [`a_resolve_reports_each_conflicted_directory_it_marks_resolved`]: the resolution for
+/// the assertion messages, the resolutions of three files in order, the files, and the paths the
+/// last resolve reports, in order.
+type ReportingResolve = (
+    &'static str,
+    [Resolution; 3],
+    [&'static str; 3],
+    &'static [&'static str],
+);
+
+/// A resolve that marks a conflicted directory resolved sends the operation's resolve event for it,
+/// once, as a plain resolve does for each file it marks. Resolving the conflicted files below the
+/// two directories a rename only in case leaves in conflict, marking them resolved or taking their
+/// side, reports the inner directory, then the outer one, with the last file, which the plain
+/// resolve reports first and a resolve taking a side does not report. Taking our side of the last
+/// file, which deletes a directory it empties, is resolved in a directory that keeps its other
+/// files: of `Dir/sub/c.txt`, once `Dir/sub/deep/e.txt` and `Dir/sub/d.txt` are resolved taking
+/// their side, which reports the outer directory alone. This holds for a merge, a cherry-pick and a
+/// revert.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_resolve_reports_each_conflicted_directory_it_marks_resolved() {
+    for operation in &RENAMING_OPERATIONS {
+        let [mine, marked, theirs] = operation.resolutions;
+        let rows: [ReportingResolve; 3] = [
+            (
+                RESOLUTION_NAMES[0],
+                [theirs, theirs, mine],
+                ["Dir/sub/deep/e.txt", "Dir/sub/d.txt", "Dir/sub/c.txt"],
+                &["Dir/sub"],
+            ),
+            (
+                RESOLUTION_NAMES[1],
+                [marked; 3],
+                RENAMED_FILES,
+                &["Dir/sub/deep/e.txt", "Dir/sub/deep", "Dir/sub"],
+            ),
+            (
+                RESOLUTION_NAMES[2],
+                [theirs; 3],
+                RENAMED_FILES,
+                &["Dir/sub/deep", "Dir/sub"],
+            ),
+        ];
+        for (resolution, resolutions, files, paths) in rows {
+            run(
+                "a_resolve_reports_each_conflicted_directory_it_marks_resolved",
+                &RENAMED_TREE,
+                move |instance| async move {
+                    let context = format!("{} {resolution}", operation.name);
+                    (operation.run)(&instance).await;
+                    let [first, second, last] = resolutions;
+                    first(&instance, files[0]).await;
+                    second(&instance, files[1]).await;
+                    let events = resolve_events(last(&instance, files[2])).await;
+                    let reported: Vec<&str> =
+                        events.iter().map(|(.., path)| path.as_str()).collect();
+                    assert_eq!(reported, paths, "{context}: {events:?}");
+                    assert!(
+                        events
+                            .iter()
+                            .all(|&(sent, resolved, _)| sent == operation.name && resolved),
+                        "{context}: {events:?}"
+                    );
+                    assert_eq!(
+                        conflicts(&instance).await.0,
+                        Vec::<String>::new(),
+                        "{context}"
+                    );
+                },
+            )
+            .await;
+        }
+    }
+}
+
+/// [`RENAMING`] without the rename of the directory in `Dir/Sub`, which the merge then leaves with
+/// no conflict of its own between `Dir/sub/Deep/e.txt` and the conflicted `Dir/sub`.
+const RENAMING_ABOVE: [Edit; 4] = [
+    Edit::Move("Dir/Sub", "Dir/sub"),
+    Edit::Write("Dir/sub/c.txt", "renamed"),
+    Edit::Write("Dir/sub/d.txt", "renamed"),
+    Edit::Write("Dir/sub/Deep/e.txt", "renamed"),
+];
+
+/// A conflicted directory is marked resolved with the last conflict below it where that is a file
+/// in a directory below it that carries no conflict of its own, and not before: taking our side,
+/// marking the conflicts resolved, taking their side, and taking their side of the other files and
+/// our side of the last, so that the directory keeps files and no deletion of an emptied directory
+/// marks it. The merge then commits.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_conflicted_directory_is_resolved_through_a_directory_without_a_conflict() {
+    const FILES: [&str; 3] = ["Dir/sub/c.txt", "Dir/sub/d.txt", "Dir/sub/Deep/e.txt"];
+    let [mine, _, theirs] = MERGE_RESOLUTIONS;
+    let uniform = MERGE_RESOLUTIONS
+        .into_iter()
+        .zip(RESOLUTION_NAMES)
+        .map(|(resolve, name)| ([resolve; 3], name));
+    let mixed = (
+        [theirs, theirs, mine],
+        "resolved taking our side of the last file only",
+    );
+    for (resolutions, context) in uniform.chain([mixed]) {
+        run(
+            "a_conflicted_directory_is_resolved_through_a_directory_without_a_conflict",
+            &RENAMED_TREE,
+            move |instance| async move {
+                create_branch(&instance, "feature").await;
+                commit_edits(&instance, &RENAMING_ABOVE, "Feature").await;
+                switch_to(&instance, branch::DEFAULT_DEFAULT_NAME).await;
+                commit_edits(&instance, &[Edit::Delete("Dir/Sub")], "Main").await;
+                start_merge(&instance, "feature", true)
+                    .await
+                    .expect("Failed to merge");
+                for (index, (file, resolve)) in FILES.into_iter().zip(resolutions).enumerate() {
+                    let mut open: Vec<String> = FILES[index..]
+                        .iter()
+                        .chain(&["Dir/sub"])
+                        .map(|path| path.to_string())
+                        .collect();
+                    open.sort();
+                    assert_eq!(
+                        conflicts(&instance).await.0,
+                        open,
+                        "{context}, before {file}"
+                    );
+                    resolve(&instance, file).await;
+                }
+                let (unresolved, resolved) = conflicts(&instance).await;
+                assert!(
+                    unresolved.is_empty() && resolved.iter().any(|path| path == "Dir/sub"),
+                    "{context}: open {unresolved:?}, resolved {resolved:?}"
+                );
+                commit(&instance, "Resolved")
+                    .await
+                    .unwrap_or_else(|err| panic!("{context}: {err}"));
+            },
+        )
+        .await;
+    }
+}
+
+/// One resolve naming the last conflicted files of both of [`RENAMING`]'s two conflicted
+/// directories, in either order, marks both resolved, the inner one first: the walk up from the
+/// second file joins the chain of directories the first walk passed, and where the inner file comes
+/// second, the outer directory the first walk found takes a depth above the inner one. This holds
+/// for a merge marking the conflicts resolved and taking their side, and the merge then commits.
+#[tokio::test(flavor = "multi_thread")]
+async fn one_resolve_of_files_in_two_conflicted_directories_marks_both_resolved() {
+    type ResolveAll = for<'a> fn(&'a Instance, &'a [&'a str]) -> BoxFuture<'a, ()>;
+    const RESOLVES: [(&str, ResolveAll); 2] = [
+        ("marked resolved", |instance, paths| {
+            Box::pin(settle_all(instance, paths, branch_merge_resolve))
+        }),
+        ("resolved taking their side", |instance, paths| {
+            Box::pin(settle_all(instance, paths, merge_resolve_theirs))
+        }),
+    ];
+    const ORDERS: [[&str; 2]; 2] = [
+        ["Dir/sub/deep/e.txt", "Dir/sub/c.txt"],
+        ["Dir/sub/c.txt", "Dir/sub/deep/e.txt"],
+    ];
+    for (resolution, resolve) in RESOLVES {
+        for order in ORDERS {
+            run(
+                "one_resolve_of_files_in_two_conflicted_directories_marks_both_resolved",
+                &RENAMED_TREE,
+                move |instance| async move {
+                    let context = format!("{resolution}, {order:?}");
+                    merge_renamed_over_deleted(&instance).await;
+                    mark_resolved(&instance, "Dir/sub/d.txt").await;
+                    resolve(&instance, &order).await;
+                    let (unresolved, resolved) = conflicts(&instance).await;
+                    assert!(
+                        unresolved.is_empty()
+                            && ["Dir/sub", "Dir/sub/deep"]
+                                .iter()
+                                .all(|directory| resolved.iter().any(|path| path == directory)),
+                        "{context}: open {unresolved:?}, resolved {resolved:?}"
+                    );
+                    commit(&instance, "Resolved")
+                        .await
+                        .unwrap_or_else(|err| panic!("{context}: {err}"));
+                },
+            )
+            .await;
+        }
+    }
+}
+
+/// A directory one branch deletes and the other renames only in case, changing no file in it,
+/// carries the merge's conflict alone. Naming it in a resolve of a merge or a cherry-pick, taking
+/// our side, marking it resolved or taking their side, marks it resolved, whichever branch deletes
+/// it, also where the side taken is the one the working tree already holds there, so the resolve
+/// stages nothing below it; the operation then commits. So does a revert that brings the rename
+/// back onto the branch that deleted the directory since.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_directory_in_conflict_alone_is_resolved_by_naming_it() {
+    const DELETE: [Edit; 1] = [Edit::Delete("Dir/Sub")];
+    const RENAME: [Edit; 1] = [Edit::Move("Dir/Sub", "Dir/sub")];
+    const BACK: [Edit; 1] = [Edit::Move("Dir/sub", "Dir/Sub")];
+    const SIDES: [(&[Edit], &[Edit], &[Edit]); 2] =
+        [(&DELETE, &RENAME, &[]), (&RENAME, &DELETE, &BACK)];
+    const OPERATIONS: [(&str, [Resolution; 3]); 3] = [
+        ("merge", MERGE_RESOLUTIONS),
+        ("cherry-pick", CHERRY_PICK_RESOLUTIONS),
+        ("revert", REVERT_RESOLUTIONS),
+    ];
+    for (incoming, here, back) in SIDES {
+        for (operation, resolutions) in OPERATIONS {
+            if operation == "revert" && back.is_empty() {
+                continue;
+            }
+            for (resolve, resolution) in resolutions.into_iter().zip(RESOLUTION_NAMES) {
+                run(
+                    "a_directory_in_conflict_alone_is_resolved_by_naming_it",
+                    &["Dir/Sub/c.txt", "Top.txt"],
+                    move |instance| async move {
+                        let context = format!("{operation} of {incoming:?} onto {here:?}");
+                        if operation == "revert" {
+                            commit_edits(&instance, incoming, "Incoming").await;
+                            let reverted = commit_edits(&instance, back, "Back").await;
+                            commit_edits(&instance, here, "Here").await;
+                            revert(&instance, reverted).await;
+                        } else {
+                            create_branch(&instance, "feature").await;
+                            let picked = commit_edits(&instance, incoming, "Incoming").await;
+                            switch_to(&instance, branch::DEFAULT_DEFAULT_NAME).await;
+                            commit_edits(&instance, here, "Here").await;
+                            if operation == "merge" {
+                                start_merge(&instance, "feature", true)
+                                    .await
+                                    .expect("Failed to merge");
+                            } else {
+                                cherry_pick(&instance, picked, "Cherry-pick").await;
+                            }
+                        }
+                        assert_eq!(
+                            conflicts(&instance).await,
+                            (vec!["Dir/sub".to_string()], Vec::new()),
+                            "{context}"
+                        );
+                        resolve(&instance, "Dir/sub").await;
+                        let (unresolved, resolved) = conflicts(&instance).await;
+                        assert!(
+                            unresolved.is_empty() && resolved.iter().any(|path| path == "Dir/sub"),
+                            "{context}, {resolution}: open {unresolved:?}, resolved {resolved:?}"
+                        );
+                        commit(&instance, "Resolved")
+                            .await
+                            .unwrap_or_else(|err| panic!("{context}, {resolution}: {err}"));
+                    },
+                )
+                .await;
+            }
+        }
+    }
+}
+
+/// A rename only in case of `Dir/Sub` that also adds `Dir/sub/n.txt`, brought by a merge, a
+/// cherry-pick or a revert onto a branch that deletes `Dir/Sub`, leaves a conflict at `Dir/sub`
+/// alone, with `n.txt` merged without one. A resolve of `n.txt`, taking our side, marking it resolved or taking
+/// their side, leaves `Dir/sub` in conflict, as a resolve looks above only the files that carried a
+/// conflict. Naming `Dir/sub` then resolves it, and the operation commits.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_resolve_of_a_file_without_a_conflict_leaves_the_conflicted_directory_above_it_open() {
+    const ADDING: [Edit; 2] = [
+        Edit::Move("Dir/Sub", "Dir/sub"),
+        Edit::Write("Dir/sub/n.txt", "added"),
+    ];
+    const BACK: [Edit; 2] = [
+        Edit::Delete("Dir/sub/n.txt"),
+        Edit::Move("Dir/sub", "Dir/Sub"),
+    ];
+    const OPERATIONS: [(&str, [Resolution; 3]); 3] = [
+        ("merge", MERGE_RESOLUTIONS),
+        ("cherry-pick", CHERRY_PICK_RESOLUTIONS),
+        ("revert", REVERT_RESOLUTIONS),
+    ];
+    for (operation, resolutions) in OPERATIONS {
+        for (resolve, resolution) in resolutions.into_iter().zip(RESOLUTION_NAMES) {
+            run(
+                "a_resolve_of_a_file_without_a_conflict_leaves_the_conflicted_directory_above_it_open",
+                &["Dir/Sub/c.txt", "Top.txt"],
+                move |instance| async move {
+                    let context = format!("{operation}, Dir/sub/n.txt {resolution}");
+                    if operation == "revert" {
+                        commit_edits(&instance, &ADDING, "Rename").await;
+                        let reverted = commit_edits(&instance, &BACK, "Rename back").await;
+                        commit_edits(&instance, &[Edit::Delete("Dir/Sub")], "Delete").await;
+                        revert(&instance, reverted).await;
+                    } else {
+                        create_branch(&instance, "feature").await;
+                        let picked = commit_edits(&instance, &ADDING, "Feature").await;
+                        switch_to(&instance, branch::DEFAULT_DEFAULT_NAME).await;
+                        commit_edits(&instance, &[Edit::Delete("Dir/Sub")], "Main").await;
+                        if operation == "merge" {
+                            start_merge(&instance, "feature", true)
+                                .await
+                                .expect("Failed to merge");
+                        } else {
+                            cherry_pick(&instance, picked, "Cherry-pick").await;
+                        }
+                    }
+                    let open = (vec!["Dir/sub".to_string()], Vec::new());
+                    assert_eq!(conflicts(&instance).await, open, "{context}: the operation");
+                    resolve(&instance, "Dir/sub/n.txt").await;
+                    assert_eq!(conflicts(&instance).await, open, "{context}");
+                    resolve(&instance, "Dir/sub").await;
+                    assert_eq!(
+                        conflicts(&instance).await.0,
+                        Vec::<String>::new(),
+                        "{context}, then Dir/sub"
+                    );
+                    commit(&instance, "Resolved")
+                        .await
+                        .unwrap_or_else(|err| panic!("{context}: {err}"));
+                },
+            )
+            .await;
+        }
+    }
+}
+
+/// A directory each side renames only in case, `Dir/Sub` to `Dir/sub` here and to `Dir/SUB` in the
+/// merged branch, editing the file below it, carries a conflict of its own, as does the file. A
+/// resolve of the file, taking our side or theirs, forced or not, passes the directory while it is
+/// still in conflict and leaves it as the merge staged it, neither modified nor dirty, then marks it
+/// resolved, and the commit records it unmodified. Taking their side respells the directory
+/// `Dir/SUB`, which is staged and recorded as a move and nothing more. A plain stage of the file
+/// restages the directory above it, modified and dirty.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_resolve_of_a_file_leaves_the_conflicted_directory_above_it_unmodified() {
+    const HERE: [Edit; 2] = [
+        Edit::Move("Dir/Sub", "Dir/sub"),
+        Edit::Write("Dir/sub/c.txt", "mine"),
+    ];
+    const THERE: [Edit; 2] = [
+        Edit::Move("Dir/Sub", "Dir/SUB"),
+        Edit::Write("Dir/SUB/c.txt", "theirs"),
+    ];
+    let rows: [(&str, Option<Resolution>, bool, &str); 4] = [
+        (
+            "resolved taking our side",
+            Some(resolve_mine),
+            false,
+            "Dir/sub",
+        ),
+        (
+            "resolved taking their side",
+            Some(resolve_theirs),
+            false,
+            "Dir/SUB",
+        ),
+        (
+            "resolved taking our side, forced",
+            Some(resolve_mine),
+            true,
+            "Dir/sub",
+        ),
+        ("staged", None, false, "Dir/sub"),
+    ];
+    for (name, resolution, forced, spelled) in rows {
+        run(
+            "a_resolve_of_a_file_leaves_the_conflicted_directory_above_it_unmodified",
+            &["Dir/Sub/c.txt", "Top.txt"],
+            move |instance| async move {
+                create_branch(&instance, "feature").await;
+                commit_edits(&instance, &THERE, "Feature").await;
+                switch_to(&instance, branch::DEFAULT_DEFAULT_NAME).await;
+                commit_edits(&instance, &HERE, "Main").await;
+                start_merge(&instance, "feature", true)
+                    .await
+                    .expect("Failed to merge");
+                let open: Vec<String> = ["Dir/sub", "Dir/sub/c.txt"].map(String::from).to_vec();
+                assert_eq!(conflicts(&instance).await.0, open, "{name}: the merge");
+                let Some(resolution) = resolution else {
+                    stage(&instance, &instance.path.join("Dir/sub/c.txt")).await;
+                    let directory = staged_node(&instance, "Dir/sub").await;
+                    assert!(
+                        directory.is_staged_merge_unresolved()
+                            && directory.is_staged_modify()
+                            && directory.is_dirty(),
+                        "{name}: {:#x}",
+                        directory.flags
+                    );
+                    return;
+                };
+                with_flags(
+                    |flags| flags.force = u8::from(forced),
+                    resolution(&instance, "Dir/sub/c.txt"),
+                )
+                .await;
+                assert_eq!(conflicts(&instance).await.0, Vec::<String>::new(), "{name}");
+                let respelled = spelled != "Dir/sub";
+                let directory = staged_node(&instance, spelled).await;
+                assert!(
+                    directory.is_staged_merge_resolved()
+                        && directory.is_staged_move() == respelled
+                        && !directory.is_staged_modify()
+                        && !directory.is_dirty(),
+                    "{name}: {:#x}",
+                    directory.flags
+                );
+                let committed = commit(&instance, "Resolved")
+                    .await
+                    .unwrap_or_else(|err| panic!("{name}: {err}"));
+                let recorded: Vec<(String, bool, bool)> = delta_entries(&instance, committed)
+                    .await
+                    .into_iter()
+                    .filter(|(_, path, ..)| path == spelled)
+                    .map(|(action, path, flags, _)| {
+                        (
+                            path,
+                            action == FileAction::Move as u16,
+                            flags & change::Flags::Modify.bits() != 0,
+                        )
+                    })
+                    .collect();
+                assert_eq!(
+                    recorded,
+                    [(spelled.to_string(), respelled, false)],
+                    "{name}"
+                );
             },
         )
         .await;
@@ -573,12 +1391,10 @@ async fn aborting_an_incoming_edit_out_of_view_in_a_directory_deleted_here_stage
 /// incoming copy.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_resolved_deletion_keeps_the_files_the_tree_does_not_track() {
-    for (local, mine) in [
-        ("Dir/notes.txt", true),
-        ("Dir/notes.txt", false),
-        ("Dir/build.log", true),
-        ("Dir/build.log", false),
-    ] {
+    for (local, (resolve, resolution)) in ["Dir/notes.txt", "Dir/build.log"]
+        .into_iter()
+        .flat_map(|local| KEEPING_THE_DELETION.map(|settled| (local, settled)))
+    {
         run(
             "a_resolved_deletion_keeps_the_files_the_tree_does_not_track",
             &TREE,
@@ -590,7 +1406,7 @@ async fn a_resolved_deletion_keeps_the_files_the_tree_does_not_track() {
                 );
                 merge_over(&instance, Edit::Delete("Dir")).await;
                 write(&instance, local, "local");
-                resolve(&instance, "Dir/x.txt", mine).await;
+                resolve(&instance, "Dir/x.txt").await;
 
                 commit(&instance, "Merge")
                     .await
@@ -600,7 +1416,7 @@ async fn a_resolved_deletion_keeps_the_files_the_tree_does_not_track() {
                 assert_eq!(
                     working_tree(&instance.path),
                     expected,
-                    "{local}, resolved to mine {mine}"
+                    "{local}, {resolution}"
                 );
             },
         )
@@ -623,7 +1439,7 @@ async fn a_resolved_deletion_keeps_an_ignored_recreated_file() {
                     .to_filter_context(Arc::new(test_filter(&["x.txt"], &[]))),
             );
             write(&instance, "Dir/x.txt", "recreated");
-            resolve(&instance, "Dir/x.txt", false).await;
+            mark_resolved(&instance, "Dir/x.txt").await;
 
             commit(&instance, "Merge")
                 .await
@@ -649,7 +1465,7 @@ async fn a_resolved_deletion_keeps_a_symbolic_link_at_its_path() {
             merge_over(&instance, Edit::Delete("Dir")).await;
             let link = instance.path.join("Dir/x.txt");
             std::os::unix::fs::symlink("missing.txt", &link).expect("Failed to link");
-            resolve(&instance, "Dir/x.txt", false).await;
+            mark_resolved(&instance, "Dir/x.txt").await;
 
             commit(&instance, "Merge")
                 .await
@@ -674,7 +1490,7 @@ async fn a_resolved_conflict_whose_file_is_gone_commits_the_deletion() {
         |instance| async move {
             merge_over(&instance, Edit::Write("Dir/x.txt", "main")).await;
             std::fs::remove_file(instance.path.join("Dir/x.txt")).expect("Failed to delete");
-            resolve(&instance, "Dir/x.txt", false).await;
+            mark_resolved(&instance, "Dir/x.txt").await;
 
             let node = staged_node(&instance, "Dir/x.txt").await;
             assert!(node.is_staged_delete(), "flags {:#x}", node.flags);
@@ -739,7 +1555,7 @@ async fn a_merge_of_diverged_history_records_the_deletions_its_first_parent_hold
             merge_diverged(&instance, local, latest).await;
             std::fs::remove_file(instance.path.join("K.txt")).expect("Failed to delete");
             stage(&instance, &instance.path.join("K.txt")).await;
-            resolve(&instance, "Top.txt", true).await;
+            resolve_mine(&instance, "Top.txt").await;
 
             commit(&instance, "Merge")
                 .await
@@ -824,7 +1640,7 @@ async fn a_plain_resolve_keeps_the_copies_until_the_commit() {
         &TREE,
         |instance| async move {
             merge_deleted_here(&instance).await;
-            resolve(&instance, "Dir/x.txt", false).await;
+            mark_resolved(&instance, "Dir/x.txt").await;
             let mut expected = without_x();
             expected.insert("Dir/x.txt~theirs".to_string(), b"feature".to_vec());
             assert_eq!(working_tree(&instance.path), expected);
@@ -843,7 +1659,7 @@ async fn a_plain_resolve_keeps_the_copies_until_the_commit() {
 /// nothing the directory holds: neither the copy the merge wrote nor an untracked file.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_dry_run_of_a_resolved_deletion_stages_nothing_the_directory_holds() {
-    for mine in [true, false] {
+    for (resolve, resolution) in KEEPING_THE_DELETION {
         run(
             "a_dry_run_of_a_resolved_deletion_stages_nothing_the_directory_holds",
             &TREE,
@@ -851,25 +1667,17 @@ async fn a_dry_run_of_a_resolved_deletion_stages_nothing_the_directory_holds() {
                 merge_over(&instance, Edit::Delete("Dir")).await;
                 write(&instance, "Dir/notes.txt", "local");
                 let before = working_tree(&instance.path);
-                with_flags(
-                    |flags| flags.dry_run = 1,
-                    Box::pin(resolve(&instance, "Dir/x.txt", mine)),
-                )
-                .await;
+                with_flags(|flags| flags.dry_run = 1, resolve(&instance, "Dir/x.txt")).await;
 
-                assert_eq!(working_tree(&instance.path), before, "mine {mine}");
-                let revision = lore_revision::instance::load_staged_revision(&instance.repository)
-                    .await
-                    .expect("Failed to load the staged revision")
-                    .expect("A merge left a staged revision");
-                let state = revision_state(&instance, revision).await;
+                assert_eq!(working_tree(&instance.path), before, "{resolution}");
+                let state = revision_state(&instance, staged_revision(&instance).await).await;
                 for path in ["Dir/x.txt~theirs", "Dir/notes.txt"] {
                     assert!(
                         !state
                             .find_node_link(instance.repository.clone(), path)
                             .await
                             .is_ok_and(|found| found.is_valid()),
-                        "mine {mine}: the dry run staged {path}"
+                        "{resolution}: the dry run staged {path}"
                     );
                 }
             },
@@ -896,7 +1704,7 @@ async fn a_merge_of_diverged_history_records_a_deletion_found_at_its_path() {
             commit_edits(&instance, &[Edit::Delete("F.txt")], "Delete").await;
             let local = commit_edits(&instance, &[Edit::Write("G.txt", "local")], "Add").await;
             merge_diverged(&instance, local, latest).await;
-            resolve(&instance, "F.txt", false).await;
+            mark_resolved(&instance, "F.txt").await;
 
             commit(&instance, "Merge")
                 .await

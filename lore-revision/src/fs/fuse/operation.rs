@@ -2218,7 +2218,7 @@ impl FuseDirectoryListing {
             // An ordinary clone's listing skips a symlink too (`crate::fs::os::file_list_item`).
             match self.next_with_untracked().await? {
                 Ok(ListedEntry::Tracked(entry)) => return Some(Ok(entry)),
-                Ok(ListedEntry::Untracked(_)) => {}
+                Ok(ListedEntry::Untracked(_) | ListedEntry::Unnamed) => {}
                 Err(err) => return Some(Err(err)),
             }
         }

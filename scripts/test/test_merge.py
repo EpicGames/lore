@@ -11,6 +11,7 @@ import sys
 import pytest
 from error_types import DIVERGENT, CommitFailed, LocalChanges, LoreException
 from lore_parsers import parse_status_json
+from test_nested_repository import _create_nested_repository
 from test_utils import is_executable, status_revisions
 
 from lore import Lore
@@ -1547,6 +1548,96 @@ def test_merge_file_and_folder_both_added(new_lore_repo, current, outcome):
     kept = current if outcome in ("mine", "abort") else incoming
     assert repo.read_files() == {"root.txt": "root\n", **holds[kept]}
     assert not parse_status_json(repo.status(scan=True, json=True))
+
+
+@pytest.mark.smoke
+@pytest.mark.parametrize(
+    "work",
+    [
+        "out-of-view",
+        pytest.param(
+            "nested-repository",
+            marks=pytest.mark.own_vfs(
+                "nests a repository in the working tree, which a virtual clone serves as its own"
+            ),
+        ),
+    ],
+)
+def test_merge_file_and_folder_both_added_keeps_local_work_in_the_folder(
+    new_lore_repo, work
+):
+    """The conflict of `test_merge_file_and_folder_both_added`, on the branch that added the
+    folder, resolved to the file: where the folder holds an untracked file the instance's view
+    leaves out, or a repository created in it, the resolve is refused before it removes anything,
+    and the folder keeps its file and the entry."""
+    repo: Lore = new_lore_repo()
+    repo.write_commit_push("Base", {"root.txt": "root\n"})
+    for branch, files in {
+        "file": {"thing": "file\n"},
+        "folder": {"thing/a.txt": "folder\n"},
+    }.items():
+        repo.branch_switch("main")
+        repo.branch_create(branch)
+        repo.write_commit_push(f"Add the {branch}", files)
+    repo.branch_switch("folder")
+    repo.branch_merge_start("file", no_commit=True)
+    assert repo.unresolved_paths() == {"thing"}
+
+    if work == "out-of-view":
+        repo.write_files({"thing/b.txt": "new\n"})
+        with open(os.path.join(repo.dot_path(), "view"), "w") as view_file:
+            view_file.write("/thing/b.txt\n")
+        with pytest.raises(LocalChanges):
+            repo.branch_merge_resolve_theirs("thing")
+        assert repo.unresolved_paths() == {"thing"}
+        assert repo.file_exists("thing/a.txt"), "the resolve removed the tracked file"
+        assert repo.file_exists("thing/b.txt")
+        return
+
+    _create_nested_repository(repo, "thing/nested")
+    repo.write_files({"thing/nested/inner.txt": "inner\n"})
+    with pytest.raises(LocalChanges):
+        repo.branch_merge_resolve_theirs("thing")
+    assert repo.unresolved_paths() == {"thing"}
+    assert repo.file_exists("thing/a.txt"), "the resolve removed the tracked file"
+    assert repo.path_exists("thing/nested/.lore"), "the resolve deleted the repository"
+    assert repo.file_exists("thing/nested/inner.txt"), "the resolve deleted its work"
+
+
+@pytest.mark.smoke
+@pytest.mark.skipif(sys.platform == "win32", reason="a symbolic link needs a privilege")
+@pytest.mark.own_vfs(
+    "makes a symbolic link above the conflict, which a virtual instance's provider does not follow"
+)
+def test_merge_file_and_folder_below_a_symbolic_link_keeps_what_it_reaches(
+    new_lore_repo, scratch_dir
+):
+    """The conflict of `test_merge_file_and_folder_both_added` one folder down, at `Top/thing`,
+    resolved to the file on the folder's branch, where `Top` is a symbolic link to a folder outside
+    the working tree holding the same files: the removal of the folder would follow the link, so
+    the resolve is refused before it removes anything, and the outside folder and the conflict
+    stay."""
+    repo: Lore = new_lore_repo()
+    repo.write_commit_push("Base", {"root.txt": "root\n", "Top/keep.txt": "keep\n"})
+    for branch, files in {
+        "file": {"Top/thing": "file\n"},
+        "folder": {"Top/thing/a.txt": "folder\n"},
+    }.items():
+        repo.branch_switch("main")
+        repo.branch_create(branch)
+        repo.write_commit_push(f"Add the {branch}", files)
+    repo.branch_switch("folder")
+    repo.branch_merge_start("file", no_commit=True)
+    assert repo.unresolved_paths() == {"Top/thing"}
+
+    top = os.path.join(repo.path, "Top")
+    outside = str(scratch_dir("outside", create=True) / "Top")
+    shutil.move(top, outside)
+    os.symlink(outside, top)
+    with pytest.raises(LocalChanges):
+        repo.branch_merge_resolve_theirs("Top/thing")
+    assert os.path.exists(os.path.join(outside, "thing", "a.txt")), "the resolve followed the link"
+    assert repo.unresolved_paths() == {"Top/thing"}
 
 
 @pytest.mark.smoke

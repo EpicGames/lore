@@ -715,9 +715,9 @@ async fn a_change_in_place_sets_content_keeping_the_file_id() {
     .await;
 }
 
-/// A change in place marks a staged merge conflict resolved and unresolved, and refuses to on a
-/// node in no conflict; replaces the action of a dirty node but refuses to make a clean one
-/// dirty; and clears dirty and extension flags, keeping staged ones.
+/// A change in place marks a staged merge conflict resolved, resolved to a side and unresolved,
+/// and refuses to on a node in no conflict; replaces the action of a dirty node but refuses to
+/// make a clean one dirty; and clears dirty and extension flags, keeping staged ones.
 #[tokio::test]
 async fn a_change_in_place_edits_marks_only_where_consistent() {
     with_state(|repository, state| async move {
@@ -736,6 +736,9 @@ async fn a_change_in_place_edits_marks_only_where_consistent() {
             &|node| node.replace_dirty_action(NodeFlags::DirtyAdd)
         ));
         assert!(!change(&|node| node.set_merge_resolved(true)));
+        assert!(!change(
+            &|node| node.set_merge_resolved_to(NodeFlags::StagedMergeMine)
+        ));
         assert_eq!(flags(), NodeFlags::File, "a refusal changed the record");
 
         state.node_edit_for_tests(&block, t.f, |node| {
@@ -754,6 +757,26 @@ async fn a_change_in_place_edits_marks_only_where_consistent() {
         assert!(
             !flags().contains(NodeFlags::StagedMergeTheirs),
             "no side stays"
+        );
+        assert!(change(&|node| node.set_merge_resolved_to(
+            NodeFlags::StagedMergeMine | NodeFlags::Discarded
+        )));
+        assert!(flags().contains(NodeFlags::StagedMergeResolved | NodeFlags::StagedMergeMine));
+        assert!(
+            !flags().contains(NodeFlags::Discarded),
+            "only merge bits change"
+        );
+        assert!(change(
+            &|node| node.set_merge_resolved_to(NodeFlags::StagedMergeTheirs)
+        ));
+        assert!(flags().contains(NodeFlags::StagedMergeResolved | NodeFlags::StagedMergeTheirs));
+        assert!(
+            !flags().contains(NodeFlags::StagedMergeMine),
+            "the other side goes"
+        );
+        assert!(
+            flags().contains(NodeFlags::DirtyAdd),
+            "the dirty half stays"
         );
 
         assert!(change(&|node| node.replace_dirty_action(

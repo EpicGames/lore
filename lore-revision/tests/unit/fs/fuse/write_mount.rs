@@ -21711,6 +21711,40 @@ async fn merge_through(
         .map_err(|error| format!("{error:?}"))
 }
 
+/// Resolves the conflict of the merge in progress at `path` through `fs`, taking their side where
+/// `theirs` and our side otherwise, as `lore branch merge resolve` relayed to the service does.
+async fn resolve_side_through(
+    instance: &Instance,
+    fs: &Arc<FuseFilesystem>,
+    path: &str,
+    theirs: bool,
+) {
+    use lore_revision::branch::merge;
+    use lore_revision::interface::LoreArray;
+    use lore_revision::interface::LoreGlobalArgs;
+    use lore_revision::interface::LoreString;
+    use lore_revision::repository::RepositoryWriteToken;
+
+    let token = RepositoryWriteToken::acquire(&instance.fixture.path).await;
+    let context = instance.command_context(fs, Some(token.share()));
+    let paths = LoreArray::from_vec(vec![LoreString::from(
+        instance.fixture.path.join(path).as_path(),
+    )]);
+    let resolve = async {
+        if theirs {
+            Box::pin(merge::merge_resolve_theirs(context, &token, paths)).await
+        } else {
+            Box::pin(merge::merge_resolve_mine(context, &token, paths)).await
+        }
+    };
+    crate::helper::in_place(LORE_CONTEXT.scope(
+        fuse_fixture::test_execution_with(LoreGlobalArgs::default().set_offline()),
+        resolve,
+    ))
+    .await
+    .unwrap_or_else(|error| panic!("resolve {path}, theirs {theirs}: {error:?}"));
+}
+
 /// Runs `lore revision cherry-pick <revision> --no-commit` through `fs`.
 async fn cherry_pick_through(
     instance: &Instance,

@@ -1516,7 +1516,7 @@ impl<'a> MountWalk<'a> {
                 kind,
             })
         };
-        if state::holds_untracked_kind(operation, mount).await {
+        if state::holds_untracked_kind(operation, mount).await == Some(true) {
             walk.kept_mount = kept(false, KeptKind::Unfollowed);
             return Ok(walk);
         }
@@ -1589,6 +1589,8 @@ impl<'a> MountWalk<'a> {
         let (name, is_directory, trackable) = match listed? {
             ListedEntry::Tracked(entry) => (entry.name, entry.info.is_dir(), true),
             ListedEntry::Untracked(name) => (name, false, false),
+            // No path names it, so the walk passes it over.
+            ListedEntry::Unnamed => return Ok(None),
         };
         let Some(frame) = self.frames.last() else {
             return Ok(None);

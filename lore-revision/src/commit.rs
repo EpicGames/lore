@@ -10590,40 +10590,17 @@ async fn has_staged_children(
     Ok(found.is_some())
 }
 
-/// The first staged node below the root of `state` that `matches`, found descending only staged
-/// directories that don't match: a node a commit records is staged, and so are its ancestors.
-async fn first_staged_node(
-    repository: &Arc<RepositoryContext>,
-    state: &Arc<State>,
-    matches: impl Fn(&Node) -> bool,
-) -> Result<Option<NodeID>, CommitError> {
-    let mut pending = Vec::new();
-    let mut parent = ROOT_NODE;
-    loop {
-        let mut children =
-            StateNodeChildrenIterator::new(state.clone(), repository.clone(), parent)
-                .await
-                .forward::<CommitError>("Failed deserializing state node block")?;
-        while let Some((child_node_id, child_node)) = children
-            .next()
-            .await
-            .forward::<CommitError>("Failed deserializing state node block")?
-        {
-            if !child_node.is_staged() {
-                continue;
-            }
-            if matches(&child_node) {
-                return Ok(Some(child_node_id));
-            }
-            if child_node.is_directory() {
-                pending.push(child_node_id);
-            }
-        }
-        match pending.pop() {
-            Some(next) => parent = next,
-            None => return Ok(None),
-        }
-    }
+/// The first staged node below the root of `state` that `matches`
+/// ([`crate::stage::first_staged_node_below`]).
+fn first_staged_node<'a>(
+    repository: &'a Arc<RepositoryContext>,
+    state: &'a Arc<State>,
+    matches: impl Fn(&Node) -> bool + 'a,
+) -> impl Future<Output = Result<Option<NodeID>, CommitError>> + 'a {
+    futures::FutureExt::map(
+        crate::stage::first_staged_node_below(repository, state, ROOT_NODE, matches, |_| true),
+        |found| found.forward::<CommitError>("Failed deserializing state node block"),
+    )
 }
 
 /// Freeze the staged tree into the shape a revision records, as [`freeze_tree`] does against

@@ -92,12 +92,13 @@ pub struct LoreCherryPickConflictFileEventData {
     pub path: LoreString,
 }
 
-/// Event data reported when a file is unresolved during a cherry-pick.
+/// Event data reported when a file, or a directory with a conflict of its own, is unresolved
+/// during a cherry-pick.
 #[repr(C)]
 #[derive(Clone, PartialEq, Serialize, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct LoreCherryPickUnresolveFileEventData {
-    /// Path of the file.
+    /// Path of the file or directory.
     pub path: LoreString,
 }
 
@@ -112,12 +113,13 @@ pub struct LoreCherryPickUnresolveRevisionEventData {
     pub revision: Hash,
 }
 
-/// Event data reported when a file is resolved during a cherry-pick.
+/// Event data reported when a file, or a directory with a conflict of its own, is resolved
+/// during a cherry-pick.
 #[repr(C)]
 #[derive(Clone, PartialEq, Serialize, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct LoreCherryPickResolveFileEventData {
-    /// Path of the file.
+    /// Path of the file or directory.
     pub path: LoreString,
 }
 

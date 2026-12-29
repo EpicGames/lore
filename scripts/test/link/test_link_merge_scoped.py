@@ -1,22 +1,35 @@
 # SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 # SPDX-License-Identifier: MIT
 import os
+import shutil
 import stat
 import sys
 
 import pytest
-from error_types import DIVERGENT, LoreException, UnresolvedConflictError
+from error_types import (
+    DIVERGENT,
+    INTERNAL,
+    LocalChanges,
+    LoreException,
+    NotSupportedError,
+    UnresolvedConflictError,
+)
 from link_helpers import (
     assert_link_on_branch,
     assert_mount_exposes,
+    delete_commit_push,
     diverge,
     link_pin,
     link_pin_at,
     make_parent_with_link,
     make_parent_with_remount,
+    make_repo,
+    replace_folder_with_a_link,
     setup_link_merge_conflict,
+    update_link,
 )
-from lore_parsers import find_status_entry, parse_status_json
+from lore_parsers import find_status_entry, parse_jsonl, parse_status_json
+from test_nested_repository import _create_nested_repository
 from test_utils import assert_in_sync, has_pending_merge, read_text, registered_links
 
 pytestmark = pytest.mark.own_vfs(
@@ -951,3 +964,520 @@ def test_link_merge_into_sequential(new_lore_repo):
     assert repo.file_exists(f"{link_path}/second.txt"), (
         "Second file should be on main after sequential merge into"
     )
+
+
+@pytest.mark.smoke
+@pytest.mark.parametrize("resolve", ["mine", "theirs", "marked"])
+def test_link_merge_folder_conflict_is_resolved_with_the_last_file_below_it(
+    new_lore_repo, resolve
+):
+    """A folder of the linked repository that main deletes and the merged branch renames only in
+    case, editing each file in it, conflicts inside the link at the folder and at each file.
+    Naming the folder while a file below it is in conflict is refused. Resolving the files one by
+    one leaves the folder in conflict until the last of them, which resolves it with them, taking
+    either side or marking the conflicts resolved, and the merge commits. Resolving the last file
+    reports the folder resolved with it, once."""
+    link_path = "linked/repo"
+    urc, link_repo = make_parent_with_link(
+        new_lore_repo,
+        link_path,
+        {"Dir/Sub/c.txt": "c\n", "Dir/Sub/d.txt": "d\n"},
+        {"main-file.txt": "main repo content\n"},
+    )
+    renamed = f"{link_path}/Dir/sub"
+    urc.branch_create("feature-branch")
+    urc.write_commit_push("Feature change", {"main-file.txt": "feature\n"})
+    link_repo.branch_switch("feature-branch")
+    link_repo.move("Dir/Sub", "Dir/sub")
+    link_repo.stage_move("Dir/Sub", "Dir/sub")
+    link_repo.write_files({"Dir/sub/c.txt": "feature\n", "Dir/sub/d.txt": "feature\n"})
+    link_repo.stage(["Dir/sub/c.txt", "Dir/sub/d.txt"])
+    link_repo.commit("Rename Dir/Sub in case and edit its files")
+    link_repo.push()
+    update_link(urc, link_path)
+    urc.branch_switch("main")
+    delete_commit_push(urc, f"{link_path}/Dir/Sub", "Delete Dir/Sub")
+
+    urc.branch_merge_start(
+        "feature-branch", link=link_path, no_commit=True, check=False
+    )
+    assert urc.unresolved_paths() == {renamed, f"{renamed}/c.txt", f"{renamed}/d.txt"}
+
+    settle = {
+        "mine": urc.branch_merge_resolve_mine,
+        "theirs": urc.branch_merge_resolve_theirs,
+        "marked": urc.branch_merge_resolve,
+    }[resolve]
+    with pytest.raises(NotSupportedError):
+        settle(renamed)
+    assert urc.unresolved_paths() == {renamed, f"{renamed}/c.txt", f"{renamed}/d.txt"}
+    settle(f"{renamed}/c.txt")
+    assert urc.unresolved_paths() == {renamed, f"{renamed}/d.txt"}
+    reported = settle(f"{renamed}/d.txt", json=True)
+    assert urc.unresolved_paths() == set(), "the resolve must settle the folder"
+    resolved = [
+        event["path"].replace("\\", "/")
+        for event in parse_jsonl(reported, "branchMergeResolveFile")
+    ]
+    assert resolved.count(renamed) == 1, reported
+    urc.commit(f"Merge, {resolve}")
+
+
+@pytest.mark.smoke
+@pytest.mark.parametrize("resolve", ["mine", "theirs", "marked"])
+def test_link_merge_folder_conflict_stays_open_after_a_file_merged_without_a_conflict(
+    new_lore_repo, resolve
+):
+    """A folder of the linked repository that main deletes and the merged branch renames only in
+    case, adding a file to it, conflicts inside the link at the folder alone; the added file merges
+    without a conflict. Resolving that file, taking either side or marking it resolved, leaves the
+    folder in conflict, as a resolve looks above only the files that carried a conflict. Naming the
+    folder then resolves it, as nothing below it is in conflict: taking main's side deletes it with
+    the file, taking the merged branch's side or marking it resolved keeps it with the file, and
+    the merge commits and pushes that, as an instance cloned afterwards shows. Taking the merged
+    branch's side records the folder resolved to that side, as outside a link; marking it resolved
+    records no side, and reports the folder resolved."""
+    urc, renamed = merge_a_folder_renamed_against_its_deletion_inside_a_link(
+        new_lore_repo
+    )
+    link_path = renamed.rsplit("/", 2)[0]
+    settle = {
+        "mine": urc.branch_merge_resolve_mine,
+        "theirs": urc.branch_merge_resolve_theirs,
+        "marked": urc.branch_merge_resolve,
+    }[resolve]
+    settle(f"{renamed}/n.txt")
+    assert urc.unresolved_paths() == {renamed}, (
+        "a file without a conflict settles no folder"
+    )
+    reported = settle(renamed, json=True)
+    assert urc.unresolved_paths() == set()
+    if resolve == "marked":
+        resolved = [
+            event["path"].replace("\\", "/")
+            for event in parse_jsonl(reported, "branchMergeResolveFile")
+        ]
+        assert resolved == [renamed], reported
+    if resolve != "mine":
+        folder = find_status_entry(parse_status_json(urc.status(json=True)), renamed)
+        assert folder and folder["flagConflict"], folder
+        assert not folder["flagConflictUnresolved"], folder
+        assert folder["flagConflictTheirs"] == (resolve == "theirs"), folder
+        assert not folder["flagConflictMine"], folder
+    urc.commit(f"Merge, {resolve}")
+    urc.push()
+    kept = resolve != "mine"
+    for instance in (urc, urc.clone()):
+        assert instance.file_exists(f"{renamed}/n.txt") == kept, instance.path
+        assert os.path.isdir(os.path.join(instance.path, renamed)) == kept, (
+            instance.path
+        )
+        assert not instance.file_exists(f"{renamed}/c.txt"), instance.path
+        assert not instance.file_exists(f"{link_path}/Dir/Sub/c.txt"), instance.path
+
+
+def merge_a_folder_renamed_against_its_deletion_inside_a_link(
+    new_lore_repo, renamed_on_main=False
+):
+    """A parent whose link's folder `Dir/Sub` one branch deletes and the other renames to
+    `Dir/sub` only in case, adding `n.txt` to it, merged into main so that the folder alone is in
+    conflict: main deletes the folder and the merged branch renames it, or the other way round
+    where `renamed_on_main`. Answers the parent and the folder's path."""
+    link_path = "linked/repo"
+    urc, link_repo = make_parent_with_link(
+        new_lore_repo,
+        link_path,
+        {"Dir/Sub/c.txt": "c\n"},
+        {"main-file.txt": "main repo content\n"},
+    )
+    renamed = f"{link_path}/Dir/sub"
+
+    def rename_and_add(branch):
+        link_repo.branch_switch(branch)
+        link_repo.move("Dir/Sub", "Dir/sub")
+        link_repo.stage_move("Dir/Sub", "Dir/sub")
+        link_repo.write_files({"Dir/sub/n.txt": "added\n"})
+        link_repo.stage("Dir/sub/n.txt")
+        link_repo.commit("Rename Dir/Sub in case and add a file to it")
+        link_repo.push()
+        update_link(urc, link_path)
+
+    urc.branch_create("feature-branch")
+    urc.write_commit_push("Feature change", {"main-file.txt": "feature\n"})
+    if renamed_on_main:
+        delete_commit_push(urc, f"{link_path}/Dir/Sub", "Delete Dir/Sub")
+        urc.branch_switch("main")
+        rename_and_add("main")
+    else:
+        rename_and_add("feature-branch")
+        urc.branch_switch("main")
+        delete_commit_push(urc, f"{link_path}/Dir/Sub", "Delete Dir/Sub")
+    urc.branch_merge_start(
+        "feature-branch", link=link_path, no_commit=True, check=False
+    )
+    assert urc.unresolved_paths() == {renamed}
+    return urc, renamed
+
+
+@pytest.mark.smoke
+@pytest.mark.parametrize("resolve", ["mine", "theirs"])
+def test_link_merge_folder_conflict_main_holds_is_resolved_to_the_side_named(
+    new_lore_repo, resolve
+):
+    """A folder of the linked repository that main renames only in case, adding a file to it, and
+    the merged branch deletes, conflicts inside the link at the folder alone. Naming the folder
+    taking main's side keeps it with the file and records it resolved to main's side, as outside a
+    link; taking the merged branch's side deletes it with the file. The merge commits and pushes
+    that, as an instance cloned afterwards shows."""
+    urc, renamed = merge_a_folder_renamed_against_its_deletion_inside_a_link(
+        new_lore_repo, renamed_on_main=True
+    )
+    {
+        "mine": urc.branch_merge_resolve_mine,
+        "theirs": urc.branch_merge_resolve_theirs,
+    }[resolve](renamed)
+    assert urc.unresolved_paths() == set()
+    kept = resolve == "mine"
+    if kept:
+        folder = find_status_entry(parse_status_json(urc.status(json=True)), renamed)
+        assert folder and folder["flagConflict"], folder
+        assert not folder["flagConflictUnresolved"], folder
+        assert folder["flagConflictMine"] and not folder["flagConflictTheirs"], folder
+    urc.commit(f"Merge, {resolve}")
+    urc.push()
+    for instance in (urc, urc.clone()):
+        assert instance.file_exists(f"{renamed}/n.txt") == kept, instance.path
+        assert os.path.isdir(os.path.join(instance.path, renamed)) == kept, (
+            instance.path
+        )
+
+
+@pytest.mark.smoke
+@pytest.mark.parametrize(
+    ("first", "then"),
+    [("marked", "mine"), ("theirs", "mine"), ("marked", "theirs"), ("mine", "theirs")],
+)
+def test_link_merge_folder_conflict_resolved_once_is_resolved_again_to_the_side_named(
+    new_lore_repo, first, then
+):
+    """A folder conflict inside a link that a resolve settled, marking it resolved or taking the
+    merged branch's side, which keeps it, is resolved again by a resolve that names it taking a
+    side, as outside a link: taking main's side, which lacks the folder, deletes it with its file,
+    and taking the merged branch's side after marking it resolved records it resolved to that side.
+    Taking the merged branch's side after main's, which deleted the folder, brings the folder back
+    with its file, the file resolved to that side. The merge commits and pushes that, as an
+    instance cloned afterwards shows."""
+    urc, renamed = merge_a_folder_renamed_against_its_deletion_inside_a_link(
+        new_lore_repo
+    )
+    resolve = {
+        "mine": urc.branch_merge_resolve_mine,
+        "theirs": urc.branch_merge_resolve_theirs,
+        "marked": urc.branch_merge_resolve,
+    }
+    resolve[first](renamed)
+    assert urc.unresolved_paths() == set()
+    resolve[then](renamed)
+    assert urc.unresolved_paths() == set()
+    kept = then == "theirs"
+    if kept:
+        status = parse_status_json(urc.status(json=True))
+        if first == "mine":
+            restored = find_status_entry(status, f"{renamed}/n.txt")
+            assert restored and restored["flagConflictTheirs"], restored
+        else:
+            folder = find_status_entry(status, renamed)
+            assert folder and folder["flagConflictTheirs"], folder
+            assert not folder["flagConflictMine"], folder
+    urc.commit(f"Merge, {first} then {then}")
+    urc.push()
+    for instance in (urc, urc.clone()):
+        assert instance.file_exists(f"{renamed}/n.txt") == kept, instance.path
+        assert os.path.isdir(os.path.join(instance.path, renamed)) == kept, (
+            instance.path
+        )
+
+
+@pytest.mark.smoke
+@pytest.mark.parametrize("settled", [False, True], ids=["open", "settled"])
+@pytest.mark.parametrize("work", ["untracked", "changed", "out-of-view"])
+def test_link_merge_folder_conflict_holding_local_work_is_not_deleted(
+    new_lore_repo, work, settled
+):
+    """Taking main's side of a folder conflict inside a link, where main lacks the folder, would
+    delete it; with an untracked file in the folder, a change to the file the merge brought into
+    it, or an untracked file the instance's view excludes, the resolve is refused, before it
+    removes or stages anything, also where an earlier resolve taking the merged branch's side
+    settled the folder, which stays resolved to that side."""
+    urc, renamed = merge_a_folder_renamed_against_its_deletion_inside_a_link(
+        new_lore_repo
+    )
+    if settled:
+        urc.branch_merge_resolve_theirs(renamed)
+    local = f"{renamed}/n.txt" if work == "changed" else f"{renamed}/notes.txt"
+    urc.write_files({local: "local work\n"})
+    if work == "out-of-view":
+        with open(os.path.join(urc.dot_path(), "view"), "w") as view_file:
+            view_file.write(f"/{local}\n")
+    with pytest.raises(LocalChanges):
+        urc.branch_merge_resolve_mine(renamed)
+    assert read_text(urc, local) == "local work\n"
+    assert urc.file_exists(f"{renamed}/n.txt")
+    assert urc.unresolved_paths() == (set() if settled else {renamed})
+    if settled:
+        folder = find_status_entry(parse_status_json(urc.status(json=True)), renamed)
+        assert folder and folder["flagConflictTheirs"], folder
+
+
+@pytest.mark.smoke
+@pytest.mark.parametrize(
+    "kept",
+    [
+        "nested-repository",
+        pytest.param(
+            "symlink",
+            marks=pytest.mark.skipif(
+                sys.platform == "win32", reason="a symbolic link needs a privilege"
+            ),
+        ),
+        pytest.param(
+            "symlink-named-in-bytes",
+            marks=pytest.mark.skipif(
+                sys.platform != "linux", reason="a name that is not text needs Linux"
+            ),
+        ),
+        pytest.param(
+            "dangling-symlink-in-its-place",
+            marks=pytest.mark.skipif(
+                sys.platform == "win32", reason="a symbolic link needs a privilege"
+            ),
+        ),
+        pytest.param(
+            "fifo",
+            marks=pytest.mark.skipif(
+                sys.platform == "win32", reason="Windows makes no named pipe in a folder"
+            ),
+        ),
+    ],
+)
+def test_link_merge_folder_conflict_holding_what_the_repository_does_not_track_is_not_deleted(
+    new_lore_repo, kept
+):
+    """Taking main's side of a folder conflict inside a link, where main lacks the folder, would
+    delete it; with a repository created inside it, or a symbolic link in it, also one whose name
+    is not text, or a named pipe in it, or with a symbolic link to nothing in the folder's place,
+    the resolve is refused before it removes or stages anything, and the entry stays, and so does
+    the folder's file but where a symbolic link stands in the folder's place."""
+    urc, renamed = merge_a_folder_renamed_against_its_deletion_inside_a_link(
+        new_lore_repo
+    )
+    entry = f"{renamed}/kept"
+    folder = os.path.join(urc.path, renamed)
+    if kept == "nested-repository":
+        _create_nested_repository(urc, entry)
+        urc.write_files({f"{entry}/inner.txt": "inner\n"})
+    elif kept == "symlink":
+        link = os.path.join(urc.path, entry)
+        os.symlink("n.txt", link)
+    elif kept == "symlink-named-in-bytes":
+        link = folder.encode() + b"/kept\xff"
+        os.symlink(b"n.txt", link)
+    elif kept == "fifo":
+        link = os.path.join(urc.path, entry)
+        os.mkfifo(link)
+    else:
+        shutil.rmtree(folder)
+        link = folder
+        os.symlink("missing", link)
+    with pytest.raises(LocalChanges):
+        urc.branch_merge_resolve_mine(renamed)
+    assert urc.unresolved_paths() == {renamed}
+    if kept != "dangling-symlink-in-its-place":
+        assert urc.file_exists(f"{renamed}/n.txt")
+    if kept == "nested-repository":
+        assert urc.path_exists(f"{entry}/.lore"), "the resolve deleted the repository"
+        assert urc.file_exists(f"{entry}/inner.txt"), "the resolve deleted its work"
+    elif kept == "fifo":
+        assert stat.S_ISFIFO(os.lstat(link).st_mode), "the resolve deleted the named pipe"
+    else:
+        assert os.path.islink(link), "the resolve deleted the link"
+
+
+@pytest.mark.smoke
+@pytest.mark.skipif(sys.platform == "win32", reason="a symbolic link needs a privilege")
+@pytest.mark.parametrize("followed", ["folder-above-a-symbolic-link", "folder-above-unlistable"])
+def test_link_merge_folder_conflict_reached_through_what_a_removal_follows_is_not_deleted(
+    new_lore_repo, scratch_dir, followed
+):
+    """Taking main's side of a folder conflict inside a link, where main lacks the folder, would
+    delete it. Where the folder above it is a symbolic link to a folder outside the working tree
+    that holds the same files, or where the folder above it cannot be listed and a symbolic link
+    to nothing stands in the folder's place, the resolve is refused before it removes or stages
+    anything, and what the link reaches stays."""
+    if followed == "folder-above-unlistable" and os.geteuid() == 0:
+        pytest.skip("the superuser lists a folder without the permission")
+    urc, renamed = merge_a_folder_renamed_against_its_deletion_inside_a_link(
+        new_lore_repo
+    )
+    above = os.path.join(urc.path, renamed.rsplit("/", 1)[0])
+    if followed == "folder-above-a-symbolic-link":
+        outside = str(scratch_dir("outside", create=True) / "Dir")
+        shutil.move(above, outside)
+        os.symlink(outside, above)
+        kept = os.path.join(outside, "sub", "n.txt")
+        with pytest.raises(LocalChanges):
+            urc.branch_merge_resolve_mine(renamed)
+    else:
+        kept = os.path.join(urc.path, renamed)
+        shutil.rmtree(kept)
+        os.symlink("missing", kept)
+        os.chmod(above, stat.S_IWUSR | stat.S_IXUSR)
+        try:
+            with pytest.raises(LocalChanges):
+                urc.branch_merge_resolve_mine(renamed)
+        finally:
+            os.chmod(above, stat.S_IRWXU)
+    assert os.path.lexists(kept), "the resolve deleted what the link reaches"
+    assert urc.unresolved_paths() == {renamed}
+
+
+@pytest.mark.smoke
+def test_link_merge_folder_conflict_gone_with_the_folder_above_it_is_resolved(
+    new_lore_repo,
+):
+    """Taking main's side of a folder conflict inside a link, where main lacks the folder and the
+    working tree no longer holds the folder above it, deletes nothing and resolves the conflict,
+    and the merge commits and pushes the folder deleted, as an instance cloned afterwards shows: a
+    folder the working tree lacks holds nothing a removal would follow."""
+    urc, renamed = merge_a_folder_renamed_against_its_deletion_inside_a_link(
+        new_lore_repo
+    )
+    shutil.rmtree(os.path.join(urc.path, renamed.rsplit("/", 1)[0]))
+    urc.branch_merge_resolve_mine(renamed)
+    assert urc.unresolved_paths() == set()
+    urc.commit("Merge, mine")
+    urc.push()
+    clone = urc.clone()
+    assert not os.path.isdir(os.path.join(clone.path, renamed)), clone.path
+
+
+@pytest.mark.smoke
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows sets no such permission")
+@pytest.mark.parametrize("denied", ["unreadable", "unreadable-file", "unremovable"])
+def test_link_merge_folder_conflict_the_resolve_cannot_read_or_remove_stays(
+    new_lore_repo, denied
+):
+    """Taking main's side of a folder conflict inside a link, where main lacks the folder, would
+    delete it. Where the folder cannot be read, or its file was changed to content of the same size
+    and cannot be read, the resolve is refused as local changes before it removes anything, and
+    the folder keeps its file. Where the folder above it does not let the folder be removed, the
+    resolve fails with the removal's error, an internal one, before it stages anything. In each
+    row the conflict stays."""
+    if os.geteuid() == 0:
+        pytest.skip("the superuser reads and removes without the permission")
+    urc, renamed = merge_a_folder_renamed_against_its_deletion_inside_a_link(
+        new_lore_repo
+    )
+    folder = os.path.join(urc.path, renamed)
+    if denied == "unreadable":
+        denied_path = folder
+        os.chmod(denied_path, 0)
+    elif denied == "unreadable-file":
+        urc.write_files({f"{renamed}/n.txt": "local\n"})
+        denied_path = os.path.join(folder, "n.txt")
+        os.chmod(denied_path, 0)
+    else:
+        denied_path = os.path.dirname(folder)
+        os.chmod(denied_path, stat.S_IRUSR | stat.S_IXUSR)
+    try:
+        with pytest.raises(LoreException) as refused:
+            urc.branch_merge_resolve_mine(renamed)
+    finally:
+        if os.path.lexists(denied_path):
+            os.chmod(denied_path, stat.S_IRWXU)
+    if denied == "unreadable":
+        assert isinstance(refused.value, LocalChanges), refused.value
+        assert urc.file_exists(f"{renamed}/n.txt")
+    elif denied == "unreadable-file":
+        assert isinstance(refused.value, LocalChanges), refused.value
+        assert read_text(urc, f"{renamed}/n.txt") == "local\n"
+    else:
+        assert refused.value.returncode == INTERNAL, refused.value
+    assert urc.unresolved_paths() == {renamed}
+
+
+@pytest.mark.smoke
+@pytest.mark.parametrize("resolve", ["mine", "theirs", "marked"])
+def test_link_merge_folder_conflict_below_a_named_folder_is_resolved(
+    new_lore_repo, resolve
+):
+    """A resolve that names a folder above a folder conflict inside a link, with nothing in
+    conflict below it, resolves it as one that names the folder itself: taking main's side
+    deletes it with the file, taking the merged branch's side or marking it resolved keeps it with
+    the file, and the merge commits and pushes that, as an instance cloned afterwards shows."""
+    urc, renamed = merge_a_folder_renamed_against_its_deletion_inside_a_link(
+        new_lore_repo
+    )
+    settle = {
+        "mine": urc.branch_merge_resolve_mine,
+        "theirs": urc.branch_merge_resolve_theirs,
+        "marked": urc.branch_merge_resolve,
+    }[resolve]
+    settle(renamed.rsplit("/", 1)[0])
+    assert urc.unresolved_paths() == set()
+    urc.commit(f"Merge, {resolve}")
+    urc.push()
+    kept = resolve != "mine"
+    for instance in (urc, urc.clone()):
+        assert instance.file_exists(f"{renamed}/n.txt") == kept, instance.path
+        assert os.path.isdir(os.path.join(instance.path, renamed)) == kept, (
+            instance.path
+        )
+
+
+@pytest.mark.smoke
+@pytest.mark.skipif(sys.platform != "linux", reason="Requires case-sensitive filesystem")
+@pytest.mark.parametrize("resolve", ["mine", "marked"])
+def test_link_merge_folder_conflict_is_resolved_with_a_nested_mount_below_it(
+    new_lore_repo, resolve
+):
+    """The same folder conflict inside a linked repository, where the merged branch also replaces
+    a folder in it with a link of its own, conflicts at the folder, its file and the nested mount.
+    Once the file is resolved, the folder stays in conflict until the nested mount is resolved,
+    which resolves the folder with it, taking this branch's side or marking the conflicts
+    resolved. On a file system that doesn't tell case apart the merge leaves no conflict in this
+    layout, so the test runs where the file system tells case apart."""
+    link_path = "linked/repo"
+    nested = make_repo(new_lore_repo, {"a.txt": "a\n"})
+    urc, link_repo = make_parent_with_link(
+        new_lore_repo,
+        link_path,
+        {"Dir/Sub/c.txt": "c\n", "Dir/Sub/shared/a.txt": "a\n"},
+        {"main-file.txt": "main repo content\n"},
+    )
+    renamed = f"{link_path}/Dir/sub"
+    urc.branch_create("feature-branch")
+    urc.write_commit_push("Feature change", {"main-file.txt": "feature\n"})
+    link_repo.branch_switch("feature-branch")
+    link_repo.move("Dir/Sub", "Dir/sub")
+    link_repo.stage_move("Dir/Sub", "Dir/sub")
+    link_repo.write_files({"Dir/sub/c.txt": "feature\n"})
+    link_repo.stage("Dir/sub/c.txt")
+    replace_folder_with_a_link(link_repo, nested, link_path="Dir/sub/shared")
+    update_link(urc, link_path)
+    urc.branch_switch("main")
+    delete_commit_push(urc, f"{link_path}/Dir/Sub", "Delete Dir/Sub")
+
+    urc.branch_merge_start(
+        "feature-branch", link=link_path, no_commit=True, check=False
+    )
+    assert urc.unresolved_paths() == {renamed, f"{renamed}/c.txt", f"{renamed}/shared"}
+
+    settle = {
+        "mine": urc.branch_merge_resolve_mine,
+        "marked": urc.branch_merge_resolve,
+    }[resolve]
+    settle(f"{renamed}/c.txt")
+    assert urc.unresolved_paths() == {renamed, f"{renamed}/shared"}
+    settle(f"{renamed}/shared")
+    assert urc.unresolved_paths() == set(), "the resolve must settle the folder"

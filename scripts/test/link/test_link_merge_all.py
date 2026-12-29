@@ -3561,3 +3561,75 @@ def test_link_merge_all_takes_link_changes_out_of_view(new_lore_repo, scratch_di
 
     verify = urc.clone()
     assert verify.read_files()[f"{link_path}/x.bat"] == "feature\n"
+
+
+@pytest.mark.smoke
+def test_link_merge_folder_conflict_in_a_nested_link_is_resolved_with_the_last_file_below_it(
+    new_lore_repo,
+):
+    """A folder of the repository linked inside a linked repository, which main deletes and the
+    merged branch renames only in case, editing each file in it, conflicts inside that link at the
+    folder and at each file. Marking the files resolved one by one leaves the folder in conflict
+    until the last of them, which resolves it, and the merge of every link commits. A resolve
+    taking a side inside a link nested in another is refused, so the files are marked resolved."""
+    urc, _, repo_c, _, nested = build_nested_link_repos_at(
+        new_lore_repo, "vendor/b", "deps/c"
+    )
+    urc.write_commit_push(
+        "Add Dir/Sub",
+        {f"{nested}/Dir/Sub/c.txt": "c\n", f"{nested}/Dir/Sub/d.txt": "d\n"},
+    )
+    renamed = f"{nested}/Dir/sub"
+    urc.branch_create("feature")
+    repo_c.branch_switch("feature")
+    repo_c.move("Dir/Sub", "Dir/sub")
+    repo_c.stage_move("Dir/Sub", "Dir/sub")
+    repo_c.write_files({"Dir/sub/c.txt": "feature\n", "Dir/sub/d.txt": "feature\n"})
+    repo_c.stage(["Dir/sub/c.txt", "Dir/sub/d.txt"])
+    repo_c.commit("Rename Dir/Sub in case and edit its files")
+    repo_c.push()
+    update_link(urc, nested)
+    urc.branch_switch("main")
+    delete_commit_push(urc, f"{nested}/Dir/Sub", "Delete Dir/Sub")
+
+    urc.branch_merge_start("feature", no_commit=True, check=False)
+    assert urc.unresolved_paths() == {renamed, f"{renamed}/c.txt", f"{renamed}/d.txt"}
+
+    urc.branch_merge_resolve(f"{renamed}/c.txt")
+    assert urc.unresolved_paths() == {renamed, f"{renamed}/d.txt"}
+    urc.branch_merge_resolve(f"{renamed}/d.txt")
+    assert urc.unresolved_paths() == set(), "the resolve must settle the folder"
+    urc.commit("Merge")
+
+
+@pytest.mark.smoke
+def test_link_merge_folder_conflict_in_a_nested_link_is_resolved_by_naming_it(
+    new_lore_repo,
+):
+    """A folder of the repository linked inside a linked repository, which main deletes and the
+    merged branch renames only in case, adding a file to it, conflicts inside that link at the
+    folder alone. Marking the folder resolved, with nothing in conflict below it, resolves it
+    with the file the merge added, and the merge of every link commits that."""
+    urc, _, repo_c, _, nested = build_nested_link_repos_at(
+        new_lore_repo, "vendor/b", "deps/c"
+    )
+    urc.write_commit_push("Add Dir/Sub", {f"{nested}/Dir/Sub/c.txt": "c\n"})
+    renamed = f"{nested}/Dir/sub"
+    urc.branch_create("feature")
+    repo_c.branch_switch("feature")
+    repo_c.move("Dir/Sub", "Dir/sub")
+    repo_c.stage_move("Dir/Sub", "Dir/sub")
+    repo_c.write_files({"Dir/sub/n.txt": "added\n"})
+    repo_c.stage("Dir/sub/n.txt")
+    repo_c.commit("Rename Dir/Sub in case and add a file to it")
+    repo_c.push()
+    update_link(urc, nested)
+    urc.branch_switch("main")
+    delete_commit_push(urc, f"{nested}/Dir/Sub", "Delete Dir/Sub")
+
+    urc.branch_merge_start("feature", no_commit=True, check=False)
+    assert urc.unresolved_paths() == {renamed}
+    urc.branch_merge_resolve(renamed)
+    assert urc.unresolved_paths() == set()
+    urc.commit("Merge")
+    assert urc.file_exists(f"{renamed}/n.txt")

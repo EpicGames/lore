@@ -21,6 +21,7 @@ use super::instance::exclude;
 use super::instance::node_at;
 use super::instance::node_id_at;
 use super::instance::remove;
+use super::instance::revert;
 use super::instance::run;
 use super::instance::set_view;
 use super::instance::start_merge;
@@ -60,13 +61,6 @@ async fn assert_holds_nothing_at(instance: &Instance, revision: Hash, path: &str
         node_id_at(instance, revision, path).await.is_err(),
         "the revision holds {path}"
     );
-}
-
-/// Reverts `reverted` and commits the revert, answering the revision committed.
-async fn revert(instance: &Instance, reverted: Hash) -> Hash {
-    try_revert(instance, reverted)
-        .await
-        .expect("Failed to revert")
 }
 
 /// Asserts that `refused` refuses the command for local work, that the working tree still holds

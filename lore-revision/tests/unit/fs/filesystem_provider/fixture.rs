@@ -286,6 +286,29 @@ impl TestFilesystemProvider {
     }
 }
 
+/// The calls an operation makes through a [`PathHook`], each with the path it answers for.
+pub type RecordedCalls = Arc<Mutex<Vec<(PathCall, String)>>>;
+
+/// The calls an operation makes through the hook this returns, each with the path it answers for,
+/// and the hook, which records them.
+pub fn recorded_calls() -> (RecordedCalls, PathHook) {
+    let calls = RecordedCalls::default();
+    let recorded = calls.clone();
+    let hook: PathHook = Arc::new(move |call, path| {
+        recorded.lock().push((call, path.as_str().to_string()));
+        Box::pin(async {})
+    });
+    (calls, hook)
+}
+
+/// How many of `calls` are `call` for one of `paths`.
+pub fn calls_of(calls: &[(PathCall, String)], call: &[PathCall], paths: &[&str]) -> usize {
+    calls
+        .iter()
+        .filter(|(made, path)| call.contains(made) && paths.contains(&path.as_str()))
+        .count()
+}
+
 /// A repository over `filesystem`, with the stores every context needs.
 pub async fn test_repository(filesystem: Arc<TestFilesystemProvider>) -> Arc<RepositoryContext> {
     let (immutable_store, mutable_store, _context) =

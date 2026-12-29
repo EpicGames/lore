@@ -10,6 +10,7 @@ use lore_base::types::Context;
 use lore_base::types::Hash;
 use lore_base::types::TypedBytes as _;
 use lore_revision::branch;
+use lore_revision::change;
 use lore_revision::change::FileAction;
 use lore_revision::filter::FilterMode;
 use lore_revision::metadata::MetadataType;
@@ -35,6 +36,7 @@ use super::instance::stage;
 use super::instance::switch_to;
 use super::instance::write;
 use super::instance::write_wide;
+use super::merge_deletions::delta_entries;
 
 /// The fixtures of this module that tests of other unit test binaries share, each binary using a
 /// part of them.
@@ -581,6 +583,61 @@ async fn the_same_move_on_both_sides_records_what_a_client_merge_records() {
         },
     )
     .await;
+}
+
+/// A directory both sides move alike to one new name, alone or each with an edit, or add alike,
+/// each with a file of its own or both with the same file, is recorded as a client merge records
+/// it: as kept, on the node the branch latest holds at that path, with the merge flag alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_directory_both_branches_add_or_move_alike_is_recorded_as_kept() {
+    const MOVE: Edit = Edit::Move("Dir/Sub", "Dir/Zub");
+    const CASES: [(&str, &str, &[Edit], &[Edit]); 4] = [
+        ("moved alike", "Dir/Zub", &[MOVE], &[MOVE]),
+        (
+            "moved alike with an edit on each side",
+            "Dir/Zub",
+            &[MOVE, Edit::Write("Dir/Zub/c.txt", "feature")],
+            &[MOVE, Edit::Write("Dir/b.txt", "main")],
+        ),
+        (
+            "added alike with a file on each side",
+            "Dir/New",
+            &[Edit::Write("Dir/New/x.txt", "feature")],
+            &[Edit::Write("Dir/New/y.txt", "main")],
+        ),
+        (
+            "added alike with the same file",
+            "Dir/New",
+            &[Edit::Write("Dir/New/x.txt", "same")],
+            &[Edit::Write("Dir/New/x.txt", "same")],
+        ),
+    ];
+    for (case, directory, feature, main) in CASES {
+        run(
+            "a_directory_both_branches_add_or_move_alike_is_recorded_as_kept",
+            &TREE,
+            move |instance| async move {
+                let (merged, target, _) = assert_merges_as_a_client(&instance, feature, main).await;
+                assert_eq!(
+                    identity(&instance, merged, directory).await,
+                    identity(&instance, target, directory).await,
+                    "{case}"
+                );
+                let recorded: Vec<_> = delta_entries(&instance, merged)
+                    .await
+                    .into_iter()
+                    .filter(|(_, path, _, _)| path == directory)
+                    .map(|(action, _, flags, _)| (action, flags))
+                    .collect();
+                assert_eq!(
+                    recorded,
+                    [(FileAction::Keep as u16, change::Flags::Merge.bits())],
+                    "{case}"
+                );
+            },
+        )
+        .await;
+    }
 }
 
 /// A file the push adds with file metadata takes that metadata, as a client merge gives it.

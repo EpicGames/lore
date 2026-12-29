@@ -14,12 +14,14 @@ use lore_base::runtime::LORE_CONTEXT;
 use lore_base::test_util::TempDir;
 use lore_base::types::Hash;
 use lore_base::types::TypedBytes as _;
+use lore_revision::BoxFuture;
 use lore_revision::branch;
 use lore_revision::branch::merge::MergeError;
 use lore_revision::commit;
 use lore_revision::commit::CommitError;
 use lore_revision::commit::CommitOptions;
 use lore_revision::file;
+use lore_revision::immutable;
 use lore_revision::interface::ExecutionContext;
 use lore_revision::interface::LoreArray;
 use lore_revision::interface::LoreGlobalArgs;
@@ -37,10 +39,19 @@ use lore_revision::repository;
 use lore_revision::repository::BranchSwitchOptions;
 use lore_revision::repository::RepositoryContext;
 use lore_revision::repository::RepositoryWriteToken;
+use lore_revision::revision::cherry_pick::cherry_pick_resolve_boxed;
+use lore_revision::revision::cherry_pick::cherry_pick_resolve_mine_boxed;
+use lore_revision::revision::cherry_pick::cherry_pick_resolve_theirs_boxed;
+use lore_revision::revision::cherry_pick::cherry_pick_unresolve_boxed;
+use lore_revision::revision::revert::revert_resolve_boxed;
+use lore_revision::revision::revert::revert_resolve_mine_boxed;
+use lore_revision::revision::revert::revert_resolve_theirs_boxed;
+use lore_revision::revision::revert::revert_unresolve_boxed;
 use lore_revision::revision::sync;
 use lore_revision::revision::sync::SyncError;
 use lore_revision::revision::sync::SyncOptions;
 use lore_revision::stage::StageCaseChange;
+use lore_revision::stage::StageError;
 use lore_revision::stage::StageOptions;
 use lore_revision::state::State;
 use lore_revision::state::StateError;
@@ -202,7 +213,7 @@ pub(super) fn remove(instance: &Instance, path: &str) {
 
 /// `path` in the working tree, as a command names it.
 pub(super) fn named(instance: &Instance, path: &str) -> LoreArray<LoreString> {
-    LoreArray::from_vec(vec![LoreString::from(instance.path.join(path).as_path())])
+    named_all(instance, &[path])
 }
 
 /// Each of `paths` in the working tree, as a command names them.
@@ -463,9 +474,53 @@ pub(super) async fn delta(instance: &Instance, revision: Hash) -> Vec<(u32, u16,
         .collect()
 }
 
-/// The node `revision` holds at `path`.
-pub(super) async fn node_at(instance: &Instance, revision: Hash, path: &str) -> Node {
+/// The staged revision a merge, a cherry-pick or a revert left.
+pub(super) async fn staged_revision(instance: &Instance) -> Hash {
+    lore_revision::instance::load_staged_revision(&instance.repository)
+        .await
+        .expect("Failed to load the staged revision")
+        .expect("A merge left a staged revision")
+}
+
+/// Each node `revision` holds, with its path, below the root and the directories `descend` admits.
+pub(super) async fn paths_and_nodes(
+    instance: &Instance,
+    revision: Hash,
+    descend: impl Fn(&Node) -> bool,
+) -> Vec<(String, Node)> {
     let state = revision_state(instance, revision).await;
+    let mut held = Vec::new();
+    let mut pending = vec![(ROOT_NODE, String::new())];
+    while let Some((parent, prefix)) = pending.pop() {
+        for child in state
+            .node_children(instance.repository.clone(), parent)
+            .await
+            .expect("Failed to list the children")
+        {
+            let node = state
+                .node(instance.repository.clone(), child)
+                .await
+                .expect("Failed to read a node");
+            let name = state
+                .node_name_clone(instance.repository.clone(), child)
+                .await
+                .expect("Failed to read a name");
+            let path = if prefix.is_empty() {
+                name
+            } else {
+                format!("{prefix}/{name}")
+            };
+            if node.is_directory() && descend(&node) {
+                pending.push((child, path.clone()));
+            }
+            held.push((path, node));
+        }
+    }
+    held
+}
+
+/// The node `state` holds at `path`.
+pub(super) async fn node_in(instance: &Instance, state: &State, path: &str) -> Node {
     let node = state
         .find_node_link(instance.repository.clone(), path)
         .await
@@ -475,6 +530,26 @@ pub(super) async fn node_at(instance: &Instance, revision: Hash, path: &str) -> 
         .node(instance.repository.clone(), node)
         .await
         .expect("Failed to read the node")
+}
+
+/// The node `revision` holds at `path`.
+pub(super) async fn node_at(instance: &Instance, revision: Hash, path: &str) -> Node {
+    let state = revision_state(instance, revision).await;
+    node_in(instance, &state, path).await
+}
+
+/// The content of the file `revision` holds at `path`.
+pub(super) async fn committed_content(instance: &Instance, revision: Hash, path: &str) -> Vec<u8> {
+    let node = node_at(instance, revision, path).await;
+    immutable::read(
+        instance.repository.clone(),
+        node.address,
+        None,
+        immutable::read_options_from_repository(&instance.repository),
+    )
+    .await
+    .expect("Failed to read the committed file")
+    .to_vec()
 }
 
 /// The ID of the node `revision` holds at `path`.
@@ -510,6 +585,136 @@ pub(super) async fn sync_to(instance: &Instance, revision: Hash) -> Result<(), S
         },
     )
     .await
+}
+
+/// Settles the conflict a merge, a cherry-pick or a revert left at a path of the instance, or marks
+/// it unresolved again, as one of the resolve or unresolve commands does.
+pub(super) type Resolution = for<'a> fn(&'a Instance, &'a str) -> BoxFuture<'a, ()>;
+
+/// Resolves the conflict of the merge in progress at `path`, taking our side.
+pub(super) fn resolve_mine<'a>(instance: &'a Instance, path: &'a str) -> BoxFuture<'a, ()> {
+    Box::pin(settle(instance, path, merge_resolve_mine))
+}
+
+/// Marks the conflict of the merge in progress at `path` resolved, as the working tree holds it.
+pub(super) fn mark_resolved<'a>(instance: &'a Instance, path: &'a str) -> BoxFuture<'a, ()> {
+    Box::pin(settle(instance, path, branch_merge_resolve))
+}
+
+/// Resolves the conflict of the merge in progress at `path`, taking their side.
+pub(super) fn resolve_theirs<'a>(instance: &'a Instance, path: &'a str) -> BoxFuture<'a, ()> {
+    Box::pin(settle(instance, path, merge_resolve_theirs))
+}
+
+/// The resolutions of a conflict of the merge in progress: taking our side, marking it resolved as
+/// the working tree holds it, and taking their side.
+pub(super) const MERGE_RESOLUTIONS: [Resolution; 3] = [resolve_mine, mark_resolved, resolve_theirs];
+
+/// The names of the resolutions of [`MERGE_RESOLUTIONS`], [`CHERRY_PICK_RESOLUTIONS`] and
+/// [`REVERT_RESOLUTIONS`], for the assertion messages.
+pub(super) const RESOLUTION_NAMES: [&str; 3] = [
+    "resolved taking our side",
+    "marked resolved",
+    "resolved taking their side",
+];
+
+/// The resolutions of a conflict of the cherry-pick in progress, as [`MERGE_RESOLUTIONS`] are of a
+/// merge.
+pub(super) const CHERRY_PICK_RESOLUTIONS: [Resolution; 3] = [
+    |instance, path| Box::pin(settle(instance, path, cherry_pick_resolve_mine_boxed)),
+    |instance, path| Box::pin(settle(instance, path, cherry_pick_resolve_boxed)),
+    |instance, path| Box::pin(settle(instance, path, cherry_pick_resolve_theirs_boxed)),
+];
+
+/// The resolutions of a conflict of the revert in progress, as [`MERGE_RESOLUTIONS`] are of a
+/// merge.
+pub(super) const REVERT_RESOLUTIONS: [Resolution; 3] = [
+    |instance, path| Box::pin(settle(instance, path, revert_resolve_mine_boxed)),
+    |instance, path| Box::pin(settle(instance, path, revert_resolve_boxed)),
+    |instance, path| Box::pin(settle(instance, path, revert_resolve_theirs_boxed)),
+];
+
+/// Marks the conflicts of the merge, the cherry-pick and the revert in progress at a path
+/// unresolved again, in the order of [`MERGE_RESOLUTIONS`], [`CHERRY_PICK_RESOLUTIONS`] and
+/// [`REVERT_RESOLUTIONS`].
+pub(super) const UNRESOLVES: [Resolution; 3] = [
+    |instance, path| Box::pin(settle(instance, path, branch_merge_unresolve)),
+    |instance, path| Box::pin(settle(instance, path, cherry_pick_unresolve_boxed)),
+    |instance, path| Box::pin(settle(instance, path, revert_unresolve_boxed)),
+];
+
+/// A resolve or unresolve command of the merge, cherry-pick or revert in progress, answering its
+/// error as `E`.
+pub(super) type ResolveCommand<E> = for<'t> fn(
+    Arc<RepositoryContext>,
+    &'t RepositoryWriteToken,
+    LoreArray<LoreString>,
+) -> BoxFuture<'t, Result<(), E>>;
+
+/// [`branch::merge::merge_resolve_mine_boxed_in_debug`], as a [`ResolveCommand`].
+pub(super) fn merge_resolve_mine(
+    repository: Arc<RepositoryContext>,
+    token: &RepositoryWriteToken,
+    paths: LoreArray<LoreString>,
+) -> BoxFuture<'_, Result<(), StageError>> {
+    Box::pin(branch::merge::merge_resolve_mine_boxed_in_debug(
+        repository, token, paths,
+    ))
+}
+
+/// [`branch::merge::merge_resolve_theirs_boxed_in_debug`], as a [`ResolveCommand`].
+pub(super) fn merge_resolve_theirs(
+    repository: Arc<RepositoryContext>,
+    token: &RepositoryWriteToken,
+    paths: LoreArray<LoreString>,
+) -> BoxFuture<'_, Result<(), StageError>> {
+    Box::pin(branch::merge::merge_resolve_theirs_boxed_in_debug(
+        repository, token, paths,
+    ))
+}
+
+/// [`branch::merge::branch_merge_resolve_boxed_in_debug`], as a [`ResolveCommand`].
+pub(super) fn branch_merge_resolve(
+    repository: Arc<RepositoryContext>,
+    token: &RepositoryWriteToken,
+    paths: LoreArray<LoreString>,
+) -> BoxFuture<'_, Result<(), MergeError>> {
+    Box::pin(branch::merge::branch_merge_resolve_boxed_in_debug(
+        repository, token, paths,
+    ))
+}
+
+/// [`branch::merge::branch_merge_unresolve_boxed_in_debug`], as a [`ResolveCommand`].
+pub(super) fn branch_merge_unresolve(
+    repository: Arc<RepositoryContext>,
+    token: &RepositoryWriteToken,
+    paths: LoreArray<LoreString>,
+) -> BoxFuture<'_, Result<(), MergeError>> {
+    Box::pin(branch::merge::branch_merge_unresolve_boxed_in_debug(
+        repository, token, paths,
+    ))
+}
+
+/// Runs `command`, a resolve or unresolve command of the operation in progress, on the conflict at
+/// `path`.
+async fn settle<E: std::fmt::Debug>(instance: &Instance, path: &str, command: ResolveCommand<E>) {
+    settle_all(instance, &[path], command).await;
+}
+
+/// Runs `command`, a resolve or unresolve command of the operation in progress, on the conflicts at
+/// `paths`, in one call.
+pub(super) async fn settle_all<E: std::fmt::Debug>(
+    instance: &Instance,
+    paths: &[&str],
+    command: ResolveCommand<E>,
+) {
+    command(
+        instance.repository.clone(),
+        &instance.write_token,
+        named_all(instance, paths),
+    )
+    .await
+    .expect("Failed to resolve or unresolve");
 }
 
 /// Merges branch `name` into the current one, answering what the merge answers.
@@ -618,7 +823,15 @@ pub(super) async fn try_cherry_pick(
     .await
 }
 
-/// Reverts `reverted` and commits the revert, answering what the revert answers.
+/// Reverts `reverted`, committing the revert where it leaves no conflict, and answers the revision
+/// committed, or the staged revision where it stops on conflicts.
+pub(super) async fn revert(instance: &Instance, reverted: Hash) -> Hash {
+    try_revert(instance, reverted)
+        .await
+        .expect("Failed to revert")
+}
+
+/// Reverts `reverted` as [`revert`] does, answering what the revert answers.
 pub(super) async fn try_revert(instance: &Instance, reverted: Hash) -> Result<Hash, MergeError> {
     lore_revision::revision::revert::revert_boxed(
         instance.repository.clone(),

@@ -19,6 +19,15 @@ use crate::state::StateError;
 #[cfg(feature = "state-hooks")]
 use crate::state::node::hooks::log;
 
+/// The bit that marks a staged merge conflict resolved.
+const MERGE_RESOLVED: NodeFlags =
+    NodeFlags::StagedMergeResolved.difference(NodeFlags::StagedMergeConflict);
+
+/// The bits that name the side a resolve took, mine or theirs.
+const MERGE_SIDES: NodeFlags = NodeFlags::StagedMergeMine
+    .union(NodeFlags::StagedMergeTheirs)
+    .difference(NodeFlags::StagedMerge);
+
 /// A node's own fields as a change in place may set them ([`State::node_change_in_place`]): its
 /// content, its merge resolution, and its marks where that leaves them consistent. It reads as
 /// the record it wraps. It cannot change the node's kind, place, name or chain, nor make it
@@ -126,15 +135,25 @@ impl NodeContent<'_> {
         if !self.node.is_staged_merge_conflict() {
             return false;
         }
-        let bit = (NodeFlags::StagedMergeResolved ^ NodeFlags::StagedMergeConflict).bits();
         if resolved {
-            self.node.flags |= bit;
+            self.node.flags |= MERGE_RESOLVED.bits();
         } else {
-            let side = ((NodeFlags::StagedMergeMine | NodeFlags::StagedMergeTheirs)
-                ^ NodeFlags::StagedMerge)
-                .bits();
-            self.node.flags &= !(bit | side);
+            self.node.flags &= !(MERGE_RESOLVED | MERGE_SIDES).bits();
         }
+        true
+    }
+
+    /// Marks a staged merge conflict resolved to the side `side` names, `StagedMergeMine` or
+    /// `StagedMergeTheirs`, with the merge flags a resolve taking that side stages, dropping any
+    /// other side: only the side bits of `side` count, none for none. Answers false, changing
+    /// nothing, on a node that is no staged merge conflict.
+    #[inline]
+    pub fn set_merge_resolved_to(&mut self, side: NodeFlags) -> bool {
+        if !self.node.is_staged_merge_conflict() {
+            return false;
+        }
+        self.node.flags &= !MERGE_SIDES.bits();
+        self.node.flags |= (MERGE_RESOLVED | (side & MERGE_SIDES)).bits();
         true
     }
 

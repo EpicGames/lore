@@ -483,7 +483,7 @@ fn absolute_clean(path: &Path) -> Result<String, PathError> {
 /// over. Folding character by character instead would disagree with it wherever
 /// the mapping depends on where in a word the character falls.
 #[lore_macro::test_pub]
-fn push_lowercase(out: &mut String, name: &str) {
+pub(crate) fn push_lowercase(out: &mut String, name: &str) {
     let restore = out.len();
 
     let was_ascii = {

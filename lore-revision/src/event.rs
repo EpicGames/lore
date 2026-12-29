@@ -945,7 +945,8 @@ pub enum LoreEvent {
     BranchMergeConflictFile(LoreBranchMergeConflictFileEventData),
     /// A link was skipped during a merge.
     BranchMergeLinkSkipped(crate::branch::merge::LoreBranchMergeLinkSkippedEventData),
-    /// A file conflict was marked unresolved during a merge.
+    /// A conflict at a file, or at a directory with a conflict of its own, was marked unresolved
+    /// during a merge.
     BranchMergeUnresolveFile(LoreBranchMergeUnresolveFileEventData),
     /// A revision was marked unresolved during a merge.
     BranchMergeUnresolveRevision(LoreBranchMergeUnresolveRevisionEventData),
@@ -967,7 +968,8 @@ pub enum LoreEvent {
     BranchMergeIntoSyncBegin(LoreBranchMergeIntoSyncBeginEventData),
     /// The end of synchronizing data for a merge.
     BranchMergeIntoSyncEnd(LoreBranchMergeIntoSyncEndEventData),
-    /// A file conflict was resolved during a merge.
+    /// A conflict at a file, or at a directory with a conflict of its own, was resolved during a
+    /// merge.
     BranchMergeResolveFile(LoreBranchMergeResolveFileEventData),
     /// A revision was resolved during a merge.
     BranchMergeResolveRevision(LoreBranchMergeResolveRevisionEventData),
@@ -985,11 +987,13 @@ pub enum LoreEvent {
     CherryPickAbortEnd(LoreCherryPickAbortEndEventData),
     /// A file in conflict during a cherry-pick.
     CherryPickConflictFile(LoreCherryPickConflictFileEventData),
-    /// A file conflict was marked unresolved during a cherry-pick.
+    /// A conflict at a file, or at a directory with a conflict of its own, was marked unresolved
+    /// during a cherry-pick.
     CherryPickUnresolveFile(LoreCherryPickUnresolveFileEventData),
     /// A revision was marked unresolved during a cherry-pick.
     CherryPickUnresolveRevision(LoreCherryPickUnresolveRevisionEventData),
-    /// A file conflict was resolved during a cherry-pick.
+    /// A conflict at a file, or at a directory with a conflict of its own, was resolved during a
+    /// cherry-pick.
     CherryPickResolveFile(LoreCherryPickResolveFileEventData),
     /// A revision was resolved during a cherry-pick.
     CherryPickResolveRevision(LoreCherryPickResolveRevisionEventData),
@@ -1001,13 +1005,15 @@ pub enum LoreEvent {
     RevertAbortBegin(LoreRevertAbortBeginEventData),
     /// The end of a revert abort.
     RevertAbortEnd(LoreRevertAbortEndEventData),
-    /// A file conflict was resolved during a revert.
+    /// A conflict at a file, or at a directory with a conflict of its own, was resolved during a
+    /// revert.
     RevertResolveFile(LoreRevertResolveFileEventData),
     /// A revision was resolved during a revert.
     RevertResolveRevision(LoreRevertResolveRevisionEventData),
     /// A file in conflict during a revert.
     RevertConflictFile(LoreRevertConflictFileEventData),
-    /// A file conflict was marked unresolved during a revert.
+    /// A conflict at a file, or at a directory with a conflict of its own, was marked unresolved
+    /// during a revert.
     RevertUnresolveFile(LoreRevertUnresolveFileEventData),
     /// A revision was marked unresolved during a revert.
     RevertUnresolveRevision(LoreRevertUnresolveRevisionEventData),

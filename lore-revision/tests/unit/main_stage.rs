@@ -84,7 +84,7 @@ mod revision {
     pub(crate) mod instance;
     pub(crate) mod merge_deletions {
         mod fixture;
-        pub(in crate::revision) use fixture::*;
+        pub(crate) use fixture::*;
     }
     pub(crate) mod stale_directory {
         mod fixture;

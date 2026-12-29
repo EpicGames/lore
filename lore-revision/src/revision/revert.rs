@@ -82,12 +82,13 @@ pub struct LoreRevertAbortEndEventData {
     pub _unused: u32,
 }
 
-/// Event data reported when a file is resolved during a revert.
+/// Event data reported when a file, or a directory with a conflict of its own, is resolved
+/// during a revert.
 #[repr(C)]
 #[derive(Clone, PartialEq, Serialize, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct LoreRevertResolveFileEventData {
-    /// Path of the file.
+    /// Path of the file or directory.
     pub path: LoreString,
 }
 
@@ -111,12 +112,13 @@ pub struct LoreRevertConflictFileEventData {
     pub path: LoreString,
 }
 
-/// Event data reported when a file is unresolved during a revert.
+/// Event data reported when a file, or a directory with a conflict of its own, is unresolved
+/// during a revert.
 #[repr(C)]
 #[derive(Clone, PartialEq, Serialize, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct LoreRevertUnresolveFileEventData {
-    /// Path of the file.
+    /// Path of the file or directory.
     pub path: LoreString,
 }
 

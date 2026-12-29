@@ -21,10 +21,9 @@ type: fix
   the chosen side's, also where the view leaves the path out. A resolve refuses, before it writes
   anything, where it would remove the current branch's file edited since, a spelling of the file
   differing only in case edited since, or a file or a directory edited since where the chosen side
-  holds the other (where the view includes the directory, it deletes the entries in it that the view
-  leaves out without checking them); where it would write over a file written by hand where the
-  merge staged a deletion; where taking the chosen side's spelling of a directory both branches
-  renamed would merge the directory's two spellings in the working tree over a file of other content
+  holds the other; where it would write over a file written by hand where the merge staged a
+  deletion; where taking the chosen side's spelling of a directory both branches renamed would merge
+  the directory's two spellings in the working tree over a file of other content
   or an entry of another kind; and where it writes a file whose spellings differ in case where the
   working tree holds an entry of another kind, at the chosen side's spelling of the file or at a
   directory above it. Where the two paths of such a conflict are resolved to different sides, one

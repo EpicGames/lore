@@ -19,6 +19,7 @@ mod link_tests;
 mod move_tests;
 mod parent_restore_tests;
 mod resolution_tests;
+mod restaged_flags_tests;
 pub(crate) mod sweep_tests;
 mod undelete_tests;
 mod working_tree_tests;

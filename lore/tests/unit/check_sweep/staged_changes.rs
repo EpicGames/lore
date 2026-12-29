@@ -188,14 +188,16 @@ impl SweptCall {
                     .await
                 }
                 SweptCall::Dirty { check_dirty, paths } => {
-                    lore::file::dirty(
+                    // Boxed: inline, this future takes the layout of `set_up`'s future past the
+                    // compiler's query depth limit.
+                    Box::pin(lore::file::dirty(
                         globals,
                         lore::file::LoreFileDirtyArgs {
                             paths: lore_paths(&root, &paths),
                             check_dirty: check_dirty.into(),
                         },
                         callback,
-                    )
+                    ))
                     .await
                 }
                 SweptCall::DirtyMove { from, to } => {
