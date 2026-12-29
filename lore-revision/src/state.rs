@@ -51,6 +51,7 @@ pub(crate) use counterpart::Matched;
 pub(crate) use counterpart::MovedFiles;
 pub(crate) use counterpart::find_counterpart_node;
 pub(crate) use counterpart::node_at_path;
+pub(crate) use counterpart::path_counterpart;
 pub(crate) use counterpart::same_file_counterpart;
 pub(crate) use counterpart::side_file;
 pub(crate) use diff::DiffFlags;
@@ -3512,23 +3513,6 @@ impl State {
             delta_block.as_type_slice::<NodeDelta>(),
             node,
         ))
-    }
-
-    /// The entries the delta of this revision records for changes other than deletions, sorted by
-    /// node: those [`Self::node_change`] finds.
-    pub async fn changed_nodes(
-        &self,
-        repository: Arc<RepositoryContext>,
-    ) -> Result<Vec<NodeDelta>, StateError> {
-        let delta_block = self.delta_block(repository).await?;
-        let mut entries: Vec<NodeDelta> = delta_block
-            .as_type_slice::<NodeDelta>()
-            .iter()
-            .filter(|entry| entry.action != FileAction::Delete as u16)
-            .copied()
-            .collect();
-        entries.sort_unstable_by_key(|entry| entry.node);
-        Ok(entries)
     }
 
     /// Node blocks the tree has, whether or not any of them is in memory.

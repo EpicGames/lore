@@ -34,6 +34,7 @@ use crate::helper::node_at;
 
 // The children whose tests are in `unit_revision_merge` are declared by that binary's root.
 mod case_rename;
+mod caught_up;
 mod diff;
 mod file_id_churn;
 mod file_unmergeable;
@@ -45,6 +46,7 @@ mod info;
 #[allow(dead_code)]
 pub(crate) mod instance;
 mod last_merged;
+mod last_modified;
 mod merge_base;
 mod merge_local_work;
 mod moved_out;
@@ -58,6 +60,13 @@ mod stale_directory;
 mod sync;
 mod sync_hold;
 mod sync_links;
+
+/// The fixture of `fast_forward_merge`, whose tests are in another binary, that tests here share.
+#[allow(dead_code, unused_imports)]
+mod fast_forward_merge {
+    mod fixture;
+    pub(in crate::revision) use fixture::*;
+}
 
 /// The fixture of `merge_deletions`, whose tests are in another binary, that tests here share.
 #[allow(dead_code, unused_imports)]

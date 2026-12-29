@@ -176,6 +176,34 @@ pub struct Latest {
     pub deleted: Option<Hash>,
     /// The most recent off-protocol edit, until a conclusion that isn't behind clears it.
     pub off_protocol: Option<OffProtocol>,
+    /// Whether `revision` holds the file's content exactly as its first parent does, as a merge
+    /// that kept the holder's content over other content, or a rename, does: a walk then also
+    /// counts the holder's edit beneath it, by its hash
+    /// ([`CaughtUpWalk`](crate::revision::caught_up::CaughtUpWalk)).
+    pub kept: Kept,
+}
+
+/// Whether a chain latest's revision kept the file's content from its first parent, and how the
+/// walk finds the holder's edit beneath it, through `K_c`: the first slot of the file's history in
+/// that revision. One byte.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Kept {
+    /// The revision produced the content, or holds other content than its first parent.
+    #[default]
+    No,
+    /// The revision kept the content, and `K_c` is the holder's edit.
+    Yes,
+    /// The revision kept the content, and `K_c` only carried it on the producing-revision lookup's
+    /// path, as a rename, a metadata change, or a merge that kept its first side's content does;
+    /// the holder's edit lies further back in the file's history.
+    RenamedSinceEdit,
+}
+
+impl Kept {
+    /// Whether the revision kept the content, in either form.
+    pub fn is_kept(self) -> bool {
+        self != Kept::No
+    }
 }
 
 /// A key's chain state.

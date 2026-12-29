@@ -18,6 +18,9 @@
 //! - `deleted`, binary, 32 bytes, on a tombstone: the revision that concluded the delete.
 //! - `off_protocol`, a map, after an off-protocol edit: its `revision` (binary, 32 bytes), its
 //!   `branch` (binary, 16 bytes) and when it landed, `at` (a number, in Unix milliseconds).
+//! - `kept`, a number, with `revision`, written only where `revision` kept the file's content from
+//!   its first parent ([`Latest::kept`]): 1 where the first slot of the file's history there is the
+//!   holder's edit, 2 where that slot only carried the content.
 //! - `pending`, a Boolean, without `revision`: the file waits for its own backfill.
 //! - `sp` and `ss`, binary, 17 and 16 bytes, with `revision` or `pending`: the `scope` index's
 //!   keys.
@@ -116,6 +119,7 @@ use lore_revision::lock::causal::HeldLock;
 use lore_revision::lock::causal::HeldRange;
 use lore_revision::lock::causal::HeldStream;
 use lore_revision::lock::causal::IN_FLIGHT;
+use lore_revision::lock::causal::Kept;
 use lore_revision::lock::causal::KeyStream;
 use lore_revision::lock::causal::Latest;
 use lore_revision::lock::causal::Lease;
@@ -202,6 +206,7 @@ const REVISION: &str = "revision";
 const CONTENT: &str = "content";
 const DELETED: &str = "deleted";
 const OFF_PROTOCOL: &str = "off_protocol";
+const KEPT: &str = "kept";
 const PENDING: &str = "pending";
 const PENDING_EXTENSIONS: &str = "pending_extensions";
 const OFF_PROTOCOL_REVISION: &str = "revision";
@@ -219,7 +224,7 @@ const REAP_PROJECTION: Projection = Projection {
 
 /// What [`CausalLockStore::latest`] reads of each item: its key and what [`read_chain`] reads.
 const LATEST_PROJECTION: Projection = Projection {
-    expression: "k, revision, content, deleted, off_protocol, pending",
+    expression: "k, revision, content, deleted, off_protocol, kept, pending",
     names: &[],
 };
 
@@ -254,10 +259,17 @@ const LOCK_ATTRIBUTES: ItemAttributes = ItemAttributes::Only(&[HOLDER]);
 const CHAIN_PRESENCE_ATTRIBUTES: ItemAttributes = ItemAttributes::Only(&[REVISION, PENDING]);
 /// The attributes [`read_chain`] reads.
 const CHAIN_ATTRIBUTES: ItemAttributes =
-    ItemAttributes::Only(&[REVISION, CONTENT, DELETED, OFF_PROTOCOL, PENDING]);
+    ItemAttributes::Only(&[REVISION, CONTENT, DELETED, OFF_PROTOCOL, KEPT, PENDING]);
 /// The attributes [`already_concluded`] reads.
-const CONCLUDED_ATTRIBUTES: ItemAttributes =
-    ItemAttributes::Only(&[HOLDER, REVISION, CONTENT, DELETED, OFF_PROTOCOL, PENDING]);
+const CONCLUDED_ATTRIBUTES: ItemAttributes = ItemAttributes::Only(&[
+    HOLDER,
+    REVISION,
+    CONTENT,
+    DELETED,
+    OFF_PROTOCOL,
+    KEPT,
+    PENDING,
+]);
 
 /// Every lock attribute, as an expression lists them. No operation of this store writes
 /// `legacy_path`; a reservation, a move and every write that removes the lock remove it.
@@ -285,7 +297,7 @@ macro_rules! latest_set {
 }
 
 const REMOVE_LOCK: &str = concat!("REMOVE ", lock_attributes!());
-const REMOVE_CHAIN: &str = "REMOVE revision, content, deleted, off_protocol, pending, sp, ss";
+const REMOVE_CHAIN: &str = "REMOVE revision, content, deleted, off_protocol, kept, pending, sp, ss";
 
 const RESERVE_CONDITION: &str = "attribute_not_exists(holder) OR expires_at < :now OR \
                                  (#transaction = :transaction AND confirmed = :false)";
@@ -356,30 +368,54 @@ const BACKFILL_COMPLETE: &str =
 const SET_PENDING_EXTENSIONS: &str = "SET pending_extensions = :extensions";
 const PENDING_EXTENSIONS_UNCHANGED: &str = "pending_extensions = :previous";
 
+/// An update that writes a latest entry and its scope keys, setting the optional chain attributes
+/// `$set` names and removing a pending mark and the attributes `$remove` names.
+macro_rules! latest_update {
+    ([$($set:literal),*], [$($remove:literal),*]) => {
+        concat!(latest_set!(), $(", ", $set,)* " REMOVE pending" $(, ", ", $remove)*)
+    };
+}
+
+/// [`latest_update!`] that also removes every lock attribute, as a conclusion does.
+macro_rules! conclude_update {
+    ($set:tt, $remove:tt) => {
+        concat!(latest_update!($set, $remove), ", ", lock_attributes!())
+    };
+}
+
 /// The update that writes `latest` as a conclusion does: the latest entry and its scope keys,
 /// clearing a pending mark, every lock attribute, and whichever optional chain attribute `latest`
 /// lacks.
 fn conclude_expression(latest: &Latest) -> &'static str {
-    match (latest.deleted.is_some(), latest.off_protocol.is_some()) {
-        (false, false) => concat!(
-            latest_set!(),
-            " REMOVE pending, deleted, off_protocol, ",
-            lock_attributes!()
+    match (
+        latest.deleted.is_some(),
+        latest.off_protocol.is_some(),
+        mark_value(latest).is_some(),
+    ) {
+        (false, false, false) => conclude_update!([], ["deleted", "off_protocol", "kept"]),
+        (true, false, false) => conclude_update!(["deleted = :deleted"], ["off_protocol", "kept"]),
+        (false, true, false) => {
+            conclude_update!(["off_protocol = :off_protocol"], ["deleted", "kept"])
+        }
+        (true, true, false) => conclude_update!(
+            ["deleted = :deleted", "off_protocol = :off_protocol"],
+            ["kept"]
         ),
-        (true, false) => concat!(
-            latest_set!(),
-            ", deleted = :deleted REMOVE pending, off_protocol, ",
-            lock_attributes!()
+        (false, false, true) => conclude_update!(["kept = :kept"], ["deleted", "off_protocol"]),
+        (true, false, true) => {
+            conclude_update!(["deleted = :deleted", "kept = :kept"], ["off_protocol"])
+        }
+        (false, true, true) => conclude_update!(
+            ["off_protocol = :off_protocol", "kept = :kept"],
+            ["deleted"]
         ),
-        (false, true) => concat!(
-            latest_set!(),
-            ", off_protocol = :off_protocol REMOVE pending, deleted, ",
-            lock_attributes!()
-        ),
-        (true, true) => concat!(
-            latest_set!(),
-            ", deleted = :deleted, off_protocol = :off_protocol REMOVE pending, ",
-            lock_attributes!()
+        (true, true, true) => conclude_update!(
+            [
+                "deleted = :deleted",
+                "off_protocol = :off_protocol",
+                "kept = :kept"
+            ],
+            []
         ),
     }
 }
@@ -387,16 +423,27 @@ fn conclude_expression(latest: &Latest) -> &'static str {
 /// The update that seeds `latest` where no chain is: the latest entry and its scope keys, clearing
 /// a pending mark. An item without a latest entry holds no optional chain attribute to remove.
 fn seed_expression(latest: &Latest) -> &'static str {
-    match (latest.deleted.is_some(), latest.off_protocol.is_some()) {
-        (false, false) => concat!(latest_set!(), " REMOVE pending"),
-        (true, false) => concat!(latest_set!(), ", deleted = :deleted REMOVE pending"),
-        (false, true) => concat!(
-            latest_set!(),
-            ", off_protocol = :off_protocol REMOVE pending"
-        ),
-        (true, true) => concat!(
-            latest_set!(),
-            ", deleted = :deleted, off_protocol = :off_protocol REMOVE pending"
+    match (
+        latest.deleted.is_some(),
+        latest.off_protocol.is_some(),
+        mark_value(latest).is_some(),
+    ) {
+        (false, false, false) => latest_update!([], []),
+        (true, false, false) => latest_update!(["deleted = :deleted"], []),
+        (false, true, false) => latest_update!(["off_protocol = :off_protocol"], []),
+        (true, true, false) => {
+            latest_update!(["deleted = :deleted", "off_protocol = :off_protocol"], [])
+        }
+        (false, false, true) => latest_update!(["kept = :kept"], []),
+        (true, false, true) => latest_update!(["deleted = :deleted", "kept = :kept"], []),
+        (false, true, true) => latest_update!(["off_protocol = :off_protocol", "kept = :kept"], []),
+        (true, true, true) => latest_update!(
+            [
+                "deleted = :deleted",
+                "off_protocol = :off_protocol",
+                "kept = :kept"
+            ],
+            []
         ),
     }
 }
@@ -893,12 +940,39 @@ fn read_chain(item: &Item) -> Result<Chain, LockError> {
             Chain::None
         });
     };
+    let kept = read_mark(item.get(KEPT))?;
     Ok(Chain::Latest(Latest {
         revision: hash_of(revision)?,
         content: hash_of(required(item, CONTENT)?)?,
         deleted: item.get(DELETED).map(hash_of).transpose()?,
         off_protocol: item.get(OFF_PROTOCOL).map(read_off_protocol).transpose()?,
+        kept,
     }))
+}
+
+/// The `kept` attribute's bits for [`Kept::Yes`].
+const KEPT_YES: u64 = 1;
+/// The `kept` attribute's bits for [`Kept::RenamedSinceEdit`].
+const KEPT_RENAMED: u64 = 2;
+
+/// The `kept` attribute's value for `latest`'s [`Kept`] state, or `None` where it is
+/// [`Kept::No`].
+fn mark_value(latest: &Latest) -> Option<u64> {
+    match latest.kept {
+        Kept::No => None,
+        Kept::Yes => Some(KEPT_YES),
+        Kept::RenamedSinceEdit => Some(KEPT_RENAMED),
+    }
+}
+
+/// The [`Kept`] state a `kept` attribute records, [`Kept::No`] where the item carries none.
+fn read_mark(value: Option<&AttributeValue>) -> Result<Kept, LockError> {
+    match value.map(number_of::<u64>).transpose()? {
+        None => Ok(Kept::No),
+        Some(KEPT_YES) => Ok(Kept::Yes),
+        Some(KEPT_RENAMED) => Ok(Kept::RenamedSinceEdit),
+        Some(_) => Err(LockError::internal("a kept mark holds an unknown state")),
+    }
 }
 
 fn read_off_protocol(value: &AttributeValue) -> Result<OffProtocol, LockError> {
@@ -1016,7 +1090,7 @@ fn edited_extensions(current: &[String], add: &[String], remove: &[String]) -> V
 }
 
 /// The values a latest entry's update sets: the entry, its scope keys, and whichever optional
-/// attribute it carries.
+/// attribute it carries, `kept` only where the entry carries a mark.
 fn latest_values(
     values: &mut UpdateValues,
     scope: ScopePrefix,
@@ -1033,6 +1107,9 @@ fn latest_values(
     }
     if let Some(marker) = &latest.off_protocol {
         values.push((":off_protocol", off_protocol_value(marker)));
+    }
+    if let Some(mark) = mark_value(latest) {
+        values.push((":kept", AttributeValue::number(mark)));
     }
 }
 

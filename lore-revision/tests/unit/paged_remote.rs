@@ -948,6 +948,8 @@ pub(crate) fn counted_stores_over(
         queries: AtomicUsize::new(0),
         failing: AtomicBool::new(false),
         failing_hashes: Mutex::new(Vec::new()),
+        lost_hashes: Mutex::new(Vec::new()),
+        counted_hashes: Mutex::new(Vec::new()),
         failing_query: Mutex::new(None),
         failing_metadata: Mutex::new(Vec::new()),
         durable_only: AtomicBool::new(false),
@@ -1020,17 +1022,22 @@ pub(crate) struct Reads {
 
 /// An immutable store that counts the reads reaching the store it wraps, and fails each payload
 /// read after [`Self::fail_reads`] is called, and each of the hashes [`Self::fail_reads_of`]
-/// names. After [`Self::report_durable_only`] it answers each query as a server's store does. The
+/// names, and answers each read of the hashes [`Self::lose_reads_of`] names as content it doesn't
+/// hold. After [`Self::report_durable_only`] it answers each query as a server's store does. The
 /// query [`Self::fail_query_of`] names fails once its gate opens, and the metadata read
 /// [`Self::fail_metadata_read_of`] names fails. It holds each payload read of the hashes
 /// [`Self::hold_reads_of`] names until released, and each put of the hashes
-/// [`Self::hold_puts_of`] names until [`Self::release_puts`].
+/// [`Self::hold_puts_of`] names until [`Self::release_puts`]. It counts the payload reads of each
+/// hash [`Self::count_reads_of`] names.
 pub(crate) struct CountingStore {
     inner: Arc<dyn ImmutableStore>,
     payloads: AtomicUsize,
     queries: AtomicUsize,
     failing: AtomicBool,
     failing_hashes: Mutex<Vec<Hash>>,
+    lost_hashes: Mutex<Vec<Hash>>,
+    /// The hashes whose payload reads are counted one by one, each with its count.
+    counted_hashes: Mutex<Vec<(Hash, usize)>>,
     failing_query: Mutex<Option<(Address, BoxFuture<'static, ()>)>>,
     failing_metadata: Mutex<Vec<Address>>,
     durable_only: AtomicBool,
@@ -1111,17 +1118,46 @@ impl CountingStore {
         }
     }
 
-    /// Answer each payload read from now on with `Disconnected`, which no local read retries.
+    /// Answer each payload read from now on with `Disconnected`, which no local read retries, a
+    /// read held at the call included once it is released.
     pub(crate) fn fail_reads(&self) {
         self.failing.store(true, Ordering::Relaxed);
     }
 
-    /// Answer each payload read of one of `hashes` from now on with `Disconnected`.
+    /// Answer each payload read of one of `hashes` from now on with `Disconnected`, a read held at
+    /// the call included once it is released.
     pub(crate) fn fail_reads_of(&self, hashes: impl IntoIterator<Item = Hash>) {
         self.failing_hashes
             .lock()
             .expect("the failing hashes are never poisoned")
             .extend(hashes);
+    }
+
+    /// Answer each payload read of one of `hashes` from now on as content the store doesn't hold,
+    /// as for an obliterated or a pruned revision.
+    pub(crate) fn lose_reads_of(&self, hashes: impl IntoIterator<Item = Hash>) {
+        self.lost_hashes
+            .lock()
+            .expect("the lost hashes are never poisoned")
+            .extend(hashes);
+    }
+
+    /// Count each payload read of `hash` from now on, for [`Self::reads_of`].
+    pub(crate) fn count_reads_of(&self, hash: Hash) {
+        self.counted_hashes
+            .lock()
+            .expect("the counted hashes are never poisoned")
+            .push((hash, 0));
+    }
+
+    /// The payload reads of `hash` since [`Self::count_reads_of`] named it.
+    pub(crate) fn reads_of(&self, hash: Hash) -> usize {
+        self.counted_hashes
+            .lock()
+            .expect("the counted hashes are never poisoned")
+            .iter()
+            .find(|(counted, _)| *counted == hash)
+            .map_or(0, |(_, reads)| *reads)
     }
 
     /// Hold each payload read of one of `hashes` from now on, until [`Self::release_reads_of`]
@@ -1285,8 +1321,30 @@ impl ImmutableStore for CountingStore {
         if self.fails(&address.hash) {
             return Err(StoreError::from(Disconnected));
         }
+        if self
+            .lost_hashes
+            .lock()
+            .expect("the lost hashes are never poisoned")
+            .contains(&address.hash)
+        {
+            return Err(StoreError::from(lore_storage::AddressNotFound::from(
+                address,
+            )));
+        }
         self.payloads.fetch_add(1, Ordering::Relaxed);
+        if let Some((_, reads)) = self
+            .counted_hashes
+            .lock()
+            .expect("the counted hashes are never poisoned")
+            .iter_mut()
+            .find(|(counted, _)| *counted == address.hash)
+        {
+            *reads += 1;
+        }
         self.hold(&address.hash).await;
+        if self.fails(&address.hash) {
+            return Err(StoreError::from(Disconnected));
+        }
         self.inner.clone().get(partition, address).await
     }
 

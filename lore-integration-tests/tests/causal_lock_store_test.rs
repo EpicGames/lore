@@ -26,6 +26,7 @@ mod causal_lock_store_tests {
     use lore_revision::lock::causal::Chain;
     use lore_revision::lock::causal::Clock;
     use lore_revision::lock::causal::Conclusion;
+    use lore_revision::lock::causal::Kept;
     use lore_revision::lock::causal::Latest;
     use lore_revision::lock::causal::Lease;
     use lore_revision::lock::causal::Move;
@@ -159,6 +160,7 @@ mod causal_lock_store_tests {
                 branch,
                 at: 1_700_000_000_123,
             }),
+            kept: Kept::No,
         };
         let unmarked = Latest {
             off_protocol: None,
@@ -316,6 +318,7 @@ mod causal_lock_store_tests {
             content: Hash::from([2; 32]),
             deleted: None,
             off_protocol: None,
+            kept: Kept::No,
         };
 
         assert_eq!(store.count().await?, 0);

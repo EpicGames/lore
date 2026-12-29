@@ -19,6 +19,7 @@ use lore_revision::interface::LoreGlobalArgs;
 use lore_revision::lock::LockError;
 use lore_revision::lock::causal::Chain;
 use lore_revision::lock::causal::IN_FLIGHT;
+use lore_revision::lock::causal::Kept;
 use lore_revision::lock::causal::Latest;
 use lore_revision::lock::causal::Lease;
 use lore_revision::lock::causal::LockHolder;
@@ -303,6 +304,7 @@ fn concluded() -> Chain {
         content: Hash::from([2; 32]),
         deleted: None,
         off_protocol: None,
+        kept: Kept::No,
     })
 }
 

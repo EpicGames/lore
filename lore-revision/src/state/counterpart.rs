@@ -310,7 +310,7 @@ async fn holds_file(
 }
 
 /// The node of `to` at the path `from` holds node `node_id` at ([`node_at_path`]).
-async fn path_counterpart(
+pub(crate) async fn path_counterpart(
     repository: &Arc<RepositoryContext>,
     from: &State,
     node_id: NodeID,

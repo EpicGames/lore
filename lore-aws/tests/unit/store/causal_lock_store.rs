@@ -60,6 +60,7 @@ use lore_revision::lock::causal::HeldFilter;
 use lore_revision::lock::causal::HeldLock;
 use lore_revision::lock::causal::HeldRange;
 use lore_revision::lock::causal::IN_FLIGHT;
+use lore_revision::lock::causal::Kept;
 use lore_revision::lock::causal::Latest;
 use lore_revision::lock::causal::Lease;
 use lore_revision::lock::causal::LockHolder;
@@ -245,6 +246,7 @@ fn latest() -> Latest {
         content: Hash::from([2; 32]),
         deleted: None,
         off_protocol: None,
+        kept: Kept::No,
     }
 }
 
@@ -713,6 +715,7 @@ async fn latest_reads_only_the_key_and_the_chain() {
                         "content",
                         "deleted",
                         "k",
+                        "kept",
                         "off_protocol",
                         "pending",
                         "revision",
@@ -727,6 +730,33 @@ async fn latest_reads_only_the_key_and_the_chain() {
         .expect("reading the chains succeeds");
 
     assert_eq!(chains, [Chain::Latest(latest())]);
+}
+
+/// The `kept` attribute holds the entry's kept state: 1 reads as kept with the holder's edit at
+/// `K_c`, 2 as renamed since that edit, and any other value, such as 3 or 4, fails the read.
+#[tokio::test]
+async fn latest_reads_the_mark_the_kept_attribute_holds() {
+    let read = async |mark: u64| {
+        let key: Hash = rand::random();
+        let mut item = with_chain(entry_item(key), &latest());
+        attribute(&mut item, "kept", AttributeValue::number(mark));
+        let mut dynamodb = MockDynamoDb::default();
+        dynamodb
+            .expect_batch_get_item()
+            .times(1)
+            .returning(move |_, _, _, _| Ok(vec![item.clone()]));
+        store(dynamodb)
+            .latest(RepositoryId::default(), &[key])
+            .await
+    };
+    for (mark, kept) in [(1, Kept::Yes), (2, Kept::RenamedSinceEdit)] {
+        assert_eq!(
+            read(mark).await.expect("reading the chain succeeds"),
+            [Chain::Latest(Latest { kept, ..latest() })]
+        );
+    }
+    assert!(read(3).await.is_err());
+    assert!(read(4).await.is_err());
 }
 
 /// A key listed twice is read once, since `BatchGetItem` refuses a request that names a key

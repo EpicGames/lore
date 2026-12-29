@@ -19,6 +19,7 @@ use super::Conclusion;
 use super::FileKey;
 use super::HeldFilter;
 use super::HeldRange;
+use super::Kept;
 use super::Latest;
 use super::Lease;
 use super::LockHolder;
@@ -171,6 +172,7 @@ fn latest(byte: u8) -> Latest {
         content: hash(byte.wrapping_add(100)),
         deleted: None,
         off_protocol: None,
+        kept: Kept::No,
     }
 }
 
@@ -1800,12 +1802,13 @@ pub async fn conclude_refuses_no_key_listed_twice(harness: &dyn Harness) {
     );
 }
 
-/// A conclusion writes its latest entry whole: concluding over an off-protocol marker or a
-/// tombstone the entry doesn't carry removes it, whichever of the two the entry carries, and a
-/// seed writes a marker without a tombstone.
+/// A conclusion writes its latest entry whole: concluding over an off-protocol marker, a tombstone,
+/// or a `kept` mark the entry doesn't carry removes it, whichever of them the entry carries, a
+/// conclusion writes each form of the mark over the others, and a seed writes each combination of
+/// them.
 pub async fn conclude_writes_its_latest_entry_whole(harness: &dyn Harness) {
     let scene = Scene::new();
-    let [file, seeded] = [scene.file(), scene.file()];
+    let file = scene.file();
     let marked = Latest {
         off_protocol: Some(OffProtocol {
             revision: hash(40),
@@ -1822,10 +1825,60 @@ pub async fn conclude_writes_its_latest_entry_whole(harness: &dyn Harness) {
         deleted: Some(hash(42)),
         ..marked
     };
-    seed(harness, &scene, std::slice::from_ref(&seeded), marked).await;
-    assert_eq!(chain(harness, &scene, &seeded).await, Chain::Latest(marked));
+    let kept = Latest {
+        kept: Kept::Yes,
+        ..latest(4)
+    };
+    let kept_tombstone = Latest {
+        kept: Kept::Yes,
+        ..tombstone
+    };
+    let kept_marked = Latest {
+        kept: Kept::Yes,
+        ..marked
+    };
+    let kept_marked_tombstone = Latest {
+        kept: Kept::Yes,
+        ..marked_tombstone
+    };
+    let renamed = Latest {
+        kept: Kept::RenamedSinceEdit,
+        ..latest(5)
+    };
+    let renamed_marked_tombstone = Latest {
+        kept: Kept::RenamedSinceEdit,
+        ..marked_tombstone
+    };
+    for entry in [
+        latest(3),
+        marked,
+        tombstone,
+        marked_tombstone,
+        kept,
+        kept_tombstone,
+        kept_marked,
+        kept_marked_tombstone,
+        renamed,
+        renamed_marked_tombstone,
+    ] {
+        let seeded = scene.file();
+        seed(harness, &scene, std::slice::from_ref(&seeded), entry).await;
+        assert_eq!(chain(harness, &scene, &seeded).await, Chain::Latest(entry));
+    }
 
-    for entry in [marked, tombstone, marked, marked_tombstone, latest(3)] {
+    for entry in [
+        marked,
+        tombstone,
+        kept,
+        marked_tombstone,
+        kept_tombstone,
+        kept_marked,
+        kept_marked_tombstone,
+        renamed,
+        kept,
+        renamed_marked_tombstone,
+        latest(3),
+    ] {
         let session = acquire(harness, &scene, scene.a, ALICE, std::slice::from_ref(&file)).await;
         let refused = harness
             .store()
@@ -2108,12 +2161,16 @@ pub async fn held_lists_a_moved_lock_under_its_new_branch(harness: &dyn Harness)
     assert_eq!(listed(scene.b).await, [file.file]);
 }
 
-/// Clearing removes latest entries and pending marks, keeping any lock, and removes an item left
-/// with nothing.
+/// Clearing removes latest entries, a `kept` mark included, and pending marks, keeping any lock,
+/// and removes an item left with nothing.
 pub async fn clear_latest_removes_the_chain_and_keeps_the_lock(harness: &dyn Harness) {
     let scene = Scene::new();
     let [unlocked, locked, pending] = [scene.file(), scene.file(), scene.file()];
-    seed(harness, &scene, &[unlocked, locked], latest(1)).await;
+    let kept = Latest {
+        kept: Kept::Yes,
+        ..latest(1)
+    };
+    seed(harness, &scene, &[unlocked, locked], kept).await;
     let store = harness.store();
     store
         .mark_pending(
@@ -2155,6 +2212,11 @@ pub async fn clear_latest_removes_the_chain_and_keeps_the_lock(harness: &dyn Har
         Some(session)
     );
     assert!(scope_entries(harness, &scene).await.is_empty());
+    seed(harness, &scene, std::slice::from_ref(&locked), latest(2)).await;
+    assert_eq!(
+        chain(harness, &scene, &locked).await,
+        Chain::Latest(latest(2))
+    );
 }
 
 /// The backfill marker is absent until completion, records nothing pending before it, and then

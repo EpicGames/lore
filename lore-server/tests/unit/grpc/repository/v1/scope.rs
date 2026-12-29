@@ -26,6 +26,7 @@ use lore_revision::branch::record;
 use lore_revision::lock::causal::CausalLockStore;
 use lore_revision::lock::causal::Clock;
 use lore_revision::lock::causal::FileKey;
+use lore_revision::lock::causal::Kept;
 use lore_revision::lock::causal::Latest;
 use lore_revision::lock::causal::Lease;
 use lore_revision::lock::causal::Seed;
@@ -443,6 +444,7 @@ fn latest(deleted: Option<Hash>) -> Latest {
         content: Hash::from([2; 32]),
         deleted,
         off_protocol: None,
+        kept: Kept::No,
     }
 }
 

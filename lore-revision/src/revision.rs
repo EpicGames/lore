@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 pub mod amend;
 pub mod bisect;
+pub mod caught_up;
 pub mod cherry_pick;
 // Public to the tests alone, as `lore_macro::test_pub` makes an item.
 #[cfg(feature = "test-util")]
@@ -11,6 +12,7 @@ mod deletions;
 pub mod diff;
 pub mod history;
 pub mod info;
+pub mod last_modified;
 pub mod restore;
 pub mod revert;
 pub mod sync;
@@ -55,7 +57,6 @@ use crate::metadata::Metadata;
 use crate::metadata::MetadataError;
 use crate::node::INVALID_NODE;
 use crate::node::Node;
-use crate::node::NodeDelta;
 use crate::node::NodeFileMetadata;
 use crate::node::NodeFileMetadataBlock;
 use crate::node::NodeFlags;
@@ -3478,6 +3479,10 @@ async fn is_last_change_merged(
 /// A file the side deleted was last modified by the revision that deleted it, found on the side's
 /// history line ([`deletions::Deletions::last_held`]) down to `state_branch_point`. Where the line
 /// holds the file in no revision from there up, the branch point answers.
+///
+/// A live file is answered by [`last_modified::last_modified_revision_given`]: a delta that fails
+/// to read counts as not changing the file, and a file metadata block that fails to read answers
+/// the side's own revision.
 async fn find_last_modified_revision(
     change: &NodeChange,
     state_branch_point: Arc<State>,
@@ -3516,13 +3521,14 @@ async fn find_last_modified_revision(
     };
 
     let state = &change.to.mapping.state;
-    let changed_here = matches!(
-        state
-            .node_change(change.to.mapping.repository.clone(), change.to.mapping.node)
-            .await,
-        Ok(Some(_))
-    );
-    let Some(revision) = last_change_of_node(change, changed_here).await else {
+    let here = match state
+        .node_change(change.to.mapping.repository.clone(), change.to.mapping.node)
+        .await
+    {
+        Ok(Some(delta)) => last_modified::Here::of(&delta),
+        _ => last_modified::Here::Unchanged,
+    };
+    let Some(revision) = last_change_of_node(change, here).await else {
         lore_warn!(
             "Failed to deserialize file metadata block when searching history for {}",
             change.path().as_str()
@@ -3550,23 +3556,15 @@ async fn find_last_modified_revision(
     Ok((state_modified.revision(), state_modified.revision_number()))
 }
 
-/// The revision that last changed the node `change` leaves on its side: the side's own revision
-/// where `changed_here` says its delta changed the node, else the one its file history names, or
-/// `None` where that history cannot be read.
-async fn last_change_of_node(change: &NodeChange, changed_here: bool) -> Option<Hash> {
-    let state = &change.to.mapping.state;
-    let node_id = change.to.mapping.node;
-    if changed_here {
-        return Some(state.revision());
-    }
-    let block = state
-        .block_file_metadata(
-            change.to.mapping.repository.clone(),
-            NodeFileMetadataBlock::index(node_id),
-        )
+/// The revision that last changed the node `change` leaves on its side, as
+/// [`last_modified::last_modified_revision_given`] finds it from `here`, what the side's delta
+/// records for the node; `None` where the side's file history cannot be read.
+async fn last_change_of_node(change: &NodeChange, here: last_modified::Here) -> Option<Hash> {
+    let side = &change.to.mapping;
+    last_modified::last_modified_revision_given(&side.repository, &side.state, side.node, here)
         .await
-        .ok()?;
-    Some(block.node(NodeFileMetadata::index(node_id)).revision[0])
+        .ok()
+        .map(|last| last.revision)
 }
 
 /// Drops from `changes` each change of a file's ID alone that [`kept_file_ids`] finds a merge kept.
@@ -3603,14 +3601,14 @@ async fn kept_file_ids<'a>(
         cancellation.check()?;
         let change = change_at(index);
         let side = &change.to.mapping;
-        let changed_here = changed.of(side).await?.is_some();
-        if !changed_here {
+        let here = changed.of(side).await?;
+        if here == last_modified::Here::Unchanged {
             resident
                 .of(&side.repository, &side.state, side.node)
                 .await
                 .ok();
         }
-        let revision = if let Some(revision) = last_change_of_node(change, changed_here).await {
+        let revision = if let Some(revision) = last_change_of_node(change, here).await {
             revision
         } else {
             unreadable += 1;
@@ -3653,13 +3651,80 @@ async fn kept_file_ids<'a>(
     Ok(kept)
 }
 
-/// What the questions of one diff read: each revision's delta entries sorted by node
-/// ([`State::changed_nodes`]), and the revisions and blocks [`held_before_replacement`] reads.
+/// The states of revisions a caller reads more than once, each read from the store once and held
+/// while the caller holds them.
+#[lore_macro::test_pub]
+#[derive(Default)]
+pub(crate) struct HeldStates(HashMap<Hash, Arc<State>>);
+
+impl HeldStates {
+    /// The state of `revision`, read where it isn't held.
+    ///
+    /// Not an `async fn`, which would hold a second copy of its arguments.
+    #[allow(clippy::manual_async_fn)]
+    pub(crate) fn get<'a>(
+        &'a mut self,
+        repository: &'a Arc<RepositoryContext>,
+        revision: Hash,
+    ) -> impl Future<Output = Result<Arc<State>, StateError>> + Send + 'a {
+        async move {
+            if let Some(state) = self.0.get(&revision) {
+                return Ok(state.clone());
+            }
+            let state = State::deserialize(repository.clone(), revision).await?;
+            self.0.insert(revision, state.clone());
+            Ok(state)
+        }
+    }
+
+    /// The states of two distinct `revisions`, as [`get`](Self::get) answers each, with the reads
+    /// of those not held in flight at once.
+    ///
+    /// Not an `async fn`, which would hold a second copy of its arguments.
+    #[allow(clippy::manual_async_fn)]
+    pub(crate) fn get_both<'a>(
+        &'a mut self,
+        repository: &'a Arc<RepositoryContext>,
+        revisions: [Hash; 2],
+    ) -> impl Future<Output = [Result<Arc<State>, StateError>; 2]> + Send + 'a {
+        async move {
+            let read = |revision: Hash| {
+                let held = self.0.get(&revision).cloned();
+                async move {
+                    match held {
+                        Some(state) => Ok(state),
+                        None => State::deserialize(repository.clone(), revision).await,
+                    }
+                }
+            };
+            let (first, second) = tokio::join!(read(revisions[0]), read(revisions[1]));
+            for (revision, result) in revisions.iter().zip([&first, &second]) {
+                if let Ok(state) = result {
+                    self.0.entry(*revision).or_insert_with(|| state.clone());
+                }
+            }
+            [first, second]
+        }
+    }
+
+    /// Drops every state held.
+    pub(crate) fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    /// How many states are held.
+    pub(crate) fn len(&self) -> usize {
+        self.0.len()
+    }
+}
+
+/// What the questions of one diff read: the nodes each revision's delta changes
+/// ([`last_modified::DeltaNodes`]), and the revisions and blocks [`held_before_replacement`] reads.
 #[lore_macro::test_pub]
 #[derive(Default)]
 struct ChangedNodes {
-    deltas: Vec<(Hash, Vec<NodeDelta>)>,
-    states: HashMap<Hash, Arc<State>>,
+    deltas: Vec<(Hash, last_modified::DeltaNodes)>,
+    states: HeldStates,
     base_block: ResidentBlock,
     held_block: ResidentBlock,
 }
@@ -3692,39 +3757,20 @@ impl ResidentBlock {
 }
 
 impl ChangedNodes {
-    /// The state of `revision`, read once for the diff.
-    async fn state(
+    /// What the delta of the revision of `mapping` records for its node.
+    async fn of(
         &mut self,
-        repository: &Arc<RepositoryContext>,
-        revision: Hash,
-    ) -> Result<Arc<State>, StateError> {
-        if let Some(state) = self.states.get(&revision) {
-            return Ok(state.clone());
-        }
-        let state = State::deserialize(repository.clone(), revision).await?;
-        self.states.insert(revision, state.clone());
-        Ok(state)
-    }
-
-    /// The entry the delta of the revision of `mapping` records for its node, a change other than
-    /// a deletion.
-    async fn of(&mut self, mapping: &state::NodeMapping) -> Result<Option<NodeDelta>, StateError> {
+        mapping: &state::NodeMapping,
+    ) -> Result<last_modified::Here, StateError> {
         let revision = mapping.state.revision();
         let at = if let Some(found) = self.deltas.iter().position(|(held, _)| *held == revision) {
             found
         } else {
-            let entries = mapping
-                .state
-                .changed_nodes(mapping.repository.clone())
-                .await?;
-            self.deltas.push((revision, entries));
+            let delta = last_modified::DeltaNodes::of(&mapping.repository, &mapping.state).await?;
+            self.deltas.push((revision, delta));
             self.deltas.len() - 1
         };
-        let entries = &self.deltas[at].1;
-        Ok(entries
-            .binary_search_by_key(&mapping.node, |entry| entry.node)
-            .ok()
-            .map(|found| entries[found]))
+        Ok(self.deltas[at].1.here(mapping.node))
     }
 }
 
@@ -3744,8 +3790,8 @@ async fn held_before_replacement(
     let base = &change.from.mapping;
     let repository = &base.repository;
     let added = match changed.of(base).await {
-        Ok(Some(entry)) if added_without_merge(entry.action, entry.flags) => base.state.revision(),
-        Ok(None) => {
+        Ok(last_modified::Here::Changed { added: true }) => base.state.revision(),
+        Ok(last_modified::Here::Unchanged) => {
             let Ok(block) = changed
                 .base_block
                 .of(repository, &base.state, base.node)
@@ -3761,7 +3807,7 @@ async fn held_before_replacement(
         }
         _ => return false,
     };
-    let Ok(added) = changed.state(repository, added).await else {
+    let Ok(added) = changed.states.get(repository, added).await else {
         return false;
     };
     let mut below = added.parent_self();
@@ -3769,7 +3815,7 @@ async fn held_before_replacement(
         if below.is_zero() {
             return false;
         }
-        let Ok(state) = changed.state(repository, below).await else {
+        let Ok(state) = changed.states.get(repository, below).await else {
             return false;
         };
         let found = match state
@@ -3820,7 +3866,10 @@ async fn held_names(
             path: base.path.clone(),
             node,
         };
-        if matches!(changed.of(&mapping).await, Ok(Some(_))) {
+        if matches!(
+            changed.of(&mapping).await,
+            Ok(last_modified::Here::Changed { .. })
+        ) {
             return true;
         }
     }

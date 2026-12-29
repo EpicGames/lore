@@ -15,6 +15,7 @@
 #[cfg(target_os = "linux")]
 #[path = "../support/bench_stats.rs"]
 mod bench_stats;
+mod caught_up_bench;
 mod diff_walk_bench;
 mod filter_bench;
 mod filter_descend_bench;
@@ -36,6 +37,7 @@ mod fuse_test_util;
 #[path = "../support/helper.rs"]
 mod helper;
 mod instance_delete_swfs_guard;
+mod lock_scale_bench;
 mod path_allocations;
 mod reset_file_permits;
 mod reset_purge_tasks;

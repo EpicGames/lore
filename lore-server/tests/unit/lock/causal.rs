@@ -9,6 +9,7 @@ use lore_revision::lock::LockError;
 use lore_revision::lock::causal::CausalLockStore;
 use lore_revision::lock::causal::Clock;
 use lore_revision::lock::causal::FileKey;
+use lore_revision::lock::causal::Kept;
 use lore_revision::lock::causal::Latest;
 use lore_revision::lock::causal::Lease;
 use lore_revision::lock::causal::Reservation;
@@ -99,6 +100,7 @@ async fn the_local_count_is_every_item_in_the_map() {
         content: Hash::from([2; 32]),
         deleted: None,
         off_protocol: None,
+        kept: Kept::No,
     };
     let branch = Context::from(uuid::Uuid::new_v4());
     store
@@ -466,6 +468,7 @@ async fn seed_chains(
                     content: Hash::from([2; 32]),
                     deleted: None,
                     off_protocol: None,
+                    kept: Kept::No,
                 },
             }
         })
@@ -565,6 +568,7 @@ fn a_clear_racing_the_seed_that_creates_an_item_leaves_no_key_listed() {
                     content: Hash::from([2; 32]),
                     deleted: None,
                     off_protocol: None,
+                    kept: Kept::No,
                 },
             }
         })

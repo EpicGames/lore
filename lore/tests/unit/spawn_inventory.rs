@@ -236,7 +236,7 @@ const INVENTORY: &[(&str, &str, &str, Form, usize, Owner)] = &[
     ("lore-revision/src/repository/store.rs", "immutable_query_address", "lore_spawn!", Form::Direct, 1, Call),
     ("lore-revision/src/repository/verify.rs", "verify_node_single", "lore_spawn!", Form::Direct, 1, Call),
     ("lore-revision/src/revision.rs", "merged_across", "lore_spawn!", Form::Direct, 1, Call),
-    ("lore-revision/src/revision/deletions.rs", "walk_line", "lore_spawn!", Form::Direct, 1, Call),
+    ("lore-revision/src/revision/deletions.rs", "walk_from_start", "lore_spawn!", Form::Direct, 1, Call),
     ("lore-revision/src/revision/restore.rs", "restore", "lore_spawn!", Form::Direct, 1, Call),
     ("lore-revision/src/revision/sync.rs", "sync", "lore_spawn!", Form::Direct, 1, Call),
     ("lore-revision/src/stage.rs", "stage_directory", "lore_spawn!", Form::Direct, 1, Call),

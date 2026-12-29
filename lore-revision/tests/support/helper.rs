@@ -1934,9 +1934,12 @@ pub mod in_memory {
     use lore_revision::lore::RepositoryId;
     use lore_revision::node::Node;
     use lore_revision::node::NodeDelta;
+    use lore_revision::node::NodeFileMetadata;
+    use lore_revision::node::NodeFileMetadataBlock;
     use lore_revision::node::NodeFlags;
     use lore_revision::node::NodeID;
     use lore_revision::node::ROOT_NODE;
+    use lore_revision::node::node_to_file_metadata;
     use lore_revision::repository::RepositoryContext;
     use lore_revision::state::Content;
     use lore_revision::state::Mark;
@@ -1945,6 +1948,96 @@ pub mod in_memory {
     #[allow(unused_imports)]
     pub use lore_revision::test_util::in_memory::*;
     use lore_storage::hash::hash_string;
+
+    /// Applies `rewrite` to the file metadata record of `node` in `state`, and marks `state` dirty
+    /// where that changes it.
+    pub async fn rewrite_history(
+        repository: &Arc<RepositoryContext>,
+        state: &State,
+        node: NodeID,
+        rewrite: impl FnOnce(&mut NodeFileMetadata),
+    ) {
+        let metadata_node = node_to_file_metadata(node);
+        let block_index = NodeFileMetadataBlock::index(metadata_node);
+        let block = state
+            .block_file_metadata(repository.clone(), block_index)
+            .await
+            .expect("Failed to read the file metadata");
+        let dirtied = {
+            let mut writer = block.write();
+            rewrite(writer.node(NodeFileMetadata::index(metadata_node)));
+            writer.mark_dirty()
+        };
+        if dirtied {
+            state.block_file_metadata_modified(block, block_index);
+            state.mark_dirty();
+        }
+    }
+
+    /// The file metadata record of `node` at `revision`.
+    pub async fn history(
+        repository: &Arc<RepositoryContext>,
+        revision: Hash,
+        node: NodeID,
+    ) -> NodeFileMetadata {
+        let state = revision_state(repository, revision).await;
+        let metadata_node = node_to_file_metadata(node);
+        *state
+            .block_file_metadata(
+                repository.clone(),
+                NodeFileMetadataBlock::index(metadata_node),
+            )
+            .await
+            .expect("Failed to read the file metadata")
+            .read()
+            .node(NodeFileMetadata::index(metadata_node))
+    }
+
+    /// `revision` stored again with `rewrite` applied to the file metadata record of `node`.
+    pub async fn with_history(
+        repository: &Arc<RepositoryContext>,
+        revision: Hash,
+        node: NodeID,
+        rewrite: impl FnOnce(&mut NodeFileMetadata),
+    ) -> Hash {
+        let state = revision_state(repository, revision).await;
+        rewrite_history(repository, &state, node, rewrite).await;
+        state
+            .serialize(repository.clone(), &token())
+            .await
+            .expect("Failed to store the revision")
+    }
+
+    /// Runs `test` on a repository in memory, under the execution context
+    /// [`super::test_store_create`] gives with the stores.
+    pub async fn run<T, Fut>(test: T)
+    where
+        T: FnOnce(Arc<RepositoryContext>) -> Fut,
+        Fut: Future<Output = ()>,
+    {
+        let (immutable, mutable, execution) = super::test_store_create()
+            .await
+            .expect("Failed to create the stores");
+        super::in_place(
+            lore_base::runtime::LORE_CONTEXT.scope(execution, async move {
+                test(repository(immutable, mutable)).await;
+            }),
+        )
+        .await;
+    }
+
+    /// Runs `bench` as [`run`] does, on a runtime of its own.
+    pub fn bench<T, Fut>(bench: T)
+    where
+        T: FnOnce(Arc<RepositoryContext>) -> Fut,
+        Fut: Future<Output = ()>,
+    {
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("A runtime")
+            .block_on(run(bench));
+    }
 
     /// A path-less repository on the stores, writing through [`token`].
     pub fn repository(

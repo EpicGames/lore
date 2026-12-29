@@ -442,6 +442,7 @@ pub async fn reserve_all_holds_each_key_with_whether_it_found_a_chain(harness: &
         content: Hash::from([2; 32]),
         deleted: None,
         off_protocol: None,
+        kept: crate::lock::causal::Kept::No,
     };
     store
         .set_if_absent(
