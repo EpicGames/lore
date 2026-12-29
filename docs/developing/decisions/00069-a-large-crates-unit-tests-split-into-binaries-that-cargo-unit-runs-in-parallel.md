@@ -98,6 +98,6 @@ run without a new tool and without a change of what a test may rely on.
 
 ## More Information
 
-`lore-test-launcher/src/lib.rs` documents the launcher; `testing.md` §1 and §2 say how to run the
-tests and when and how a crate splits. `cargo nextest` was not taken: it is a tool beyond the
+`lore-test-launcher/src/lib.rs` documents the launcher; `running-tests.md` says how to run
+the tests, and `testing.md` §2 when and how a crate splits. `cargo nextest` was not taken: it is a tool beyond the
 toolchain, runs no doc tests, and runs every test in a process of its own.

@@ -14,7 +14,7 @@ python3 scripts/lore-crate-flags/cargo.py build -p lore-client --bin lore
 The crate's tests are the package `lore-client-tests`, in `tests/`, so that a test build never
 builds the `lore` binary the smoke tests run. `cargo test -p lore-client` runs none of them.
 Run these from the repository's root: `scripts/lore-crate-flags/cargo.py` builds through the
-compiler wrapper, as [testing.md](../docs/developing/code-standards/testing.md) describes.
+compiler wrapper, as [running-tests.md](../docs/developing/code-standards/running-tests.md) describes.
 
 ```bash
 # All tests
@@ -28,4 +28,4 @@ python3 scripts/lore-crate-flags/cargo.py test -p lore-client-tests --features o
 ```
 
 The smoke tests in `scripts/test/` run the `lore` binary; see
-[testing.md](../docs/developing/code-standards/testing.md) for how to build and run them.
+[running-tests.md](../docs/developing/code-standards/running-tests.md) for how to build and run them.

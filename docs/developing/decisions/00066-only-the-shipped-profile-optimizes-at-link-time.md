@@ -8,7 +8,7 @@ amended: 2026-12-27
 
 ## Context and Problem Statement
 
-Tests and local builds use the `release` profile, as [testing](../code-standards/testing.md#build-profile)
+Tests and local builds use the `release` profile, as [running tests](../code-standards/running-tests.md#build-profile)
 describes. It left `lto` unset, so rustc applied its default to every crate the profile optimizes
 in more than one code generation unit: thin link-time optimization across the units of that crate.
 `release` compiles incrementally, so a crate has up to 256 units. With that optimization, a crate

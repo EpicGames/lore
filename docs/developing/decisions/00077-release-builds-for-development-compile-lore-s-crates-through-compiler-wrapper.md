@@ -8,7 +8,7 @@ amended: 2026-12-29
 
 ## Context and Problem Statement
 
-Agents and developers built and tested on the `release` profile ([testing](../code-standards/testing.md#build-profile)),
+Agents and developers built and tested on the `release` profile ([running tests](../code-standards/running-tests.md#build-profile)),
 and a cold build of the workspace's crates, the unit suite's above all, took minutes. CI's
 `release` validation builds compiled Lore's crates through a copy of the compiler wrapper
 `scripts/lore-crate-flags/lore-crate-flags.rs`, which gives them unstable options on the stable
@@ -57,7 +57,7 @@ follow give the script's commands. Local builds keep the profile's settings: 8 c
 units for `lore-revision` and `lore` made incremental rebuilds slower.
 
 The options stay listed in the wrapper's doc comment alone. A change to them is measured again as
-below, and the measurements in [testing](../code-standards/testing.md#the-fastest-dev-builds)
+below, and the measurements in [running tests](../code-standards/running-tests.md#the-fastest-dev-builds)
 change with it.
 
 ### Consequences
@@ -99,7 +99,8 @@ change with it.
   `scripts/instruction-gate/gate.py` and `scripts/allocations/`.
   `scripts/unit-test-roots/sweep.py`, which measures the builds of the unit test binaries, builds
   through the script, with the options of developers' builds and of CI's change-request validation.
-  [testing](../code-standards/testing.md#the-fastest-dev-builds) gives what each command reuses.
+  [running tests](../code-standards/running-tests.md#the-fastest-dev-builds) gives what each command
+  reuses.
 
 ## Pros and Cons of the Options
 

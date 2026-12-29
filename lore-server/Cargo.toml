@@ -90,7 +90,8 @@ zerocopy = { workspace = true }
 # Mocks the replication client, behind `test-util`.
 mockall = { workspace = true, optional = true }
 # `toml` 1, the version `config` uses, with the default features a test build turns on, behind
-# `test-util`, as a crate's `test-util` turns on its dependencies' (`testing.md`, *Build profile*).
+# `test-util`, as a crate's `test-util` turns on its dependencies' (`running-tests.md`,
+# *One build for both suites*).
 toml-1 = { package = "toml", version = "1", optional = true }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]

@@ -21,7 +21,7 @@ Closes #
 - [ ] Every commit carries a `Signed-off-by:` line (DCO -- see [CONTRIBUTING.md](https://github.com/EpicGames/lore/blob/main/CONTRIBUTING.md#dco-sign-off))
 - [ ] `cargo +nightly fmt --all` produces no changes
 - [ ] `python3 .pre-commit-clippy.py`, the lint `python3 dev.py check` runs, passes
-- [ ] A change to a dependency or a feature regenerates the feature sections, and `python3 scripts/workspace-hack/generate.py --check` passes ([testing.md](https://github.com/EpicGames/lore/blob/main/docs/developing/code-standards/testing.md#one-feature-set-for-every-command))
+- [ ] A change to a dependency or a feature regenerates the feature sections, and `python3 scripts/workspace-hack/generate.py --check` passes ([running-tests.md](https://github.com/EpicGames/lore/blob/main/docs/developing/code-standards/running-tests.md#one-feature-set-for-every-command))
 - [ ] `cargo unit` passes (or `cargo test`, which runs the same tests one binary after another)
 - [ ] `python3 scripts/build-both.py --smoke` passes: it builds the binaries in `debug` in the target directory and runs the smoke suite on them (`--unit --smoke` runs both suites)
 - [ ] Each behavior the change adds or changes has a test, and a fix has a test that fails without it ([testing.md](https://github.com/EpicGames/lore/blob/main/docs/developing/code-standards/testing.md#what-a-change-tests))

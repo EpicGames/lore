@@ -23,7 +23,7 @@ pre-commit install
 
 ## Build
 
-`dev.py` in the repository's root is the entry point for building and testing. Each subcommand prints the command it runs and passes the arguments after it on (`check` takes none); `python3 dev.py --help` lists them, and [Build profile](code-standards/testing.md#build-profile) in `testing.md` says what each runs. On Windows, run `python dev.py`.
+`dev.py` in the repository's root is the entry point for building and testing. Each subcommand prints the command it runs and passes the arguments after it on (`check` takes none); `python3 dev.py --help` lists them, and [Build profile](code-standards/running-tests.md#build-profile) in `running-tests.md` says what each runs. On Windows, run `python dev.py`.
 
 ```sh
 python3 dev.py build
@@ -69,7 +69,7 @@ python3 dev.py unit    # python3 scripts/lore-crate-flags/cargo.py unit
 python3 dev.py smoke   # python3 scripts/build-both.py --smoke
 ```
 
-`cargo unit` builds the tests as `cargo test` does and runs the test binaries in parallel. `cargo test` runs the same tests, one binary after another. `python3 scripts/lore-crate-flags/cargo.py` runs the cargo command after it with the workspace's crates compiled through a compiler wrapper, the fastest way to build them, as `scripts/build-both.py` builds them; [The fastest `dev` builds](code-standards/testing.md#the-fastest-dev-builds) in `testing.md` describes it.
+`cargo unit` builds the tests as `cargo test` does and runs the test binaries in parallel. `cargo test` runs the same tests, one binary after another. `python3 scripts/lore-crate-flags/cargo.py` runs the cargo command after it with the workspace's crates compiled through a compiler wrapper, the fastest way to build them, as `scripts/build-both.py` builds them; [The fastest `dev` builds](code-standards/running-tests.md#the-fastest-dev-builds) in `running-tests.md` describes it.
 
 The SWFS smoke tests run on Windows and need the EpicVFS driver, which isn't publicly available. Without it, skip them:
 
@@ -81,7 +81,7 @@ python3 dev.py smoke -- -m "smoke and not swfs"
 
 The tests of `lore-client` and `lore-server` are the packages `lore-client-tests` and `lore-server-tests`: run them with `python3 scripts/lore-crate-flags/cargo.py test -p lore-client-tests` or `-p lore-server-tests`.
 
-[Build profile](code-standards/testing.md#build-profile) in `testing.md` describes the two builds and how to run one test. [`testing.md`](code-standards/testing.md) also describes what a change must test and the other ways to run the tests.
+[`running-tests.md`](code-standards/running-tests.md) describes the two builds, how to run one test and the other ways to run the tests. [`testing.md`](code-standards/testing.md) describes what a change must test.
 
 ## Run the format and lint checks
 
@@ -95,7 +95,7 @@ python3 dev.py check   # cargo +nightly fmt --all -- --check
                        # python3 scripts/workspace-hack/generate.py --check
 ```
 
-After changing a dependency or a feature in a `Cargo.toml`, or updating `Cargo.lock`, regenerate the feature sections the crates' manifests end with, and check them. The generator runs on x86-64 Linux only, since the sections are for that platform. [`testing.md`](code-standards/testing.md#one-feature-set-for-every-command) describes what they do:
+After changing a dependency or a feature in a `Cargo.toml`, or updating `Cargo.lock`, regenerate the feature sections the crates' manifests end with, and check them. The generator runs on x86-64 Linux only, since the sections are for that platform. [`running-tests.md`](code-standards/running-tests.md#one-feature-set-for-every-command) describes what they do:
 
 ```sh
 python3 scripts/workspace-hack/generate.py
@@ -128,5 +128,6 @@ Signed-off-by: Your Name <you@example.com>
 
 ## See also
 
-- [`testing.md`](code-standards/testing.md): what a change must test, and other ways to run the tests.
+- [`testing.md`](code-standards/testing.md): what a change must test, and how to write the tests.
+- [`running-tests.md`](code-standards/running-tests.md): how to build, and the ways to run the tests.
 - [`CONTRIBUTING.md`](https://github.com/EpicGames/lore/blob/main/CONTRIBUTING.md): what a contribution must meet to be accepted.

@@ -17,8 +17,8 @@ path = "src/bin/lore-stamp.rs"
 trace_log = []
 # The test hooks in src/test_util.rs, the shared temp-directory helper among them, with the test
 # features of tokio and bitcode that a test build turns on, as a crate's `test-util` turns on its
-# dependencies' (`testing.md`, *Build profile*). Crates enable it from their dev-dependencies, so it
-# stays out of every normal build.
+# dependencies' (`running-tests.md`, *One build for both suites*). Crates enable it from their
+# dev-dependencies, so it stays out of every normal build.
 test-util = ["dep:tempfile", "tokio/test-util", "bitcode/serde"]
 # Tells build.rs to compile the rpmalloc C code with -mcpu=neoverse-512tvb.
 neoverse-512tvb = []

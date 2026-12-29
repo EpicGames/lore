@@ -182,4 +182,4 @@ script changes, and CI's lint job runs every hook.
 
 ## More Information
 
-`testing.md`, in *One feature set for every command*, says when to regenerate the sections.
+`running-tests.md`, in *One feature set for every command*, says when to regenerate the sections.

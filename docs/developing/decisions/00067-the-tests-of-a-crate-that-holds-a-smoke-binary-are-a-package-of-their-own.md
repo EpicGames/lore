@@ -78,7 +78,7 @@ smoke suite runs artifacts built with `test-util`.
   sequence of test builds and `cargo smoke-binaries`, the binaries and `liblore` are the alias's. A
   plain `cargo build` in between is another build of them, and which of the two `liblore`, or on
   Windows which executable, `target/debug` holds then depends on the order of those builds
-  (`testing.md`, *Build profile*). No documented command builds the alias into `target/release`.
+  (`running-tests.md`, *One build for both suites*). No documented command builds the alias into `target/release`.
 - Good, because the test build builds neither binary: it compiles two binary crates and links two
   large binaries fewer, cold and after every edit below them.
 - Good, because the package and binary names and the library paths are as they were, and the

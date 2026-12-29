@@ -7,18 +7,17 @@ description: Must be loaded before designing, writing, reviewing, building or te
 
 ## Guidance
 
-The standards in `docs/developing/code-standards`, indexed in its `README.md`. You must read each standard a step names before taking that step, in full and in the current session. This skill names the standards and restates only the rules most often missed. Memory of an earlier reading is no substitute. When you report the work, name the standards you read.
+You must read each standard a step names before taking that step, in full and in the current session: memory of an earlier reading is no substitute. Name the standards you read when you report the work. In `docs/developing/code-standards`, read and follow:
 
-- For design trade-offs, read and follow `docs/developing/code-standards/engineering-principles.md`.
-- For error handling, read and follow `docs/developing/code-standards/errors.md`.
-- For logging, read and follow `docs/developing/code-standards/logging.md`.
-- For task spawning, read and follow `docs/developing/code-standards/tasks.md`.
-- For async code, read and follow `docs/developing/code-standards/async-futures.md`.
-- For tests, and for building and running them, read and follow `docs/developing/code-standards/testing.md`.
-- For comments and documentation, read and follow `docs/developing/code-standards/comments.md`.
-- For terms in code, comments, messages and docs, read and follow `docs/glossary.md` and the Lore vocabulary in `docs/developing/doc-standards/canon/language.md`.
-- For the model a change must keep, read the sections of `docs/explanation/system-design.md` for the area it changes.
-- For what the change is reviewed against, read `docs/developing/code-standards/code-review.md`. Its checks apply while writing, not only in review: completeness, concision, performance, reuse and testing.
+- `engineering-principles.md` for design trade-offs.
+- `errors.md` for error handling, and `logging.md` for logging.
+- `tasks.md` for task spawning, and `async-futures.md` for async code.
+- `testing.md` for what to test and how to write tests.
+- `running-tests.md` for building, and for running tests.
+- `comments.md` for comments and documentation.
+- `code-review.md` for what the change is reviewed against. Its checks apply while writing too.
+
+For any change, also follow `docs/glossary.md` and the Lore vocabulary in `docs/developing/doc-standards/canon/language.md` for terms, and read the sections of `docs/explanation/system-design.md` for the area, whose model the change must keep.
 
 ## Team workspace
 
@@ -26,32 +25,29 @@ When `context/team-workspace.md` exists, follow it before non-trivial work. It d
 
 ## Before writing code
 
-1. Know the problem the work solves: from an issue or ticket, or stated in the change's description. When the work meets the LEP bar in `CONTRIBUTING.md`, the problem is stated in its LEP in `docs/proposals`. Work that meets the LEP bar needs its LEP: don't skip it, and don't let a ticket, spec, PR description or commit message stand in for it. If the problem isn't clear, or the work meets the LEP bar and has no LEP, ask the user before writing code.
-2. Search `docs/developing/decisions` for decisions about the work. Read those that apply, and follow them. If the work must depart from an accepted ADR, it comes with a new ADR that supersedes it, in the same change.
-3. Read the standards in [Guidance](#guidance) that apply to the work.
+1. Know the problem the work solves, from an issue, a ticket or the change's description. Work that meets the LEP bar in `CONTRIBUTING.md` needs an LEP in `docs/proposals` that states the problem, and nothing else stands in for it. If the problem isn't clear, or a required LEP is missing, ask the user before writing code.
+2. Search `docs/developing/decisions` for decisions about the work, and follow those that apply. Work that must depart from an accepted ADR comes with a new ADR that supersedes it, in the same change.
+3. Read the standards that apply to the work.
 4. Search the code for functions and types that already do what the work needs. Generalize one rather than add another beside it, unless the general form costs performance on a hot path, and say so in the new function's doc comment.
 
 ## While writing code
 
-Follow the standards in [Guidance](#guidance) that apply to the code.
-
-1. Run `python3 dev.py cargo-check` (`python3 scripts/lore-crate-flags/cargo.py check`) and `python3 dev.py fmt` (`cargo +nightly fmt --all`) after each meaningful edit.
-2. Read `testing.md` before building or running any test, and build and run tests as it describes. Build on the `dev` profile, cold and while iterating, with `python3 dev.py build`, and run one unit test with `python3 dev.py unit -p <crate> -- <name>`. Both run `python3 scripts/lore-crate-flags/cargo.py`, which runs any other cargo command the same way, as `testing.md` describes in *The fastest `dev` builds*. Build plainly for a measurement of run time, allocations or memory copies.
-3. Write the tests with the code, as `testing.md` describes in *What a change tests*. A fix must start with a test that fails without it.
-4. Put Rust unit tests in the crate's `tests/unit/`, not an inline `#[cfg(test)]` module, and put a test in the crate's `tests/standalone/` binary, starting with `lore_base::own_process!()`, only when it needs its own process. Reach a private item only through the crate's `test-util` feature, usually with `#[lore_macro::test_pub]`, as `testing.md` describes. In a crate that splits `tests/unit/` into several binaries, such as `lore-revision`, a new module goes in its parent's file or in the crate's table in `scripts/unit-test-roots/`, and a fixture that tests of other binaries use goes in a `fixture` child module, as `testing.md` describes.
-   The tests of `lore-client` and `lore-server` are the packages `lore-client-tests` and `lore-server-tests`, in the crate's `tests/`: run them with `-p lore-client-tests` or `-p lore-server-tests`, since `-p lore-client` and `-p lore-server` run none of them.
-5. Validate the finished work with the full unit test suite, `python3 dev.py unit` (`python3 scripts/lore-crate-flags/cargo.py unit`), run as `testing.md` describes, and `python3 dev.py check`, which runs `cargo +nightly fmt --all -- --check`, `python3 scripts/lore-crate-flags/cargo.py clippy --all-targets --config 'build.warnings="deny"' -- -D warnings --no-deps` (the pre-commit hook's lint) and `python3 scripts/workspace-hack/generate.py --check`, and fails where one fails. Lint a feature or test target that lint leaves out, as `testing.md` names them, with `python3 dev.py clippy <cargo args>`.
+1. Run `python3 dev.py cargo-check` and `python3 dev.py fmt` after each meaningful edit.
+2. Read `running-tests.md` before building or running a test. Build with `python3 dev.py build`, run a unit test with `python3 dev.py unit -p <crate> -- <name>`, and run any other cargo command as `python3 scripts/lore-crate-flags/cargo.py <cargo args>`. Build plainly where `running-tests.md` says to.
+3. Read `testing.md`, and write the tests with the code. A fix must start with a test that fails without it.
+4. Put a unit test in the crate's `tests/unit/`, not an inline `#[cfg(test)]` module, and one that needs its own process in `tests/standalone/`, starting with `lore_base::own_process!()`. Reach a private item only through the crate's `test-util` feature, usually with `#[lore_macro::test_pub]`. `-p lore-client` and `-p lore-server` run no tests: name `lore-client-tests` or `lore-server-tests`.
+5. Validate the finished work with `python3 dev.py unit` and `python3 dev.py check`, and run and lint the suites that `running-tests.md` names for the change in *Suites run by hand*.
 6. After building, run `lore status --scan` over the whole tree. A build rewrites tracked files such as `Cargo.lock`, and CI fails a change that leaves them out.
-7. For a change to async code, read `async-futures.md` §10. You must measure the change against the base as it describes, and report the results in the commit message.
-8. After changing a dependency or a feature in a `Cargo.toml`, or updating `Cargo.lock`, regenerate the feature sections and check them, as `testing.md` describes in *One feature set for every command*: `python3 scripts/workspace-hack/generate.py`, then `python3 scripts/workspace-hack/generate.py --check`.
+7. For a change to async code, you must measure the change against the base as `async-futures.md` §10 describes, and report the results in the commit message.
+8. After changing a dependency or a feature in a `Cargo.toml`, or updating `Cargo.lock`, run `python3 scripts/workspace-hack/generate.py`, then the same with `--check`.
 
 ## After writing code
 
-Read the standards in [Guidance](#guidance) that apply to the finished work again, and check the work against them.
+Read the standards that apply again, and check the finished work against them.
 
-1. Record each decision the code made concrete that is hard to reverse, or that establishes a pattern later code should follow, as an ADR in `docs/developing/decisions`, following `adr-template.md` and that directory's `README.md`. When a decision meets this bar, the ADR is required: don't skip it, and don't let a ticket, spec, PR description or commit message stand in for it. Write it in this change or in a follow-up named in the change's description. A new ADR that supersedes one the work departed from belongs in this change. Set a superseded ADR's `status` field to `superseded by [ADR-NNNNN](NNNNN-slug.md)`.
+1. Record each decision that is hard to reverse, or that sets a pattern later code should follow, as an ADR in `docs/developing/decisions`, by its `README.md` and `adr-template.md`. Nothing else stands in for it. Write it in this change or in a follow-up named in the change's description. One that supersedes another belongs in this change, and sets the other's `status` to `superseded by [ADR-NNNNN](NNNNN-slug.md)`.
 2. Update any page in `docs/explanation`, `docs/how-to`, or `docs/tutorials` that the change makes stale.
-3. Add a release note for every change to shipped behaviour: a file in `docs/release-notes/`, as its `README.md` describes, rather than an entry in `docs/release-notes.md`. Only tests, CI, tooling, docs and behaviour-preserving refactors need none.
+3. Add a release note for every change to shipped behaviour: a file in `docs/release-notes/`, as its `README.md` describes, not an entry in `docs/release-notes.md`. Only tests, CI, tooling, docs and behaviour-preserving refactors need none.
 4. Check each claim in the comments and docs the change adds against the code, not against memory of writing it.
 5. Review the change as below, then submit it.
 
@@ -61,13 +57,13 @@ You must review every change locally with the `review-change` skill (`.claude/sk
 
 ## Submitting a change
 
-1. Run all the tests: the full unit and smoke test suites, run as `docs/developing/code-standards/testing.md` describes in *Build profile*, with `python3 dev.py test`, and the checks, with `python3 dev.py check`. `python3 dev.py test` runs `python3 scripts/build-both.py --unit --smoke`, which builds the unit tests, then the smoke binaries with their features, through the compiler wrapper in one target directory, then runs both suites; pytest's options go after it, as in `python3 dev.py test -- -n 16`.
-2. Verify the work by hand to prove it works. Run the changed behaviour and check the result. These steps become the CR's test plan.
+1. Run the full unit and smoke suites with `python3 dev.py test`, with pytest's options after `--`, as in `python3 dev.py test -- -n 16`. Run the checks with `python3 dev.py check`.
+2. Verify the work by hand: run the changed behaviour and check the result. These steps become the CR's test plan.
 3. Commit with a message that carries no authorship or tool attribution, such as a `Written with`, `Generated with` or `Co-Authored-By` line. Record a co-author as revision metadata instead, with `lore revision metadata set co-author "<name> <email>"` before `lore commit`.
 4. Create the CR, with a description that follows `.crowd/change_request_template.md` and carries no such attribution either.
-   - Write the title in Conventional Commits form, `<type>(<scope>): <description>`, as the template describes, with the main crate the work relates to as the scope, such as `fix(lore-revision): `.
-   - Describe only the final result. Leave out review rounds, the findings they raised and their fixes, and the iterations of the development loop.
-   - List follow-up work and deferred items in a condensed list, one sentence each, not as work items. When there are none, add no section for them.
+   - Write the title in Conventional Commits form, with the main crate the work relates to as the scope, such as `fix(lore-revision): <description>`.
+   - Describe only the final result, not review rounds, their findings and fixes, or the iterations of the development loop.
+   - List follow-up work and deferred items in one sentence each, not as work items. When there are none, add no section for them.
 
 For a pull request on GitHub, follow `CONTRIBUTING.md` for steps 3 and 4 instead: sign off every commit, and disclose the AI tools used.
 

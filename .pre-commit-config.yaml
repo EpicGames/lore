@@ -48,8 +48,8 @@ repos:
         pass_filenames: false
 
       # A dependency or feature changed without regenerating the feature sections makes the
-      # next cargo command compile again the crates above it (testing.md, "One feature set for
-      # every command"). The check generates the sections afresh from cargo's unit graphs in a
+      # next cargo command compile again the crates above it (running-tests.md, "One feature
+      # set for every command"). The check generates the sections afresh from cargo's unit graphs in a
       # copy of the workspace and compares them with the manifests; it writes and compiles nothing.
       - id: workspace-hack
         name: generated feature sections are current

@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 # SPDX-License-Identifier: MIT
 """The entry point for building and testing Lore: each subcommand runs the command of the
-development workflow that `docs/developing/code-standards/testing.md` documents.
+development workflow that `docs/developing/code-standards/running-tests.md` documents.
 
     python3 dev.py <subcommand> [arguments]
 

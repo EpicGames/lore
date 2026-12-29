@@ -50,7 +50,7 @@ LORE_SERVICE_SOCKET_VAR = "LORE_SERVICE_SOCKET"
 
 # Names the socket of a service started before the run, which then carries out
 # every command of every test that neither manages a service of its own nor is
-# marked `runs_in_process`. See `docs/developing/code-standards/testing.md`.
+# marked `runs_in_process`. See `docs/developing/code-standards/running-tests.md`.
 LORE_TEST_SERVICE_SOCKET_VAR = "LORE_TEST_SERVICE_SOCKET"
 
 # Set to have the suite start that service itself, from the build under test,
@@ -59,7 +59,7 @@ LORE_TEST_SHARED_SERVICE_VAR = "LORE_TEST_SHARED_SERVICE"
 
 # Names the VFS, such as `fuse`, of every repository a test creates or clones where
 # the test names none. A virtual clone is mounted by the service, so a run setting
-# it takes one too. See `docs/developing/code-standards/testing.md`.
+# it takes one too. See `docs/developing/code-standards/running-tests.md`.
 LORE_TEST_VFS_VAR = "LORE_TEST_VFS"
 
 # Lines the client prints about the service. They are matched rather than

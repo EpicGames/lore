@@ -82,6 +82,7 @@ Flag:
 Key business logic needs every edge case and error path tested: flag one that isn't. It's code where a wrong answer corrupts data, loses work, or admits the wrong caller: content addressing, chunking, compression, fragment and pack formats, merges and conflicts, branch and revision state, the name table, locking, auth, protocol encoding, and error code allocation. Trivial code needs little or no testing: accessors, mechanical conversions, forwarding. Flag:
 
 - By [What a change tests](testing.md#what-a-change-tests), a fix with no test that fails without it, or whose test the description doesn't name, a behavior change with no test, and a variant the change reaches that no test runs.
+- A change that needs a [suite run by hand](running-tests.md#suites-run-by-hand) and whose description doesn't report the run.
 - Tests that add no assurance: `is_ok()` where the value matters, an assertion on error text instead of error type, or a test of trivial code alone, such as a getter returning what a setter set.
 
 ## Reporting findings

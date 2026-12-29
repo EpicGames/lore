@@ -30,7 +30,7 @@ in `MINIO_ROOT_USER` and `MINIO_ROOT_PASSWORD` in the docker-comppase.yaml file)
 
 Once the services are up, run the tests from the root of the repo.
 `scripts/lore-crate-flags/cargo.py` builds them through the compiler wrapper, as
-[testing.md](../docs/developing/code-standards/testing.md) describes:
+[running-tests.md](../docs/developing/code-standards/running-tests.md) describes:
 
 ```shell
 $ python3 scripts/lore-crate-flags/cargo.py test --package lore-integration-tests --features integration_tests

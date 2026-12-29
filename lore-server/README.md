@@ -15,7 +15,7 @@ The Lore Server provides the backend service for Lore
 ### Running the Server
 
 Run these from the repository's root: `scripts/lore-crate-flags/cargo.py` builds through the
-compiler wrapper, as [testing.md](../docs/developing/code-standards/testing.md) describes, and runs
+compiler wrapper, as [running-tests.md](../docs/developing/code-standards/running-tests.md) describes, and runs
 the server there, so a relative `--config` or `LORE_CONFIG_PATH` is a path from the root.
 
 ```bash
@@ -257,7 +257,7 @@ python3 dev.py build -p lore-server
 The crate's tests are the package `lore-server-tests`, in `tests/`, so that a test build never
 builds the `loreserver` binary. `cargo test -p lore-server` runs none of them. Run these from the
 repository's root: `scripts/lore-crate-flags/cargo.py` builds through the compiler wrapper, as
-[testing.md](../docs/developing/code-standards/testing.md) describes.
+[running-tests.md](../docs/developing/code-standards/running-tests.md) describes.
 
 ```bash
 # All tests

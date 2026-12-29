@@ -20,7 +20,7 @@ An argument matching `workers=N` enables pytest-xdist parallel execution with N 
 
 All workers in a run share a single `loreserver` launched by `gw0`; secondary worker fixtures used in `test_replicated_store` and `test_topology` allocate their own free ephemeral ports dynamically. Pick whatever worker count fits the host — there's no per-session cap.
 
-The skill runs the smoke suite of the one-build workflow, `python3 dev.py smoke`, which runs `python3 scripts/build-both.py --smoke --` with the options after it, as `docs/developing/code-standards/testing.md` describes in *Build profile*: it builds the binaries and `liblore` with the unit tests' features into `debug` in the target directory, on the `dev` profile, checks that they were built with `test-util`, and runs the suite with the check that ends its session where one of them wasn't, for a filtered run and a full run alike.
+The skill runs the smoke suite of the one-build workflow, `python3 dev.py smoke`, which runs `python3 scripts/build-both.py --smoke --` with the options after it, as `docs/developing/code-standards/running-tests.md` describes in *One build for both suites*: it builds the binaries and `liblore` with the unit tests' features into `debug` in the target directory, on the `dev` profile, checks that they were built with `test-util`, and runs the suite with the check that ends its session where one of them wasn't, for a filtered run and a full run alike.
 
 ### Test Filter (optional)
 
@@ -84,7 +84,7 @@ If a build or the tests fail:
 ## Notes
 
 - The smoke tests run the `lore` and `loreserver` binaries and `liblore` that the script's build wrote to `debug` in the target directory, `./target/debug/` unless `CARGO_TARGET_DIR` names another
-- To run the full unit suite as well, use `python3 dev.py test -- -m smoke` (`python3 scripts/build-both.py --unit --smoke -- -m smoke`), which runs the build both suites share and then both suites, as `testing.md` describes in *Build profile*
+- To run the full unit suite as well, use `python3 dev.py test -- -m smoke` (`python3 scripts/build-both.py --unit --smoke -- -m smoke`), which runs the build both suites share and then both suites, as `running-tests.md` describes in *One build for both suites*
 - Tests marked `swfs` need the EpicVFS driver (Windows only). If the machine lacks the driver, use `-m "smoke and not swfs"` in place of `-m=smoke`.
 - Read relevant code standards from `docs/developing/code-standards/` when fixing issues
 - **Use a 40-minute timeout** for the command, which builds and runs the tests
