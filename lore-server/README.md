@@ -14,15 +14,19 @@ The Lore Server provides the backend service for Lore
 
 ### Running the Server
 
+Run these from the repository's root: `scripts/lore-crate-flags/cargo.py` builds through the
+compiler wrapper, as [testing.md](../docs/developing/code-standards/testing.md) describes, and runs
+the server there, so a relative `--config` or `LORE_CONFIG_PATH` is a path from the root.
+
 ```bash
 # Using default configuration
-cargo run --bin loreserver
+python3 scripts/lore-crate-flags/cargo.py run --bin loreserver
 
 # With custom configuration path
-LORE_CONFIG_PATH=/etc/lore cargo run --bin loreserver
+LORE_CONFIG_PATH=/etc/lore python3 scripts/lore-crate-flags/cargo.py run --bin loreserver
 
 # With environment-specific config
-LORE_ENV=production cargo run --bin loreserver
+LORE_ENV=production python3 scripts/lore-crate-flags/cargo.py run --bin loreserver
 ```
 
 ### Configuration
@@ -242,8 +246,10 @@ pub fn register(registry: &mut HookRegistry, _ctx: &HookRegistrationContext) {
 
 ### Building
 
+Run this from the repository's root. It builds on the `dev` profile, through the compiler wrapper:
+
 ```bash
-cargo build -p lore-server
+python3 dev.py build -p lore-server
 ```
 
 ### Running Tests

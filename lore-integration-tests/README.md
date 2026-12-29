@@ -28,10 +28,12 @@ This will start up both MinIO and DynamoDB local. MinIO will run on port 9000 wi
 its UI on port 9001 (accessible via http://localhost:9001/, the login info is found
 in `MINIO_ROOT_USER` and `MINIO_ROOT_PASSWORD` in the docker-comppase.yaml file).
 
-Once the services are up, you can run the tests via the following:
+Once the services are up, run the tests from the root of the repo.
+`scripts/lore-crate-flags/cargo.py` builds them through the compiler wrapper, as
+[testing.md](../docs/developing/code-standards/testing.md) describes:
 
 ```shell
-$ cargo test --package lore-integration-tests --features integration_tests
+$ python3 scripts/lore-crate-flags/cargo.py test --package lore-integration-tests --features integration_tests
 ```
 
 This will run *only* the integration tests.
@@ -88,8 +90,8 @@ It's also worth nothing that the `domain_name` in the `ClientTlsConfig` must mat
 Note: If you're not interested in using TLS for the tests, you can skip all of the above and just change the test file
 to use an `http://` scheme instead.
 
-Once the server is up and running, you can run the gRPC integration test suite by running:
+Once the server is up and running, run the gRPC integration test suite from the root of the repo:
 
 ```shell
-$ cargo test --package lore-integration-tests --features grpc_integration_tests
+$ python3 scripts/lore-crate-flags/cargo.py test --package lore-integration-tests --features grpc_integration_tests
 ```
