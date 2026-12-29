@@ -194,6 +194,65 @@ async fn returns_not_found_for_nonexistent_branch() {
         .await
         .expect_err("nonexistent branch should fail");
         assert_eq!(err.code(), tonic::Code::NotFound);
+        assert!(lore_transport::ProtocolError::from(err).is_not_found());
+    }))
+    .await;
+}
+
+/// A branch whose metadata pointer the server fails to read isn't answered as missing: the status
+/// is a server error, which the client reads as another failure than `NotFound`.
+#[tokio::test]
+async fn a_failed_read_of_the_metadata_pointer_is_not_answered_as_missing() {
+    let repository_id = random::<RepositoryId>();
+    let branch_id = BranchId::from(uuid::Uuid::now_v7());
+
+    let (immutable_store, mutable_store, execution) =
+        test_store_create().await.expect("Failed to create stores");
+
+    Box::pin(LORE_CONTEXT.scope(execution, async move {
+        let repository = Arc::new(RepositoryContext::new_server_context(
+            immutable_store.clone(),
+            mutable_store.clone(),
+            repository_id,
+            allow_all_repositories(),
+        ));
+        branch::create(
+            repository,
+            &get_write_token(),
+            branch_id,
+            "test-branch",
+            branch::default_category(),
+            "creator",
+            1,
+            vec![],
+            false,
+            false,
+        )
+        .await
+        .expect("Failed to create branch");
+        let failing = lore_storage::test_util::HookedStore::wrap(
+            mutable_store,
+            |call, _, key_type| match (call, key_type) {
+                (
+                    lore_storage::test_util::StoreCall::Load,
+                    lore_base::types::KeyType::BranchMetadata,
+                ) => Err(lore_storage::StoreError::from(
+                    lore_base::error::Disconnected,
+                )),
+                _ => Ok(()),
+            },
+            None,
+        );
+
+        let err = handler(
+            make_request(repository_id, branch_id),
+            immutable_store,
+            failing,
+        )
+        .await
+        .expect_err("a failed read should fail");
+        assert_eq!(err.code(), tonic::Code::Internal);
+        assert!(!lore_transport::ProtocolError::from(err).is_not_found());
     }))
     .await;
 }

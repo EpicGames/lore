@@ -1,10 +1,12 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
+use std::borrow::Cow;
 use std::convert::Infallible;
 
 use lore_base::error::*;
 use lore_base::types::RepositoryId;
 use lore_error_set::prelude::*;
+use lore_proto::lore::error::v1::lore_error_info;
 
 use crate::grpc::address_not_found_details;
 use crate::grpc::address_not_found_status;
@@ -186,6 +188,118 @@ impl From<ProtocolError> for ScopeRequestError {
     fn from(err: ProtocolError) -> Self {
         let Err(err) = Err::<Infallible, _>(err).forward::<Self>("sending a scope request");
         err
+    }
+}
+
+/// The failures of a request to the causal lock service: those of any call, an argument the
+/// service refuses, and an acquisition whose branch moved on a file it reserved.
+#[error_set(clone)]
+pub enum CausalLockError {
+    Cancelled,
+    Disconnected,
+    SlowDown,
+    NotAuthorized,
+    NotAuthenticated,
+    Maintenance,
+    NotFound,
+    AddressNotFound,
+    NoRemote,
+    NotSupported,
+    Oversized,
+    InvalidArguments,
+    BranchAdvanced,
+}
+
+impl From<ProtocolError> for CausalLockError {
+    #[track_caller]
+    fn from(err: ProtocolError) -> Self {
+        let Err(err) = Err::<Infallible, _>(err).forward::<Self>("calling the causal lock service");
+        err
+    }
+}
+
+/// The `lore.error.v1.ErrorReason` [`lore_error_info`] reads from `status`.
+fn lore_error_reason(status: &tonic::Status) -> Option<lore_proto::lore::error::v1::ErrorReason> {
+    lore_error_info(status).map(|(reason, _)| reason)
+}
+
+/// The error of an acquisition the lock service refused past `cap` entries.
+pub(crate) fn entry_cap_exceeded(cap: u32) -> Oversized {
+    Oversized {
+        context: format!("the lock service takes at most {cap} files in one acquisition"),
+    }
+}
+
+/// The cap on the entries of one acquisition stream that `status` refuses past:
+/// `RESOURCE_EXHAUSTED` with `ERROR_REASON_ENTRY_CAP`, carrying the cap in decimal in its
+/// `metadata["cap"]`. A refusal whose cap is missing or doesn't parse is a malformed answer,
+/// `Internal`, which carries the status. `None` for any other status, a throttle included.
+pub fn entry_cap(status: &tonic::Status) -> Option<Result<u32, ProtocolError>> {
+    if status.code() != tonic::Code::ResourceExhausted {
+        return None;
+    }
+    match lore_error_info(status)? {
+        (lore_proto::lore::error::v1::ErrorReason::EntryCap, info) => Some(
+            info.metadata
+                .get("cap")
+                .and_then(|cap| cap.parse().ok())
+                .ok_or_else(|| {
+                    ProtocolError::internal_with_context(
+                        status.clone(),
+                        "reading the cap of an entry cap refusal",
+                    )
+                }),
+        ),
+        _ => None,
+    }
+}
+
+/// The error of a request to the causal lock service the remote answered with `status`.
+///
+/// `FAILED_PRECONDITION` with an `ErrorInfo` reason ([`lore_error_reason`]) is:
+/// - `ERROR_REASON_BRANCH_MOVED`, the branch moved at a confirm on a file the acquisition
+///   reserved: `BranchAdvanced`, which another acquisition against the new latest revision clears.
+/// - `ERROR_REASON_MOVE_SOURCE`, a source branch the acquisition can't move locks from:
+///   `InvalidArguments` with the remote's reason.
+/// - `ERROR_REASON_KEY_ORDER` and `ERROR_REASON_ENTRY_AFTER_END`, an order of messages the client
+///   must not send: `Internal`.
+///
+/// `INVALID_ARGUMENT` is `InvalidArguments` with the remote's reason. `DEADLINE_EXCEEDED`,
+/// the server's idle timeout or an acquisition's reservation deadline, is `Disconnected`, as the
+/// call has ended and the same request on a new call can succeed. `PERMISSION_DENIED`, a throttle's
+/// `RESOURCE_EXHAUSTED`, `UNAVAILABLE` and every other status map as any call's does. A refusal at
+/// the entry cap never reaches this map: `AcquireFailure` and `handle_error` read it first.
+#[lore_macro::test_pub]
+pub(crate) fn causal_lock_error(status: tonic::Status) -> CausalLockError {
+    use lore_proto::lore::error::v1::ErrorReason;
+    match status.code() {
+        tonic::Code::FailedPrecondition => match lore_error_reason(&status) {
+            Some(ErrorReason::BranchMoved) => with_remote_reason(
+                CausalLockError::from(BranchAdvanced {
+                    reason: Cow::Borrowed(
+                        "it changed a file the acquisition reserved; acquire the lock again",
+                    ),
+                }),
+                &status,
+            ),
+            Some(ErrorReason::MoveSource) => CausalLockError::from(InvalidArguments {
+                reason: status.message().to_string(),
+            }),
+            Some(ErrorReason::KeyOrder | ErrorReason::EntryAfterEnd) => {
+                CausalLockError::internal_with_context(
+                    status,
+                    "the causal lock service refused the order of an acquisition's messages",
+                )
+            }
+            _ => CausalLockError::from(ProtocolError::from(status)),
+        },
+        tonic::Code::InvalidArgument => CausalLockError::from(InvalidArguments {
+            reason: status.message().to_string(),
+        }),
+        tonic::Code::DeadlineExceeded => {
+            with_remote_reason(CausalLockError::from(Disconnected), &status)
+        }
+        _ => CausalLockError::from(ProtocolError::from(status)),
     }
 }
 

@@ -173,8 +173,8 @@ async fn get_local(
 }
 
 /// The hash of the metadata blob of `branch` that `service`, the remote's revision service,
-/// answers: `None` for a zero hash or `NotFound`, the answers of a remote without the branch. Lore
-/// Server also answers `NotFound` where its read of the hash fails, so that failure is `None` too.
+/// answers: `None` for a zero hash or `NotFound`, the answers of a remote without the branch. A
+/// remote that fails to read the hash fails the call.
 ///
 /// Returns the request's future mapped to the hash, without a future of its own.
 #[inline]

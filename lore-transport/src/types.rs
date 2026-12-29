@@ -30,6 +30,15 @@ impl EnvironmentConfig {
         self.config.as_ref().and_then(|c| c.max_lock_batch)
     }
 
+    /// Whether the server says lock requests go to the causal lock service, `lore.lock.v1`, rather
+    /// than the original lock service, `urc.lock`. False where the server doesn't say, as one that
+    /// predates the causal lock service doesn't.
+    pub fn causal_locks(&self) -> bool {
+        self.config
+            .as_ref()
+            .is_some_and(|config| config.causal_locks)
+    }
+
     /// The compression mode the server states it prefers, as the number it sent. The codec that
     /// number names is `lore_storage::CompressionMode`, which this crate does not depend on.
     pub fn compression_mode(&self) -> Option<u32> {
@@ -152,6 +161,10 @@ pub struct EnvironmentServerConfig {
     pub max_query_batch: Option<usize>,
     pub compression_mode: Option<ServerCompressionMode>,
     pub max_lock_batch: Option<usize>,
+    /// Whether the server serves the causal lock service, `lore.lock.v1`. False from a server
+    /// that predates it.
+    #[serde(default)]
+    pub causal_locks: bool,
 }
 
 // ---------------------------------------------------------------------------

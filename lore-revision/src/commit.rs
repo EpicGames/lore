@@ -1410,6 +1410,7 @@ async fn commit_link_only_moving(
         state_parent_current.clone(),
         link_path_rel.clone(),
         current_branch,
+        &[],
     )
     .await
     .forward::<CommitError>("Failed to resolve link chain")?;

@@ -62,9 +62,6 @@ pub async fn lock_tree(
 /// the path out, emitting a `LoreEvent::FilterExclude` there. Unless `force` puts the command past
 /// the filter, the path is asked about as the kind the tree holds there, and is past the ignore slot
 /// where the tree tracks it ([`State::tracks`]).
-///
-/// The tree is read again only where the filter would leave the path out, a cold path, which is
-/// boxed.
 pub async fn lock_path_node(
     repository: &Arc<RepositoryContext>,
     tree: &Arc<State>,
@@ -72,9 +69,27 @@ pub async fn lock_path_node(
     force: bool,
 ) -> Result<Option<Result<Node, StateError>>, StateError> {
     let node = tree.find_node(repository.clone(), path.as_str()).await;
+    if force {
+        return Ok(Some(node));
+    }
+    lock_path_filtered(repository, tree, path, node).await
+}
+
+/// `node`, which `tree` holds at `path`, through its links where `path` crosses one, or `None`
+/// where the filter leaves `path` out, as [`lock_path_node`] decides it without `force` for a
+/// caller that has found the node already.
+///
+/// The tree is read again only where the filter would leave the path out, a cold path, which is
+/// boxed.
+pub async fn lock_path_filtered(
+    repository: &Arc<RepositoryContext>,
+    tree: &Arc<State>,
+    path: &RelativePath,
+    node: Result<Node, StateError>,
+) -> Result<Option<Result<Node, StateError>>, StateError> {
     let filter = &repository.filter;
     let is_directory = Node::asked_as_directory(node.as_ref().ok());
-    if force || !filter.excludes_tree(path, is_directory, FilterMode::Full) {
+    if !filter.excludes_tree(path, is_directory, FilterMode::Full) {
         return Ok(Some(node));
     }
     let tracked = node.is_ok()

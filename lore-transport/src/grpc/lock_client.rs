@@ -14,6 +14,7 @@ use lore_proto::lock::QueryRequest;
 use lore_proto::lock::StatusRequest;
 use lore_proto::lock::UnlockRequest;
 use lore_proto::lock::lock_service_client::LockServiceClient;
+use lore_proto::lore::lock::v1::causal_lock_service_client::CausalLockServiceClient;
 use tonic::Code;
 
 use super::AuthorizedService;
@@ -25,20 +26,25 @@ use super::grpc_retry;
 use super::handle_error;
 use crate::error::ProtocolError;
 
+/// The clients of the original lock service, `urc.lock`, and of the causal lock service,
+/// `lore.lock.v1`, for one repository, over one channel.
 #[derive(Debug, Clone)]
 pub struct LockService {
     client: LockServiceClient<AuthorizedService>,
+    pub(super) causal: CausalLockServiceClient<AuthorizedService>,
     pub request_inflight: Arc<AtomicU64>,
 }
 
 impl LockService {
     pub fn new(channel: Channel, repository: RepositoryId, auth: GRPCAuthRef) -> Self {
-        let client =
-            LockServiceClient::with_interceptor(channel, AuthzInterceptor { repository, auth })
-                .max_decoding_message_size(32 * 1024 * 1024); // 32MiB
+        let interceptor = AuthzInterceptor { repository, auth };
+        let client = LockServiceClient::with_interceptor(channel.clone(), interceptor.clone())
+            .max_decoding_message_size(32 * 1024 * 1024); // 32MiB
+        let causal = CausalLockServiceClient::with_interceptor(channel, interceptor);
 
         Self {
             client,
+            causal,
             request_inflight: Arc::new(AtomicU64::new(0)),
         }
     }

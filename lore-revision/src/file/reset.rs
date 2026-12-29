@@ -2430,7 +2430,12 @@ async fn staged_node_at(
     state_path: &RelativePath,
     (stats, tracker): (&ResetStats, &link::LinkTracker),
 ) -> Result<Option<(NodeID, link::LinkedState)>, ResetError> {
-    let chain = link::resolve_tracked_link_chain(
+    let link::ResolvedLinkChain {
+        levels,
+        innermost,
+        remainder_path,
+        ..
+    } = link::resolve_tracked_link_chain(
         state::NodeMapping::root(repository.clone(), state_staged.clone()),
         state_current.clone(),
         state_path.clone(),
@@ -2438,14 +2443,12 @@ async fn staged_node_at(
     )
     .await
     .forward::<ResetError>("Resolving the links a path of the staged tree crosses")?;
-    let innermost = chain.innermost;
-    let children = chain
-        .levels
+    let children = levels
         .iter()
         .skip(1)
         .map(|level| &level.state)
         .chain([&innermost.state]);
-    for (level, child) in chain.levels.iter().zip(children) {
+    for (level, child) in levels.iter().zip(children) {
         if shared_with_an_unnamed_mount(
             (&level.repository, &level.state),
             (level.link_node_id, &level.mount),
@@ -2462,7 +2465,7 @@ async fn staged_node_at(
         .locate_node_below(
             innermost.repository.clone(),
             innermost.node,
-            chain.remainder_path.as_str(),
+            remainder_path.as_str(),
         )
         .await
     {

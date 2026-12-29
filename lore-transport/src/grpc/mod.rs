@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
 mod admin_client;
+pub mod causal_lock_client;
 #[cfg(not(feature = "test-util"))]
 mod environment_client;
 #[cfg(feature = "test-util")]
@@ -76,6 +77,7 @@ use crate::connection::SuppliedCredentials;
 use crate::connection::authenticates_server;
 use crate::error::BranchCreateError;
 use crate::error::BranchPushError;
+use crate::error::CausalLockError;
 use crate::error::ProtocolError;
 use crate::error::RepositoryRenameError;
 use crate::error::ScopeRequestError;
@@ -105,7 +107,8 @@ pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 #[lore_macro::test_pub]
 pub(crate) const CONNECT_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(10);
 
-fn grpc_retry() -> crate::util::Retry {
+/// The ladder a gRPC call that the remote throttles waits on between its attempts.
+pub fn grpc_retry() -> crate::util::Retry {
     crate::util::retry(
         RETRY_START_BACKOFF_MS,
         RETRY_MAX_BACKOFF_MS,
@@ -1071,24 +1074,31 @@ pub(crate) fn carries_branch_advanced(status: &Status) -> bool {
     status.details().len() == size_of::<Hash>()
 }
 
-/// Waits out the throttled answer `status`, `RESOURCE_EXHAUSTED`, while `retry` allows another
-/// attempt, and otherwise fails with the error `status` maps to. The wait gives way to a cancel of
-/// the current call, with `Cancelled`.
+/// Waits out the throttled answer `status`, a `RESOURCE_EXHAUSTED` that isn't a cap's refusal,
+/// while `retry` allows another attempt, and otherwise fails with the error `status` maps to. A
+/// cap's refusal, `RESOURCE_EXHAUSTED` with `ERROR_REASON_ENTRY_CAP`, doesn't pass with time, so it
+/// fails at once as `Oversized`, naming the cap, or as [`entry_cap`](crate::error::entry_cap) maps
+/// one whose cap is missing or doesn't parse. The wait gives way to a cancel of the current call,
+/// with `Cancelled`.
+#[lore_macro::test_pub]
 async fn handle_error(retry: &mut crate::util::Retry, status: Status) -> Result<(), ProtocolError> {
-    match status.code() {
-        tonic::Code::ResourceExhausted => {
-            if !unless_cancelled(retry.wait()).await? {
-                return Err(ProtocolError::from(status));
-            }
-        }
-        _ => return Err(ProtocolError::from(status)),
+    if let Some(refused) = crate::error::entry_cap(&status) {
+        return Err(match refused {
+            Ok(cap) => ProtocolError::from(crate::error::entry_cap_exceeded(cap)),
+            Err(err) => err,
+        });
     }
-    Ok(())
+    if status.code() == tonic::Code::ResourceExhausted && unless_cancelled(retry.wait()).await? {
+        Ok(())
+    } else {
+        Err(ProtocolError::from(status))
+    }
 }
 
 /// [`handle_error`] for a call whose other statuses `map` maps, such as
-/// [`branch_push_error`](crate::error::branch_push_error) for a branch push. `RESOURCE_EXHAUSTED`
-/// is retried, and once the retries run out maps as for any call.
+/// [`branch_push_error`](crate::error::branch_push_error) for a branch push. A throttle is retried,
+/// and once the retries run out maps as for any call; a cap's refusal fails as [`handle_error`]
+/// fails it.
 pub(crate) async fn handle_error_as<E: From<ProtocolError>>(
     retry: &mut crate::util::Retry,
     status: Status,
@@ -1528,6 +1538,12 @@ impl Disconnects for ProtocolError {
     }
 }
 
+impl Disconnects for causal_lock_client::AcquireFailure {
+    fn disconnected(&self) -> bool {
+        matches!(self, Self::Failed(err) if err.is_disconnected())
+    }
+}
+
 impl Disconnects for ScopeRequestError {
     fn disconnected(&self) -> bool {
         self.is_disconnected()
@@ -1535,6 +1551,12 @@ impl Disconnects for ScopeRequestError {
 }
 
 impl Disconnects for BranchCreateError {
+    fn disconnected(&self) -> bool {
+        self.is_disconnected()
+    }
+}
+
+impl Disconnects for CausalLockError {
     fn disconnected(&self) -> bool {
         self.is_disconnected()
     }
@@ -2347,6 +2369,127 @@ impl Lock for GRPCLock {
         )
         .await
     }
+
+    async fn acquire(
+        &self,
+        open: lore_proto::lore::lock::v1::Open,
+    ) -> Result<causal_lock_client::AcquireStream, causal_lock_client::AcquireFailure> {
+        with_reconnect(
+            &self.connection,
+            || async { self.client.read().await.acquire(open.clone()).await },
+            |reconnect_id| self.reconnect(reconnect_id),
+        )
+        .await
+    }
+
+    async fn renew(
+        &self,
+        branch: BranchId,
+        file_ids: &[Context],
+    ) -> Result<Vec<lore_proto::lore::lock::v1::RenewResponse>, CausalLockError> {
+        with_reconnect(
+            &self.connection,
+            || async { self.client.read().await.renew(branch, file_ids).await },
+            |reconnect_id| self.reconnect(reconnect_id),
+        )
+        .await
+    }
+
+    async fn release(
+        &self,
+        branch: BranchId,
+        entries: &[lore_proto::lore::lock::v1::Entry],
+        answered: &std::sync::Mutex<Vec<lore_proto::lore::lock::v1::ReleaseResponse>>,
+    ) -> Result<(), CausalLockError> {
+        let own = std::sync::Mutex::new(Vec::new());
+        let mut copy = Vec::new();
+        let entries = once_each(entries, &mut copy, |entry| &entry.file_id);
+        with_reconnect(
+            &self.connection,
+            || async {
+                self.client
+                    .read()
+                    .await
+                    .release(branch, entries, answered, &own)
+                    .await
+            },
+            |reconnect_id| self.reconnect(reconnect_id),
+        )
+        .await
+    }
+
+    async fn causal_status(
+        &self,
+        files: &[lore_proto::lore::lock::v1::StatusRequest],
+    ) -> Result<Vec<lore_proto::lore::lock::v1::StatusResponse>, CausalLockError> {
+        with_reconnect(
+            &self.connection,
+            || async { self.client.read().await.causal_status(files).await },
+            |reconnect_id| self.reconnect(reconnect_id),
+        )
+        .await
+    }
+
+    async fn causal_query(
+        &self,
+        request: &lore_proto::lore::lock::v1::QueryRequest,
+    ) -> Result<Vec<lore_proto::lore::lock::v1::QueryResponse>, CausalLockError> {
+        with_reconnect(
+            &self.connection,
+            || async { self.client.read().await.causal_query(request).await },
+            |reconnect_id| self.reconnect(reconnect_id),
+        )
+        .await
+    }
+
+    async fn force_release(
+        &self,
+        request: &lore_proto::lore::lock::v1::ForceReleaseRequest,
+        released: &std::sync::Mutex<Vec<Bytes>>,
+    ) -> Result<(), CausalLockError> {
+        let force_release = async |file_ids: &[Bytes]| {
+            let own = std::sync::Mutex::new(Vec::new());
+            with_reconnect(
+                &self.connection,
+                || async {
+                    self.client
+                        .read()
+                        .await
+                        .force_release(request, file_ids, released, &own)
+                        .await
+                },
+                |reconnect_id| self.reconnect(reconnect_id),
+            )
+            .await
+        };
+        if request.file_ids.is_empty() {
+            return force_release(&request.file_ids).await;
+        }
+        let mut copy = Vec::new();
+        let file_ids = once_each(&request.file_ids, &mut copy, |file_id| file_id);
+        for file_ids in file_ids.chunks(causal_lock_client::REQUEST_FILES) {
+            force_release(file_ids).await?;
+        }
+        Ok(())
+    }
+}
+
+/// `items`, each file id `file_id` reads from an item once: `items` itself where its file ids are
+/// in strictly ascending order of their bytes, at one comparison per item, and otherwise a copy
+/// in `copy`, sorted by file id with the first of each file id kept, one allocation of a place per
+/// item and a sort.
+fn once_each<'a, T: Clone>(
+    items: &'a [T],
+    copy: &'a mut Vec<T>,
+    file_id: impl Fn(&T) -> &Bytes,
+) -> &'a [T] {
+    if items.is_sorted_by(|a, b| file_id(a) < file_id(b)) {
+        return items;
+    }
+    copy.extend_from_slice(items);
+    copy.sort_by(|a, b| file_id(a).cmp(file_id(b)));
+    copy.dedup_by(|later, earlier| file_id(later) == file_id(earlier));
+    copy
 }
 
 /// Environment protocol implementation over gRPC

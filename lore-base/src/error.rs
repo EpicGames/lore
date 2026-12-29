@@ -37,7 +37,8 @@
 //! | 126–128 | *reserved* | The shell's "found but not executable", "not found", and "bad argument to exit". |
 //! | 129–192 | *reserved* | `128 + signal`, i.e. killed by a signal. 130 is Ctrl-C, 137 is `SIGKILL`, 143 is `SIGTERM`. |
 //! | 193–200 | Library lifecycle | The library cannot serve the call. |
-//! | 201–254 | *reserved* | Free for future groups. |
+//! | 201–208 | Lock denials | The lock service refused a file's lock to the branch. |
+//! | 209–254 | *reserved* | Free for future groups. |
 //! | 255 | *reserved* | `Internal`, which is `-1` truncated to a `u8`. |
 //!
 //! The trait carries a code as `i32` rather than a `u8` because `Internal` is
@@ -47,7 +48,7 @@
 //! code in that block. Never renumber an existing code to close a gap: the gaps
 //! are the headroom that keeps a group contiguous, and the tests below hold
 //! every block clear of the reserved values so anything taken from that
-//! headroom is a usable exit status. New groups come out of 201–254. A type
+//! headroom is a usable exit status. New groups come out of 209–254. A type
 //! whose name ends in `NotFound` belongs in the not-found block even when it
 //! also belongs to a subsystem that has its own errors elsewhere —
 //! `PluginNotFound` sits with the other not-found codes, not with the other
@@ -632,6 +633,39 @@ pub struct CallsStillRunning;
 pub struct ShutDownInCallback;
 
 // ---------------------------------------------------------------------------
+// Lock denials (201–208)
+//
+// The causal lock service refused a file's lock to the branch: the scope's
+// lock is held, or the branch's history of the file is behind its chain latest
+// or can't be placed against it. Each carries the denial as the client renders
+// it, naming the file and what to do about it.
+// ---------------------------------------------------------------------------
+
+/// The branch is behind a file's chain latest in its scope.
+#[derive(Debug, Clone, Error, FfiError)]
+#[error("{denial}")]
+#[ffi_code(201)]
+pub struct LockChainBehind {
+    pub denial: String,
+}
+
+/// Another branch of the scope, or another user on the branch, holds or is acquiring the lock.
+#[derive(Debug, Clone, Error, FfiError)]
+#[error("{denial}")]
+#[ffi_code(202)]
+pub struct LockContention {
+    pub denial: String,
+}
+
+/// The caught-up check couldn't place the branch as ahead of or behind a file's chain latest.
+#[derive(Debug, Clone, Error, FfiError)]
+#[error("{denial}")]
+#[ffi_code(203)]
+pub struct LockIndeterminate {
+    pub denial: String,
+}
+
+// ---------------------------------------------------------------------------
 // The C names of the codes
 // ---------------------------------------------------------------------------
 
@@ -782,6 +816,14 @@ pub enum LoreErrorCode {
     CallsStillRunning = 194,
     /// Shutdown was called from inside an event callback.
     ShutDownInCallback = 195,
+    /// The branch is behind a file's chain latest in its scope, so the file can't be locked.
+    LockChainBehind = 201,
+    /// Another branch of the scope, or another user on the branch, holds or is acquiring the
+    /// file's lock.
+    LockContention = 202,
+    /// The branch couldn't be placed as ahead of or behind a file's chain latest, so the file
+    /// can't be locked.
+    LockIndeterminate = 203,
     /// An internal error occurred.
     Internal = -1,
 }
@@ -855,6 +897,9 @@ impl LoreErrorCode {
             ShutDown::FFI_CODE => Self::ShutDown,
             CallsStillRunning::FFI_CODE => Self::CallsStillRunning,
             ShutDownInCallback::FFI_CODE => Self::ShutDownInCallback,
+            LockChainBehind::FFI_CODE => Self::LockChainBehind,
+            LockContention::FFI_CODE => Self::LockContention,
+            LockIndeterminate::FFI_CODE => Self::LockIndeterminate,
             _ => Self::Internal,
         }
     }

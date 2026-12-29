@@ -3,9 +3,11 @@
 use std::sync::Arc;
 
 use lore_error_set::prelude::*;
+use lore_transport::ProtocolError;
 
 use crate::branch;
 use crate::errors::AddressNotFound;
+use crate::errors::BranchNotFound;
 use crate::errors::Cancelled;
 use crate::errors::Disconnected;
 use crate::errors::FileNotFound;
@@ -133,18 +135,45 @@ async fn fetch_metadata_hash(
     branch: BranchId,
     local: bool,
 ) -> Result<Hash, BranchMetadataError> {
-    if !local
-        && let Ok(remote) = repo.remote().await
-        && let Ok(revision_service) = remote.revision(repo.id).await
-        && let Ok(hash) = revision_service.branch_metadata_get(branch).await
-    {
-        let _ = branch::cache_remote_metadata(repo.clone(), branch, hash).await;
+    if !local && let Ok(hash) = remote_metadata_hash(repo.clone(), branch).await {
         return Ok(hash);
     }
 
     branch::metadata_hash(repo, branch)
         .await
         .forward_any::<BranchMetadataError>("loading branch metadata hash")
+}
+
+/// The metadata hash of `branch` as the remote's `BranchMetadataGet` answers it, cached in the
+/// local store (`branch::cache_remote_metadata`), with no fallback to the local store: a failure
+/// to reach the remote or to read from it fails with that failure's error, and a remote that holds
+/// no such branch fails as `BranchNotFound`.
+pub(crate) async fn remote_metadata_hash(
+    repo: Arc<RepositoryContext>,
+    branch: BranchId,
+) -> Result<Hash, branch::BranchError> {
+    let remote = repo
+        .remote()
+        .await
+        .forward::<branch::BranchError>("connecting to the remote")?;
+    let revision_service = remote
+        .revision(repo.id)
+        .await
+        .forward::<branch::BranchError>("connecting to the remote revision service")?;
+    let hash = match revision_service.branch_metadata_get(branch).await {
+        Ok(hash) => hash,
+        Err(ProtocolError::NotFound(_)) => {
+            return Err(BranchNotFound {
+                branch: branch.to_string(),
+            }
+            .into());
+        }
+        Err(err) => {
+            return Err(err.forward::<branch::BranchError>("reading the remote branch metadata"));
+        }
+    };
+    let _ = branch::cache_remote_metadata(repo, branch, hash).await;
+    Ok(hash)
 }
 
 /// The first of `addresses` the remote lacks, from one existence query on the storage session of

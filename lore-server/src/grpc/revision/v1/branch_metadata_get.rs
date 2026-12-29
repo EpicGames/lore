@@ -21,13 +21,16 @@ use crate::grpc::FilterSlowDownExt;
 use crate::grpc::extract_correlation_id;
 use crate::grpc::get_repository;
 use crate::grpc::get_user_id;
+use crate::grpc::warn_error_to_status;
 use crate::util::setup_execution;
 
 /// `lore.revision.v1.RevisionService.BranchMetadataGet` handler.
 ///
 /// Hash-only read of a branch's metadata pointer. Deleted branches
 /// still resolve here — the metadata blob is preserved past delete and
-/// is the canonical record of branch identity.
+/// is the canonical record of branch identity. A branch with no metadata
+/// pointer answers `NOT_FOUND`; a read that fails otherwise answers
+/// `INTERNAL`, or `RESOURCE_EXHAUSTED` where the store sheds it.
 #[tracing::instrument(name = "BranchMetadataGet::v1::handle", skip_all)]
 pub async fn handler(
     request: Request<BranchMetadataGetRequest>,
@@ -59,8 +62,12 @@ pub async fn handler(
             .await
             .filter_slow_down()?
             .map_err(|err| {
-                info!({BRANCH_ID} = %branch_id, ?err, "Failed to load branch metadata pointer");
-                Status::not_found(format!("Branch {branch_id} not found"))
+                if err.is_branch_not_found() {
+                    info!({BRANCH_ID} = %branch_id, "Branch metadata pointer not found");
+                    Status::not_found(format!("Branch {branch_id} not found"))
+                } else {
+                    warn_error_to_status(&err, |err| Status::internal(err.to_string()))
+                }
             })?;
 
         debug!(

@@ -836,7 +836,7 @@ pub mod causal_lock_service_client {
         /// `INVALID_ARGUMENT`, a reason of `ERROR_REASON_MISSING_REQUIRED_FIELD` and
         /// an `ErrorInfo` field of `branch`. A later request that names a branch
         /// other than the first request's ends the stream with `INVALID_ARGUMENT` and
-        /// no reason.
+        /// no reason. A client may repeat a stream whole.
         pub async fn renew(
             &mut self,
             request: impl tonic::IntoStreamingRequest<Message = super::RenewRequest>,
@@ -870,12 +870,11 @@ pub mod causal_lock_service_client {
         /// so the release may have applied; a resend of an entry whose lock is gone
         /// answers `released` false, the state the client asked for. A release whose
         /// answer the store lost may send no `resource_unlocked`, as at any server
-        /// failure. `Renew` and `ForceRelease` are safe to repeat whole. A stream
-        /// whose first request leaves `ReleaseRequest.branch` empty fails with
-        /// `INVALID_ARGUMENT`, a reason of `ERROR_REASON_MISSING_REQUIRED_FIELD` and
-        /// an `ErrorInfo` field of `branch`. A later request that names a branch
-        /// other than the first request's ends the stream with `INVALID_ARGUMENT` and
-        /// no reason.
+        /// failure. A stream whose first request leaves `ReleaseRequest.branch` empty
+        /// fails with `INVALID_ARGUMENT`, a reason of
+        /// `ERROR_REASON_MISSING_REQUIRED_FIELD` and an `ErrorInfo` field of
+        /// `branch`. A later request that names a branch other than the first
+        /// request's ends the stream with `INVALID_ARGUMENT` and no reason.
         pub async fn release(
             &mut self,
             request: impl tonic::IntoStreamingRequest<Message = super::ReleaseRequest>,
@@ -967,7 +966,9 @@ pub mod causal_lock_service_client {
         /// a release and its resend found no lock, so the release may have applied,
         /// the stream ends with `UNAVAILABLE` and that lock in no answer; a client
         /// repeats the request, which releases what is held there then, and such a
-        /// release may send no `resource_unlocked`.
+        /// release may send no `resource_unlocked`. An answered file is final: a
+        /// client that repeats a request naming files sends only the files it got no
+        /// answer for. A request naming an owner selects that user's locks again.
         pub async fn force_release(
             &mut self,
             request: impl tonic::IntoRequest<super::ForceReleaseRequest>,
@@ -1058,7 +1059,7 @@ pub mod causal_lock_service_server {
         /// `INVALID_ARGUMENT`, a reason of `ERROR_REASON_MISSING_REQUIRED_FIELD` and
         /// an `ErrorInfo` field of `branch`. A later request that names a branch
         /// other than the first request's ends the stream with `INVALID_ARGUMENT` and
-        /// no reason.
+        /// no reason. A client may repeat a stream whole.
         async fn renew(
             &self,
             request: tonic::Request<tonic::Streaming<super::RenewRequest>>,
@@ -1078,12 +1079,11 @@ pub mod causal_lock_service_server {
         /// so the release may have applied; a resend of an entry whose lock is gone
         /// answers `released` false, the state the client asked for. A release whose
         /// answer the store lost may send no `resource_unlocked`, as at any server
-        /// failure. `Renew` and `ForceRelease` are safe to repeat whole. A stream
-        /// whose first request leaves `ReleaseRequest.branch` empty fails with
-        /// `INVALID_ARGUMENT`, a reason of `ERROR_REASON_MISSING_REQUIRED_FIELD` and
-        /// an `ErrorInfo` field of `branch`. A later request that names a branch
-        /// other than the first request's ends the stream with `INVALID_ARGUMENT` and
-        /// no reason.
+        /// failure. A stream whose first request leaves `ReleaseRequest.branch` empty
+        /// fails with `INVALID_ARGUMENT`, a reason of
+        /// `ERROR_REASON_MISSING_REQUIRED_FIELD` and an `ErrorInfo` field of
+        /// `branch`. A later request that names a branch other than the first
+        /// request's ends the stream with `INVALID_ARGUMENT` and no reason.
         async fn release(
             &self,
             request: tonic::Request<tonic::Streaming<super::ReleaseRequest>>,
@@ -1133,7 +1133,9 @@ pub mod causal_lock_service_server {
         /// a release and its resend found no lock, so the release may have applied,
         /// the stream ends with `UNAVAILABLE` and that lock in no answer; a client
         /// repeats the request, which releases what is held there then, and such a
-        /// release may send no `resource_unlocked`.
+        /// release may send no `resource_unlocked`. An answered file is final: a
+        /// client that repeats a request naming files sends only the files it got no
+        /// answer for. A request naming an owner selects that user's locks again.
         async fn force_release(
             &self,
             request: tonic::Request<super::ForceReleaseRequest>,

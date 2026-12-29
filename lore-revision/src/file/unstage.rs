@@ -865,7 +865,12 @@ async fn resolve_unstage_target(
         found.identity().repository,
     );
 
-    let chain = crate::link::resolve_tracked_link_chain(
+    let crate::link::ResolvedLinkChain {
+        levels,
+        innermost,
+        remainder_path,
+        ..
+    } = crate::link::resolve_tracked_link_chain(
         NodeMapping::root(repository.clone(), state_staged.clone()),
         state_current,
         node_path.clone(),
@@ -874,24 +879,18 @@ async fn resolve_unstage_target(
     .await
     .forward::<UnstageError>("Failed to resolve link chain")?;
 
-    let repository = chain.innermost.repository.clone();
-    let state_staged = chain.innermost.state.clone();
-    let state_current = State::deserialize(
-        repository.clone(),
-        chain
-            .levels
-            .last()
-            .map_or_else(|| state_staged.revision(), |level| level.old_signature),
-    )
-    .await
-    .forward::<UnstageError>("Failed to deserialize revision state")?;
+    let revision = levels
+        .last()
+        .map_or_else(|| innermost.state.revision(), |level| level.old_signature);
+    drop(levels);
+    let repository = innermost.repository;
+    let state_staged = innermost.state;
+    let state_current = State::deserialize(repository.clone(), revision)
+        .await
+        .forward::<UnstageError>("Failed to deserialize revision state")?;
 
     let node_id = state_staged
-        .locate_node_below(
-            repository.clone(),
-            chain.innermost.node,
-            chain.remainder_path.as_str(),
-        )
+        .locate_node_below(repository.clone(), innermost.node, remainder_path.as_str())
         .await
         .and_then(FoundNode::into_own_node)
         .forward::<UnstageError>("Failed to find node in linked repository")?;

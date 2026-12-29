@@ -49,6 +49,7 @@ pub(crate) async fn update(
         state_current.clone(),
         link_path.clone(),
         parent_branch,
+        &[],
     )
     .await?;
     let inner_repository = chain.innermost.repository.clone();

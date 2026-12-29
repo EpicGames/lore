@@ -71,6 +71,7 @@ impl From<lore_proto::lore::environment::v1::Environment> for EnvironmentConfig 
                 } else {
                     None
                 },
+                causal_locks: config.causal_locks,
             }),
             oidc: value.oidc.and_then(oidc_from_proto),
         }

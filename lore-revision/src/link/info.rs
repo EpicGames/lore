@@ -42,6 +42,7 @@ pub(crate) async fn info(
         state_current.clone(),
         link_path.clone(),
         parent_branch,
+        &[],
     )
     .await?;
 

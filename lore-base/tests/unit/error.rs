@@ -17,6 +17,7 @@ enum Group {
     Configuration,
     ResourceLimits,
     LibraryLifecycle,
+    LockDenials,
 }
 
 impl Group {
@@ -30,6 +31,7 @@ impl Group {
         Self::Configuration,
         Self::ResourceLimits,
         Self::LibraryLifecycle,
+        Self::LockDenials,
     ];
 
     fn block(self) -> RangeInclusive<i32> {
@@ -43,6 +45,7 @@ impl Group {
             Self::Configuration => 110..=117,
             Self::ResourceLimits => 118..=125,
             Self::LibraryLifecycle => 193..=200,
+            Self::LockDenials => 201..=208,
         }
     }
 }
@@ -339,6 +342,21 @@ fn registry() -> Vec<(&'static str, Group, i32)> {
             "ShutDownInCallback",
             Group::LibraryLifecycle,
             ShutDownInCallback.ffi_code(),
+        ),
+        (
+            "LockChainBehind",
+            Group::LockDenials,
+            LockChainBehind { denial: text() }.ffi_code(),
+        ),
+        (
+            "LockContention",
+            Group::LockDenials,
+            LockContention { denial: text() }.ffi_code(),
+        ),
+        (
+            "LockIndeterminate",
+            Group::LockDenials,
+            LockIndeterminate { denial: text() }.ffi_code(),
         ),
     ]
 }

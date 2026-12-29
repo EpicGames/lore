@@ -107,6 +107,7 @@ pub async fn add(
         state_current.clone(),
         link_path.clone(),
         current_branch,
+        &[],
     )
     .await?;
     let holders = chain.holder_ids();

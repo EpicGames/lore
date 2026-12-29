@@ -2322,6 +2322,7 @@ async fn a_row_is_stale_where_its_local_node_is_no_live_link_node() {
                     state.clone(),
                     RelativePath::new_from_initial_path(path).expect("a valid path"),
                     BranchId::default(),
+                    &[],
                 )
                 .await
                 .expect("resolving the path")
@@ -3666,6 +3667,7 @@ async fn removing_a_nested_row_of_a_discarded_link_node_moves_the_outer_pin() {
                 staged,
                 path.clone(),
                 BranchId::default(),
+                &[],
             )
             .await
             .expect("resolving the path");

@@ -4,3 +4,6 @@
 #[path = "../../../grpc/lore.error.v1.rs"]
 mod generated;
 pub use generated::*;
+
+mod details;
+pub use details::*;

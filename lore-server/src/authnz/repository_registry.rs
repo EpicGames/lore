@@ -3,7 +3,6 @@
 use std::fmt;
 
 use lore_base::types::RepositoryId;
-use lore_proto::lore::error::v1::ErrorReason;
 use lore_proto::lore::user::v1::RepositoryRegisterRequest;
 use lore_proto::lore::user::v1::RepositoryRenameRequest;
 use lore_proto::lore::user::v1::RepositoryUnregisterRequest;
@@ -12,7 +11,6 @@ use lore_proto::rebac::DeleteResourceRequest;
 use tonic::Code;
 use tonic::Status;
 use tonic::transport::Channel;
-use tonic_types::StatusExt;
 use tracing::info;
 
 use super::auth::auth_service_channel;
@@ -241,20 +239,16 @@ async fn repository_create_auth_resource(
     )
 }
 
-const LORE_ERROR_DOMAIN: &str = "lore.error.v1";
 const LORE_ERROR_FIELD_KEY: &str = "field";
 
 /// `RebacApi` answers a rejected name with the same `ErrorInfo`, naming its own
 /// request field, though its proto, which is frozen, does not document it.
 fn is_invalid_name(err: &Status, name_field: &str) -> bool {
     err.code() == Code::InvalidArgument
-        && err.get_error_details().error_info().is_some_and(|info| {
-            info.domain == LORE_ERROR_DOMAIN
-                && ErrorReason::from_str_name(&info.reason).is_some()
-                && info
-                    .metadata
-                    .get(LORE_ERROR_FIELD_KEY)
-                    .is_some_and(|field| field == name_field)
+        && lore_proto::lore::error::v1::lore_error_info(err).is_some_and(|(_, info)| {
+            info.metadata
+                .get(LORE_ERROR_FIELD_KEY)
+                .is_some_and(|field| field == name_field)
         })
 }
 

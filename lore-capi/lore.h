@@ -358,6 +358,14 @@ typedef enum lore_error_code_t {
   LORE_ERROR_CODE_CALLS_STILL_RUNNING = 194,
   // Shutdown was called from inside an event callback.
   LORE_ERROR_CODE_SHUT_DOWN_IN_CALLBACK = 195,
+  // The branch is behind a file's chain latest in its scope, so the file can't be locked.
+  LORE_ERROR_CODE_LOCK_CHAIN_BEHIND = 201,
+  // Another branch of the scope, or another user on the branch, holds or is acquiring the
+  // file's lock.
+  LORE_ERROR_CODE_LOCK_CONTENTION = 202,
+  // The branch couldn't be placed as ahead of or behind a file's chain latest, so the file
+  // can't be locked.
+  LORE_ERROR_CODE_LOCK_INDETERMINATE = 203,
   // An internal error occurred.
   LORE_ERROR_CODE_INTERNAL = -1,
 } lore_error_code_t;

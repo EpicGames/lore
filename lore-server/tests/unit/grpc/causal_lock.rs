@@ -879,9 +879,14 @@ fn capped_service(fixture: &Fixture, recorder: &Recorder) -> LoreCausalLockServi
     )
 }
 
-/// Asserts that `status` is the refusal of a stream past a cap of two entries.
+/// Asserts that `status` is the refusal of a stream past a cap of two entries, as a client reads
+/// it.
 fn assert_refused_at_a_cap_of_two(status: &Status) {
     assert_eq!(status.code(), Code::ResourceExhausted);
+    assert!(matches!(
+        lore_transport::error::entry_cap(status),
+        Some(Ok(2))
+    ));
     assert_eq!(
         error_info_entry(status, "cap"),
         (

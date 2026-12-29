@@ -2491,8 +2491,13 @@ pub struct LinkChainLevel {
     pub old_signature: Hash,
     /// Where the instance's working tree mounts the child.
     pub mount: RelativePath,
+    /// The node of the child's state the link exposes at `mount`.
+    pub child_node: NodeID,
     /// The child's committed state, at `old_signature`.
     pub current_child: Arc<State>,
+    /// Whether the link follows its parent onto the branches made from it
+    /// ([`LinkReference::auto_follows`]).
+    pub auto_follows: bool,
 }
 
 /// A link path resolved through zero or more link boundaries. `levels` is empty
@@ -2510,6 +2515,10 @@ pub struct ResolvedLinkChain {
     /// What the walk did not consume, named from `innermost`. The path asked for where no
     /// link was crossed, and what stands below the innermost mount where one was.
     pub remainder_path: RelativePathBuf,
+    /// The node the whole path names in `innermost.state`, `None` where one of its names doesn't
+    /// resolve. For an empty path, the node of the base the walk started from: its root, or the
+    /// node its link exposes for a base below a link mount.
+    pub node: Option<NodeID>,
 }
 
 /// Resolve `remainder_path`, which names a path below `base`, down through any
@@ -2520,32 +2529,50 @@ pub struct ResolvedLinkChain {
 /// Both ends take the same shape: a mapping plus the remainder below it is the path in the
 /// repository instance's file system throughout, so a walk starting below the repository root
 /// answers with the same paths one starting at it does.
-pub async fn resolve_link_chain(
+///
+/// `ancestors` names the repositories a walk that reached `base` through links already passed
+/// through, the outermost first and `base`'s own last, and for a walk from the outermost repository
+/// is that repository's own alone, or empty. The links between them count toward `MAX_LINK_DEPTH`
+/// and the visited set as the links this walk crosses do, so the walk answers as one from the
+/// outermost repository would. The visited set is built at the first link the walk meets, so a path
+/// that crosses none allocates nothing for it.
+///
+/// Not an `async fn`: it returns the walk's future itself, which holds its arguments once.
+pub fn resolve_link_chain(
     base: NodeMapping,
     state_current: Arc<State>,
     remainder_path: RelativePath,
     parent_branch: BranchId,
-) -> Result<ResolvedLinkChain, LinkError> {
-    resolve_link_chain_in(base, state_current, remainder_path, parent_branch, None).await
+    ancestors: &[RepositoryId],
+) -> impl Future<Output = Result<ResolvedLinkChain, LinkError>> {
+    resolve_link_chain_in(
+        base,
+        state_current,
+        remainder_path,
+        parent_branch,
+        None,
+        ancestors,
+    )
 }
 
 /// [`resolve_link_chain`] for a walk that stages through `tracker`: every link crossed is tracked,
 /// and each level reaches the state the tracker shares for its repository
 /// ([`LinkTracker::track`]), so the walk folds the change up through every intermediate link.
-pub async fn resolve_tracked_link_chain(
+/// Not an `async fn`, as [`resolve_link_chain`] isn't.
+pub fn resolve_tracked_link_chain(
     base: NodeMapping,
     state_current: Arc<State>,
     remainder_path: RelativePath,
     tracker: &LinkTracker,
-) -> Result<ResolvedLinkChain, LinkError> {
+) -> impl Future<Output = Result<ResolvedLinkChain, LinkError>> {
     resolve_link_chain_in(
         base,
         state_current,
         remainder_path,
         BranchId::default(),
         Some(tracker),
+        &[],
     )
-    .await
 }
 
 async fn resolve_link_chain_in(
@@ -2554,10 +2581,11 @@ async fn resolve_link_chain_in(
     mut remainder_path: RelativePath,
     parent_branch: BranchId,
     tracker: Option<&LinkTracker>,
+    ancestors: &[RepositoryId],
 ) -> Result<ResolvedLinkChain, LinkError> {
     let mut levels: Vec<LinkChainLevel> = Vec::new();
-    let mut seen: std::collections::HashSet<RepositoryId> = std::collections::HashSet::new();
-    seen.insert(base.repository.id);
+    let crossed_before = ancestors.len().saturating_sub(1);
+    let mut seen: Option<std::collections::HashSet<RepositoryId>> = None;
 
     let mut cur_repository = base.repository;
     let mut cur_state = base.state;
@@ -2568,7 +2596,10 @@ async fn resolve_link_chain_in(
     let mut mount_path = base.path.into_buf();
     let mut below_mount = RelativePathBuf::new();
 
-    while !remainder_path.is_empty() {
+    let resolved = loop {
+        if remainder_path.is_empty() {
+            break Some(cur_node);
+        }
         let name = remainder_path.pop_root();
         if is_reserved_node_name(name) {
             return Err(InvalidPath {
@@ -2582,20 +2613,24 @@ async fn resolve_link_chain_in(
         // A segment that does not resolve is the boundary of what exists: the
         // current level is innermost and the rest is the target to create. This
         // is the `link add` case, whose target does not exist yet.
-        if let Ok(node_id) = cur_state
+        match cur_state
             .find_subnode(cur_repository.clone(), cur_node, name_hash)
             .await
         {
-            cur_node = node_id;
-        } else {
-            while !remainder_path.is_empty() {
-                below_mount.push(remainder_path.pop_root());
+            Ok(node_id) => cur_node = node_id,
+            Err(error) if error.is_node_not_found() => {
+                while !remainder_path.is_empty() {
+                    below_mount.push(remainder_path.pop_root());
+                }
+                break None;
             }
-            break;
+            Err(error) => {
+                return Err(error).forward::<LinkError>("Failed to look up a name of the path");
+            }
         }
 
         if remainder_path.is_empty() {
-            break;
+            break Some(cur_node);
         }
 
         let node = cur_state
@@ -2609,10 +2644,18 @@ async fn resolve_link_chain_in(
 
             // Match the read-side bound (`link_depth < MAX_LINK_DEPTH`): allow
             // up to MAX_LINK_DEPTH crossed links before rejecting the next.
-            if levels.len() >= state::MAX_LINK_DEPTH {
+            if crossed_before + levels.len() >= state::MAX_LINK_DEPTH {
                 return Err(LinkError::internal("Maximum link nesting depth exceeded"));
             }
-            if !seen.insert(child_repository_id) {
+            if !seen
+                .get_or_insert_with(|| {
+                    let mut seen: std::collections::HashSet<RepositoryId> =
+                        ancestors.iter().copied().collect();
+                    seen.insert(cur_repository.id);
+                    seen
+                })
+                .insert(child_repository_id)
+            {
                 return Err(LinkError::internal("Cyclic link nesting detected"));
             }
 
@@ -2659,7 +2702,9 @@ async fn resolve_link_chain_in(
                 stored_branch: link_reference.branch_to_store(resolved_branch, cur_branch),
                 old_signature,
                 mount: mount_path.clone().freeze(),
+                child_node: link.node,
                 current_child: child_current_state.clone(),
+                auto_follows: link_reference.auto_follows(),
             });
 
             cur_repository = child_repository;
@@ -2670,7 +2715,7 @@ async fn resolve_link_chain_in(
             base_node = link.node;
             below_mount.clear();
         }
-    }
+    };
 
     Ok(ResolvedLinkChain {
         levels,
@@ -2682,6 +2727,7 @@ async fn resolve_link_chain_in(
         },
         innermost_current_state: cur_current_state,
         remainder_path: below_mount,
+        node: resolved,
     })
 }
 

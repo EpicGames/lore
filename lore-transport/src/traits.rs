@@ -8,15 +8,19 @@ use std::sync::Weak;
 use async_trait::async_trait;
 use bytes::Bytes;
 use lore_base::types::*;
+use lore_proto::lore::lock::v1;
 
 use crate::auth::AuthEndpoint;
 use crate::connection::Connection;
 use crate::connection::SuppliedCredentials;
 use crate::error::BranchCreateError;
 use crate::error::BranchPushError;
+use crate::error::CausalLockError;
 use crate::error::ProtocolError;
 use crate::error::RepositoryRenameError;
 use crate::error::ScopeRequestError;
+use crate::grpc::causal_lock_client::AcquireFailure;
+use crate::grpc::causal_lock_client::AcquireStream;
 use crate::quic::client::CongestionAlgorithm;
 use crate::types::*;
 
@@ -518,6 +522,64 @@ pub trait Lock: Send + Sync {
 
     /// Remove the lock over the resource(s)
     async fn unlock(&self, resources: &[LockResource]) -> Result<Vec<LockResource>, ProtocolError>;
+
+    /// Open an acquisition of the causal lock service with `open`, on the repository this client
+    /// serves.
+    async fn acquire(&self, open: v1::Open) -> Result<AcquireStream, AcquireFailure>;
+
+    /// Renew the leases of the causal locks `branch` holds on `file_ids` for the caller.
+    async fn renew(
+        &self,
+        branch: BranchId,
+        file_ids: &[Context],
+    ) -> Result<Vec<v1::RenewResponse>, CausalLockError>;
+
+    /// Release the causal locks `branch` holds on the files of `entries`, adding the answer for
+    /// each entry to `answered` as it arrives, so `answered` holds every answer that arrived
+    /// whether the call fails or is dropped. After a dropped connection, only the entries the
+    /// call's own answers in `answered` don't answer are sent again; answers `answered` held before
+    /// the call, or that another call in flight adds to it, count for none. Each file is sent once,
+    /// with its first entry, whatever `entries` repeats, as [`Self::force_release`] sends each id:
+    /// entries in strictly ascending order of file id are sent as they are, and any others are
+    /// sorted into a copy without repeats, one allocation and a sort per call.
+    async fn release(
+        &self,
+        branch: BranchId,
+        entries: &[v1::Entry],
+        answered: &std::sync::Mutex<Vec<v1::ReleaseResponse>>,
+    ) -> Result<(), CausalLockError>;
+
+    /// The causal lock on each file `files` names, one answer for each.
+    async fn causal_status(
+        &self,
+        files: &[v1::StatusRequest],
+    ) -> Result<Vec<v1::StatusResponse>, CausalLockError>;
+
+    /// The causal locks `request` selects.
+    async fn causal_query(
+        &self,
+        request: &v1::QueryRequest,
+    ) -> Result<Vec<v1::QueryResponse>, CausalLockError>;
+
+    /// Release the causal locks `request` names, those on its file ids held on its branch and for
+    /// its owner where it names them, adding to `released` the file ids of each answer as it
+    /// arrives, also for an attempt that fails, is dropped or is made again after a reconnect. The
+    /// server removes a lock before it answers, so a file whose answer didn't arrive isn't in
+    /// `released`. An attempt made again sends only the file ids its own call has no answer for,
+    /// whatever another call adds to `released`: a lock taken on a file after its answer arrived
+    /// stays held, and one taken on a file whose answer didn't arrive is released and answered.
+    /// Many file ids are sent in several requests of a bounded size, one after another, each with
+    /// the request's branch and owner, so that one server stream is open at a time and each retry
+    /// checks only its own part's answers, and a request naming an owner and no file ids in one.
+    /// Each file id is sent once, whatever `request` repeats, since the server releases each id it
+    /// is sent with a write of its own and would remove a lock taken on the file in between: ids in
+    /// strictly ascending byte order are sent as they are, at one comparison per id; any others are
+    /// sorted into a copy without repeats, one allocation and a sort per call.
+    async fn force_release(
+        &self,
+        request: &v1::ForceReleaseRequest,
+        released: &std::sync::Mutex<Vec<Bytes>>,
+    ) -> Result<(), CausalLockError>;
 }
 
 /// Environment protocol

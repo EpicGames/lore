@@ -1254,10 +1254,15 @@ async fn merge_start_link(
         repository, state, ..
     } = root.clone();
 
-    let chain =
-        link::resolve_link_chain(root, state_current, link_path_rel.clone(), current_branch)
-            .await
-            .forward_with::<MergeError, _>(|| format!("resolving the links holding {link_path}"))?;
+    let chain = link::resolve_link_chain(
+        root,
+        state_current,
+        link_path_rel.clone(),
+        current_branch,
+        &[],
+    )
+    .await
+    .forward_with::<MergeError, _>(|| format!("resolving the links holding {link_path}"))?;
     refuse_chain_through_shared_mounts(&chain, &link_path_rel).await?;
     let HeldLink {
         link_path: holder_path,
@@ -8353,6 +8358,7 @@ async fn resolve_link_abort(
         state_current.clone(),
         link_path.clone(),
         current_branch,
+        &[],
     )
     .await
     .forward_with::<MergeError, _>(|| format!("resolving the links holding {link_path}"))?;

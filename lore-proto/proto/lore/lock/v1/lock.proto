@@ -56,7 +56,7 @@ service CausalLockService {
   // `INVALID_ARGUMENT`, a reason of `ERROR_REASON_MISSING_REQUIRED_FIELD` and
   // an `ErrorInfo` field of `branch`. A later request that names a branch
   // other than the first request's ends the stream with `INVALID_ARGUMENT` and
-  // no reason.
+  // no reason. A client may repeat a stream whole.
   rpc Renew(stream RenewRequest) returns (stream RenewResponse);
   // Release locks a branch holds, for one branch per stream. Answers one
   // `ReleaseResponse` for each entry of each request, as the server releases
@@ -67,12 +67,11 @@ service CausalLockService {
   // so the release may have applied; a resend of an entry whose lock is gone
   // answers `released` false, the state the client asked for. A release whose
   // answer the store lost may send no `resource_unlocked`, as at any server
-  // failure. `Renew` and `ForceRelease` are safe to repeat whole. A stream
-  // whose first request leaves `ReleaseRequest.branch` empty fails with
-  // `INVALID_ARGUMENT`, a reason of `ERROR_REASON_MISSING_REQUIRED_FIELD` and
-  // an `ErrorInfo` field of `branch`. A later request that names a branch
-  // other than the first request's ends the stream with `INVALID_ARGUMENT` and
-  // no reason.
+  // failure. A stream whose first request leaves `ReleaseRequest.branch` empty
+  // fails with `INVALID_ARGUMENT`, a reason of
+  // `ERROR_REASON_MISSING_REQUIRED_FIELD` and an `ErrorInfo` field of
+  // `branch`. A later request that names a branch other than the first
+  // request's ends the stream with `INVALID_ARGUMENT` and no reason.
   rpc Release(stream ReleaseRequest) returns (stream ReleaseResponse);
   // Report the lock on each file, in one scope per stream. Answers one
   // `StatusResponse` for each file id of each request. A stream whose first
@@ -95,7 +94,9 @@ service CausalLockService {
   // a release and its resend found no lock, so the release may have applied,
   // the stream ends with `UNAVAILABLE` and that lock in no answer; a client
   // repeats the request, which releases what is held there then, and such a
-  // release may send no `resource_unlocked`.
+  // release may send no `resource_unlocked`. An answered file is final: a
+  // client that repeats a request naming files sends only the files it got no
+  // answer for. A request naming an owner selects that user's locks again.
   rpc ForceRelease(ForceReleaseRequest) returns (stream ForceReleaseResponse);
 }
 

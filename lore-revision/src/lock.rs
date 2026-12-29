@@ -16,6 +16,7 @@ use crate::lore::Hash;
 use crate::lore::RepositoryId;
 
 pub mod causal;
+pub mod causal_client;
 pub mod enforcement;
 pub mod file;
 pub mod util;
