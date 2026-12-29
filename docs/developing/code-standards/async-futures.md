@@ -259,7 +259,7 @@ check goes only where the statement holds.
 
 ## 10. Measurement and tests
 
-- Measure every change to async code against its base with `scripts/type-sizes.py`, and report the changed sizes in the commit message. Build the base and the change in the same working tree. `build` recompiles every workspace crate on `dev` and records each future's states, `compare` lists the futures whose size changed, and `show` prints what each state of a future holds.
+- Measure every change to async code against its base with `scripts/type-sizes.py`, and report the changed sizes in the commit message. Build the base and the change in the same working tree. `build` builds every workspace crate on `dev` and records each future's states. It compiles only the crates a change reaches; `rebuild` compiles them all. `compare` lists the futures whose size changed, and `show` prints what each state of a future holds.
 
   ```sh
   python3 scripts/type-sizes.py build base     # on the base revision
@@ -268,7 +268,7 @@ check goes only where the statement holds.
   python3 scripts/type-sizes.py show change '<regex>'
   ```
 
-- For a change that adds or removes a box, count the allocations of each affected command against the base with `scripts/allocations/compare.py`, and report them in the commit message. The script runs on Linux. Each `build` leaves its binary in `target/type-sizes/<label>-lore`. `--cwd` names the repository to run in, and `--setup` restores it before each run of a command that changes it.
+- For a change that adds or removes a box, count the allocations of each affected command against the base with `scripts/allocations/compare.py`, and report them in the commit message. The script runs on Linux. Each `build` that makes the `lore` binary leaves it in `target/type-sizes/<label>-lore`. `--cwd` names the repository to run in, and `--setup` restores it before each run of a command that changes it.
 
   ```sh
   python3 scripts/allocations/compare.py target/type-sizes/base-lore target/type-sizes/change-lore \
