@@ -97,6 +97,9 @@
 //!   below 16 per binary (or the limit itself, where lower), so the binaries running at once can
 //!   together pass it; unset, empty or zero, which Lore reads as no limit, the binaries get none,
 //!   as under `cargo test`.
+//! - `LORE_TEST_LAUNCHER_TIMES_DIR`: the directory of the times the target directories share, and
+//!   `CI`: set, they share none, unless `LORE_TEST_LAUNCHER_TIMES_DIR` names one
+//!   ([`files::shared_times_root`]).
 //! - `LORE_CRATE_FLAGS_ROOT`: set, as `scripts/lore-crate-flags/cargo.py` sets it, the summary's
 //!   commands that run a failed test again run it through that script
 //!   ([`target::unit_command`]).
@@ -123,9 +126,24 @@
 //! output that did not go through libtest's capture split one, or that ran with `--nocapture`,
 //! `--no-capture`, `--show-output` or `RUST_TEST_NOCAPTURE` other than `0`, whose tests' own lines
 //! may read as result lines, keeps its last run profile, its cap aged by the run where it listed
-//! the profile's number of tests. The records of a run, the list of the test binaries cargo built
-//! and the standard error of each binary's listing go to a directory of its own in the system's
-//! temporary directory, which the launcher removes at the end.
+//! the profile's number of tests.
+//!
+//! The target directories share a copy of the times, so that the first run in a new one is
+//! scheduled as a later run is: `durations.tsv` and `profile.tsv` in `<root>/<triple>/<profile>/`,
+//! with the target the run builds for, the host's where none is named, and the profile's directory.
+//! The root is `lore-test-launcher` in the user's cache directory, unless
+//! `LORE_TEST_LAUNCHER_TIMES_DIR` names another ([`files::shared_times_root`]). A run takes a
+//! binary's wall time and its run profile each from its target directory's files, else from the
+//! copy, and writes to the copy what it measured of the binaries it ran, so the copy holds each
+//! binary's last measurement in any target directory of any working tree. The wall time of a binary
+//! that ended before its final summary line isn't one. A copy that is missing or can't be read gives
+//! no times, one that can't be written is reported, and neither fails the run. A run in CI, where
+//! `CI` is set, has no copy unless `LORE_TEST_LAUNCHER_TIMES_DIR` names its root: the job restores
+//! the times into the target directory.
+//!
+//! The records of a run, the list of the test binaries cargo built and the standard error of each
+//! binary's listing go to a directory of its own in the system's temporary directory, which the
+//! launcher removes at the end.
 //!
 //! # Platforms
 //!

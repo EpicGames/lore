@@ -33,6 +33,7 @@ use crate::cargo;
 use crate::cargo::Message;
 use crate::files;
 use crate::files::ReportRow;
+use crate::files::Times;
 use crate::libtest;
 use crate::libtest::Counts;
 use crate::libtest::OUTPUT_READ_PER_WAKE;
@@ -212,6 +213,15 @@ fn launch(forwarded: &[OsString]) -> Result<ExitCode, String> {
     }
     let config = Config::from_env(cargo_args, libtest_args)?;
     let files_dir = files_dir(&cargo, cargo_args, &triples)?;
+    let triples = if triples.is_empty() {
+        vec![host_triple()?]
+    } else {
+        triples
+    };
+    let shared_times_dir = files::shared_times_root(|name| std::env::var_os(name)).map(|root| {
+        root.join(&triples[0])
+            .join(args::profile_dir_name(cargo_args))
+    });
     let mut test_command = cargo_command(&cargo);
     test_command.arg("test");
     // Kept after `test`: given both before and after the subcommand, cargo keeps only the values
@@ -225,7 +235,8 @@ fn launch(forwarded: &[OsString]) -> Result<ExitCode, String> {
     }
     test_command.args(forwarded);
     let spool = create_spool()?;
-    let result = Launcher::new(config, spool.clone(), files_dir, started).run(test_command);
+    let result = Launcher::new(config, spool.clone(), files_dir, shared_times_dir, started)
+        .run(test_command);
     let _ = fs::remove_dir_all(&spool);
     result
 }
@@ -294,7 +305,7 @@ fn builds_for_another_target(triples: &[String]) -> Result<bool, String> {
 }
 
 /// The `--config` values that make cargo run the test binaries of each target it builds for,
-/// `triples` or the host's, through this executable.
+/// `triples`, through this executable.
 fn runner_configs(triples: &[String]) -> Result<Vec<String>, String> {
     let launcher = std::env::current_exe()
         .map_err(|err| format!("cannot find the launcher's own path: {err}"))?;
@@ -304,13 +315,6 @@ fn runner_configs(triples: &[String]) -> Result<Vec<String>, String> {
             launcher.display()
         )
     })?;
-    let host;
-    let triples = if triples.is_empty() {
-        host = [host_triple()?];
-        &host[..]
-    } else {
-        triples
-    };
     Ok(triples
         .iter()
         .map(|triple| args::runner_config(triple, launcher, RECORD_COMMAND))
@@ -503,10 +507,13 @@ struct Launcher {
     /// The lock on `files_dir`, taken with the first record and held until the run's files are
     /// written ([`lock_files_dir`]).
     files_lock: Option<File>,
-    previous_durations: BTreeMap<String, f64>,
-    /// Each binary's run profile: the times of its last run of every test that measured them,
-    /// with its cap as the runs since aged it.
-    previous_run_profiles: BTreeMap<String, RunProfile>,
+    /// The directory of the copy of the times this run shares with those in other target
+    /// directories, for its target and profile ([`files::shared_times_root`]).
+    shared_times_dir: Option<PathBuf>,
+    /// What the runs before measured of each binary: its wall time, and its run profile, the times
+    /// of its last run of every test that measured them, with its cap as the runs since aged it.
+    /// From the files in `files_dir`, else, for a binary they don't hold, from the shared copy.
+    previous: Times,
     /// What the waiting binaries want, in start order, and what every binary that has not
     /// finished wants, refilled by each scheduling pass ([`Launcher::collect_wants`]).
     waiting_wants: Vec<Want>,
@@ -515,7 +522,13 @@ struct Launcher {
 }
 
 impl Launcher {
-    fn new(config: Config, spool: PathBuf, files_dir: PathBuf, started: Instant) -> Launcher {
+    fn new(
+        config: Config,
+        spool: PathBuf,
+        files_dir: PathBuf,
+        shared_times_dir: Option<PathBuf>,
+        started: Instant,
+    ) -> Launcher {
         Launcher {
             config,
             spool,
@@ -535,8 +548,8 @@ impl Launcher {
             build: None,
             files_dir,
             files_lock: None,
-            previous_durations: BTreeMap::new(),
-            previous_run_profiles: BTreeMap::new(),
+            shared_times_dir,
+            previous: Times::default(),
             waiting_wants: Vec::new(),
             unfinished: Vec::new(),
             events: mpsc::channel(),
@@ -691,7 +704,8 @@ impl Launcher {
     }
 
     /// Locks the launcher's directory for the run, empties its output directory and reads the
-    /// previous run's durations and the run profiles.
+    /// previous run's durations and the run profiles, those of a binary it holds none of from the
+    /// copy the target directories share.
     fn prepare_files_dir(&mut self) -> Result<(), String> {
         let files_dir = &self.files_dir;
         let files_lock = lock_files_dir(files_dir)?;
@@ -704,8 +718,11 @@ impl Launcher {
         }
         fs::create_dir_all(&out_dir)
             .map_err(|err| format!("cannot create {}: {err}", out_dir.display()))?;
-        self.previous_durations = files::read_durations(&files_dir.join("durations.tsv"));
-        self.previous_run_profiles = files::read_profiles(&files_dir.join("profile.tsv"));
+        self.previous = self
+            .shared_times_dir
+            .as_deref()
+            .map_or_default(Times::read)
+            .updated_with(Times::read(files_dir));
         self.files_lock = Some(files_lock);
         Ok(())
     }
@@ -750,7 +767,7 @@ impl Launcher {
         let priority = |index: usize| {
             let binary = &self.binaries[index];
             Priority {
-                previous_seconds: self.previous_durations.get(&binary.key).copied(),
+                previous_seconds: self.previous.durations.get(&binary.key).copied(),
                 tests: binary.tests.unwrap_or(1),
             }
         };
@@ -801,7 +818,7 @@ impl Launcher {
         self.waiting_wants.extend(
             self.waiting
                 .iter()
-                .map(|&index| self.binaries[index].want(&self.previous_run_profiles)),
+                .map(|&index| self.binaries[index].want(&self.previous.profiles)),
         );
         self.unfinished.clear();
         self.unfinished.extend_from_slice(&self.waiting_wants);
@@ -809,7 +826,7 @@ impl Launcher {
             self.binaries
                 .iter()
                 .filter_map(|binary| match &binary.state {
-                    State::Running(_) => Some(binary.want(&self.previous_run_profiles)),
+                    State::Running(_) => Some(binary.want(&self.previous.profiles)),
                     _ => None,
                 }),
         );
@@ -1120,31 +1137,42 @@ impl Launcher {
             .collect()
     }
 
-    /// Writes the durations, the run profiles and the report of the run. A file that cannot be
-    /// written is reported and does not fail the run.
+    /// Writes the durations, the run profiles and the report of the run, and adds to the copy of the
+    /// times the target directories share what the run measured: the wall time of a binary that
+    /// passed or printed its final summary line, and a run profile with times of this run. A file
+    /// that cannot be written is reported and does not fail the run. Of two runs that end at once,
+    /// one may drop from the copy what the other measured.
     fn write_files(&self) {
         if self.files_lock.is_none() {
             return;
         }
         let files_dir = &self.files_dir;
-        let mut measured = Vec::new();
-        let mut profiles = Vec::new();
+        let mut own = Times::default();
+        let mut shared = Times::default();
         let mut rows = Vec::new();
         for binary in &self.binaries {
             let exe = binary.record.exe.display().to_string();
             let row = match &binary.state {
                 State::Finished(finished) => {
                     if finished.status.is_ok() && binary.runs_every_test {
-                        measured.push((binary.key.clone(), finished.seconds));
+                        own.durations.insert(binary.key.clone(), finished.seconds);
+                        if finished.passed() || finished.outcome.counts.is_some() {
+                            shared
+                                .durations
+                                .insert(binary.key.clone(), finished.seconds);
+                        }
                         let profile = RunProfile::next(
-                            self.previous_run_profiles.get(&binary.key),
+                            self.previous.profiles.get(&binary.key),
                             binary.tests,
                             finished.threads,
                             finished.seconds,
                             finished.times,
                         );
                         if let Some(profile) = profile {
-                            profiles.push((binary.key.clone(), profile));
+                            if finished.times.is_some() {
+                                shared.profiles.insert(binary.key.clone(), profile);
+                            }
+                            own.profiles.insert(binary.key.clone(), profile);
                         }
                     }
                     ReportRow {
@@ -1175,23 +1203,21 @@ impl Launcher {
             };
             rows.push(row);
         }
-        let durations = files::merge_measured(self.previous_durations.clone(), &measured);
-        let profiles = files::merge_measured(self.previous_run_profiles.clone(), &profiles);
-        let writes = [
-            (
-                files_dir.join("durations.tsv"),
-                files::format_durations(&durations),
-            ),
-            (
-                files_dir.join("profile.tsv"),
-                files::format_profiles(&profiles),
-            ),
-            (files_dir.join("report.tsv"), files::format_report(&rows)),
-        ];
-        for (path, contents) in writes {
-            if let Err(err) = files::write_replacing(&path, &contents) {
-                eprintln!("lore-test-launcher: cannot write {}: {err}", path.display());
+        Times::read(files_dir).updated_with(own).write(files_dir);
+        files::write_or_report(&files_dir.join("report.tsv"), &files::format_report(&rows));
+        if let Some(shared_times_dir) = &self.shared_times_dir
+            && !shared.durations.is_empty()
+        {
+            if let Err(err) = fs::create_dir_all(shared_times_dir) {
+                eprintln!(
+                    "lore-test-launcher: cannot create {}: {err}",
+                    shared_times_dir.display()
+                );
+                return;
             }
+            Times::read(shared_times_dir)
+                .updated_with(shared)
+                .write(shared_times_dir);
         }
     }
 }

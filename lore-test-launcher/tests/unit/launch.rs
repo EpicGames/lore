@@ -13,6 +13,9 @@ use std::time::Duration;
 use std::time::Instant;
 
 use lore_base::test_util::TempDir;
+use lore_test_launcher::files::TIMES_DIR_VAR;
+use lore_test_launcher::files::Times;
+use lore_test_launcher::files::format_profiles;
 
 const MANIFEST: &str = r#"[package]
 name = "launched"
@@ -164,8 +167,9 @@ fn package() -> (TempDir, PathBuf) {
 }
 
 /// The command that runs `program` with `args` in the scratch package, building into `target`
-/// alone, build directory included, and without the build settings of the environment the tests
-/// run in, such as a target, a rustc wrapper or flags.
+/// alone, build directory included, sharing its times in the package's [`shared_times_root`], and
+/// without the build settings of the environment the tests run in, such as a target, a rustc
+/// wrapper or flags.
 fn command(program: &OsStr, args: &[&str], package: &TempDir, target: &Path) -> Command {
     let mut command = Command::new(program);
     for (name, _) in std::env::vars_os() {
@@ -188,8 +192,19 @@ fn command(program: &OsStr, args: &[&str], package: &TempDir, target: &Path) -> 
         .args(args)
         .current_dir(package.path())
         .env("CARGO_TARGET_DIR", target)
-        .env("CARGO_BUILD_BUILD_DIR", target);
+        .env("CARGO_BUILD_BUILD_DIR", target)
+        .env(TIMES_DIR_VAR, shared_times_root(package));
     command
+}
+
+/// The directory of the times the runs in the scratch package share between target directories.
+fn shared_times_root(package: &TempDir) -> PathBuf {
+    package.child("shared-times")
+}
+
+/// The directory of the shared times of runs for the host with the default profile, `dev`.
+fn shared_times_dir(package: &TempDir) -> PathBuf {
+    shared_times_root(package).join(host_triple()).join("debug")
 }
 
 /// How a run in the scratch package ended: its exit code, the number of processes the doc tests
@@ -330,8 +345,12 @@ fn profile_line(target: &Path, key: &str) -> String {
 
 /// Writes `profile` as the run profiles the next run in `target` reads.
 fn write_profiles(target: &Path, profile: &str) {
-    let dir = files_dir(target);
-    std::fs::create_dir_all(&dir).unwrap();
+    write_profiles_in(&files_dir(target), profile);
+}
+
+/// Writes `profile` as the run profiles in the directory `dir`.
+fn write_profiles_in(dir: &Path, profile: &str) {
+    std::fs::create_dir_all(dir).unwrap();
     std::fs::write(dir.join("profile.tsv"), profile).unwrap();
 }
 
@@ -360,6 +379,160 @@ fn a_run_that_selects_tests_shares_by_its_listed_tests() {
     assert_eq!(selected.code, Some(0), "{}", selected.output);
     assert_eq!(report_column(&target, 2)["launched/crashing"], "2");
     assert_eq!(times(&target).1, crashing_profile(0));
+}
+
+/// A run in a target directory without times starts from those the target directories share for its
+/// profile, here one useful thread; a run with another profile doesn't, nor does one whose target
+/// directory has a run profile of its own, here two useful threads.
+#[test]
+fn a_run_without_times_starts_from_the_shared_ones_of_its_profile() {
+    let (package, target) = package_of(LIBRARY, &[("tests/crashing.rs", CRASHING)]);
+    write_profiles_in(&shared_times_dir(&package), &crashing_profile(0));
+    let launcher = OsStr::new(env!("CARGO_BIN_EXE_lore-test-launcher"));
+    let threads = |args: &[&str], processes: &str, profile_dir: &str| {
+        let ran = run_with(
+            launcher,
+            args,
+            &[("LORE_TEST_LAUNCHER_THREADS", "4")],
+            &package,
+            &target,
+            processes,
+        );
+        assert_eq!(ran.code, Some(0), "{}", ran.output);
+        let report = target.join(profile_dir).join("test-launcher/report.tsv");
+        let report = std::fs::read_to_string(report).unwrap();
+        let line = report
+            .lines()
+            .find(|line| line.starts_with("launched/crashing\t"))
+            .unwrap();
+        line.split('\t').nth(2).unwrap().to_owned()
+    };
+    let crashing = ["--test", "crashing"];
+    assert_eq!(threads(&crashing, "shared", "debug"), "1");
+    assert_eq!(times(&target).1, crashing_profile(0));
+
+    let other_profile = ["--test", "crashing", "--profile", "custom"];
+    assert_eq!(threads(&other_profile, "other-profile", "custom"), "2");
+
+    let two_useful_threads = "launched/crashing\t1\t0.500\t0.300\t0.300\t2\t0.000\t2\t0\t0\n";
+    write_profiles(&target, two_useful_threads);
+    assert_eq!(threads(&crashing, "own", "debug"), "2");
+}
+
+/// A run adds what it measured to the shared times, where a binary it didn't run keeps its own,
+/// and writes nothing else there. A run that selects tests measures nothing, and leaves them.
+#[test]
+fn a_run_adds_the_times_it_measured_to_the_shared_ones() {
+    let (package, target) = package();
+    let shared = shared_times_dir(&package);
+    let filtered = launch(&["passes"], &package, &target, "filtered");
+    assert_eq!(filtered.code, Some(0), "{}", filtered.output);
+    assert!(!shared.exists(), "{}", filtered.output);
+
+    write_profiles_in(&shared, &crashing_profile(0));
+    let full = launch(&[], &package, &target, "full");
+    assert_eq!(full.code, Some(101), "{}", full.output);
+    let own = Times::read(&files_dir(&target));
+    let written = Times::read(&shared);
+    assert_eq!(written.durations, own.durations);
+    let keys: Vec<&str> = written.profiles.keys().map(String::as_str).collect();
+    let expected = ["launched/crashing", "launched/failing", "launched/passing"];
+    assert_eq!(keys, expected, "{}", full.output);
+    assert_eq!(std::fs::read_dir(&shared).unwrap().count(), 2);
+    assert!(!own.profiles.contains_key("launched/crashing"));
+}
+
+/// A run adds no run profile that it only kept to the shared times, here one of a binary that
+/// printed to the launcher's own output, and no wall time of a binary that crashed.
+#[test]
+fn a_run_shares_no_kept_profile_and_no_time_of_a_crash() {
+    let (package, target) = package_of(
+        LIBRARY,
+        &[
+            ("tests/crashing.rs", CRASHING),
+            ("tests/passing.rs", PASSING),
+        ],
+    );
+    let shared = shared_times_dir(&package);
+    write_profiles(&target, &crashing_profile(2));
+    write_profiles_in(&shared, &crashing_profile(0));
+    let kept = launch(&["--test", "crashing"], &package, &target, "kept");
+    assert_eq!(kept.code, Some(0), "{}", kept.output);
+    assert_eq!(times(&target).1, crashing_profile(1));
+    let kept = Times::read(&shared);
+    assert_eq!(format_profiles(&kept.profiles), crashing_profile(0));
+    assert!(kept.durations.contains_key("launched/crashing"));
+
+    std::fs::write(
+        shared.join("durations.tsv"),
+        "launched/crashing\t1000.000\n",
+    )
+    .unwrap();
+    let crashed = run_with(
+        OsStr::new(env!("CARGO_BIN_EXE_lore-test-launcher")),
+        &[],
+        &[("LAUNCHED_CRASH", "1")],
+        &package,
+        &target,
+        "crashed",
+    );
+    assert_eq!(crashed.code, Some(101), "{}", crashed.output);
+    let shared = Times::read(&shared);
+    assert_eq!(shared.durations["launched/crashing"], 1000.0);
+    assert!(shared.durations.contains_key("launched/passing"));
+}
+
+/// A run in a target directory without times starts the binary the shared times give the longest
+/// wall time first, here the one with fewer tests, which would start last without them.
+#[test]
+fn a_run_without_times_orders_its_binaries_by_the_shared_ones() {
+    let (package, target) = package_of(
+        LIBRARY,
+        &[
+            ("tests/crashing.rs", CRASHING),
+            ("tests/passing.rs", PASSING),
+        ],
+    );
+    let shared = shared_times_dir(&package);
+    std::fs::create_dir_all(&shared).unwrap();
+    std::fs::write(
+        shared.join("durations.tsv"),
+        "launched/crashing\t1.000\nlaunched/passing\t2.000\n",
+    )
+    .unwrap();
+    let ran = run_with(
+        OsStr::new(env!("CARGO_BIN_EXE_lore-test-launcher")),
+        &[],
+        &[("LORE_TEST_LAUNCHER_THREADS", "1")],
+        &package,
+        &target,
+        "ordered",
+    );
+    assert_eq!(ran.code, Some(0), "{}", ran.output);
+    let results: Vec<&str> = ran
+        .stdout
+        .lines()
+        .filter_map(|line| line.trim_start().strip_prefix("Running launched "))
+        .filter_map(|line| line.split(' ').next())
+        .collect();
+    assert_eq!(results, ["passing", "crashing"], "{}", ran.output);
+}
+
+/// Shared times that can be neither read nor written don't fail a run, whether their files or
+/// their directory are at fault.
+#[test]
+fn a_run_passes_without_usable_shared_times() {
+    let (package, target) = package_of(LIBRARY, &[("tests/passing.rs", PASSING)]);
+    let shared = shared_times_dir(&package);
+    std::fs::create_dir_all(shared.join("durations.tsv")).unwrap();
+    std::fs::write(shared.join("profile.tsv"), b"launched/passing\t\xff\n").unwrap();
+    let files = launch(&["--test", "passing"], &package, &target, "files");
+    assert_eq!(files.code, Some(0), "{}", files.output);
+
+    std::fs::remove_dir_all(shared_times_root(&package)).unwrap();
+    std::fs::write(shared_times_root(&package), b"").unwrap();
+    let directory = launch(&["--test", "passing"], &package, &target, "directory");
+    assert_eq!(directory.code, Some(0), "{}", directory.output);
 }
 
 /// With a budget of one thread, which the doc tests' reserve holds while cargo runs its slow doc
