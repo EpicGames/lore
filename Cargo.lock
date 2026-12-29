@@ -2276,6 +2276,7 @@ dependencies = [
  "reqwest",
  "ring",
  "rs-consul",
+ "rustls",
  "serde_json",
  "smallvec",
  "tokio",

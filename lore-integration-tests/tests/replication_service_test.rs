@@ -5,9 +5,9 @@
 //! The service is mTLS-only, so each test stands up its own server: a CA and a matching
 //! server/client pair are generated per test, written to a tempdir because the server takes cert
 //! *paths*, and the client trusts that CA and no other. Nothing is shared between tests and
-//! nothing is left behind, so the suite needs no external setup to run.
+//! nothing is left behind, so these tests need no external setup to run.
 
-#[cfg(all(test, feature = "grpc_integration_tests"))]
+#[cfg(all(test, feature = "integration_tests"))]
 mod replication_service_tests {
     use std::collections::HashSet;
     use std::error::Error;
@@ -434,15 +434,25 @@ mod replication_service_tests {
             .downcast::<tonic::transport::Error>()
             .expect("expected tonic transport error");
 
-        // Unfortunately there's no good way to verify the error is a specific type of error short
-        // of just formatting it. This is, of course, prone to fail if anything in tonic changes how
-        // errors are formatted.
         assert_eq!(
-            format!("{transport_error:?}"),
-            "tonic::transport::Error(Transport, ConnectError(Custom { kind: InvalidData, error: InvalidCertificate(BadSignature) }))"
+            tls_error(&*transport_error),
+            Some(&rustls::Error::InvalidCertificate(
+                rustls::CertificateError::BadSignature
+            ))
         );
 
         Ok(())
+    }
+
+    /// The TLS error that an `io::Error` in the source chain of `error` holds. The chain itself
+    /// skips it: the `source` of an `io::Error` is the source of the error it holds.
+    fn tls_error<'a>(error: &'a (dyn Error + 'static)) -> Option<&'a rustls::Error> {
+        std::iter::successors(Some(error), |&error| error.source()).find_map(|error| {
+            error
+                .downcast_ref::<std::io::Error>()?
+                .get_ref()?
+                .downcast_ref()
+        })
     }
 
     fn put_request() -> ReplicationPutRequest {
