@@ -3,10 +3,10 @@
 //! The branch and scope races run through every order of their steps, or every one within a bound
 //! on their preemptions. They run hundreds of thousands of orders, so they build only with the
 //! `race-orders` feature, which keeps them out of a plain `cargo test`. Run them by hand, or from a
-//! scheduled job, with:
+//! scheduled job, from the repository's root with:
 //!
 //! ```text
-//! cargo test -p lore-revision --features race-orders --test race_orders
+//! python3 scripts/lore-crate-flags/cargo.py test -p lore-revision --features race-orders --test race_orders
 //! ```
 //!
 //! The unit tests keep the targeted races, which run one chosen order each.
