@@ -168,8 +168,8 @@ There is no command like `git rm --cached` for Lore. So you have to do the same 
 ```bash
 printf "file.dat\n" >> .loreignore
 mv file.dat /tmp/
+lore stage file.dat .loreignore
 lore status --scan
-lore stage --scan .
 lore commit "Remove file.dat"
 lore push
 mv /tmp/file.dat .
