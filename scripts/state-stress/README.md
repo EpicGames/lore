@@ -99,7 +99,8 @@ Useful options:
 - `--minutes` is the time budget per mode.
 - `--seed` replays a campaign's draws of the chaos processes' seeds; the summary records it. A
   chaos run itself doesn't replay: its interleaving is the threads'.
-- `--jobs` is how many chaos processes run at once, by default one per eight cores.
+- `--jobs` is how many chaos processes run at once, by default an eighth of `RUST_TEST_THREADS`, or
+  of the CPUs of the runner's affinity where that isn't set to a positive number, and at least one.
 - `--variant` names the variants chaos runs draw from: `all`, the default, or `plain`, `drop`
   and `fault` joined by commas. A mix that runs none of them is left out.
 - `--stop-on-new` stops a `chaos` campaign at the first violation class not listed in `KNOWN` in

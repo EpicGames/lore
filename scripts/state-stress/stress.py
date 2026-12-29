@@ -68,6 +68,14 @@ def positive(value):
     return number
 
 
+def default_jobs():
+    """An eighth, at least one, of `RUST_TEST_THREADS` where it is a positive number, else of the
+    CPUs of this process's affinity."""
+    threads = os.environ.get("RUST_TEST_THREADS", "")
+    count = int(threads) if threads.isdecimal() else 0
+    return max(1, (count or len(os.sched_getaffinity(0))) // 8)
+
+
 def variants(value):
     """`all`, or variants of the harness joined by commas."""
     unknown = [] if value == "all" else [name for name in value.split(",") if name not in VARIANTS]
@@ -364,7 +372,7 @@ def main():
     parser.add_argument("--results", default=str(REPO / "target" / "state-stress" / "results"))
     parser.add_argument("--binary", default=str(REPO / "target" / "debug" / "examples" / "state_stress"))
     parser.add_argument("--seed", type=int, default=int(time.time()))
-    parser.add_argument("--jobs", type=positive, default=max(1, (os.cpu_count() or 8) // 8),
+    parser.add_argument("--jobs", type=positive, default=default_jobs(),
                         help="chaos processes at once; each runs up to twice the cores' workers")
     parser.add_argument("--chunk", type=positive, default=300, help="seconds per chaos process")
     parser.add_argument("--mix", default="all", help="the mixes chaos runs: all, or names joined by commas")

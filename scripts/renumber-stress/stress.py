@@ -73,6 +73,14 @@ def positive(value):
     return number
 
 
+def default_jobs():
+    """An eighth, at least one, of `RUST_TEST_THREADS` where it is a positive number, else of the
+    CPUs of this process's affinity."""
+    threads = os.environ.get("RUST_TEST_THREADS", "")
+    count = int(threads) if threads.isdecimal() else 0
+    return max(1, (count or len(os.sched_getaffinity(0))) // 8)
+
+
 class Run:
     def __init__(self, args, mode):
         self.args = args
@@ -275,7 +283,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("mode", choices=["build", "self-check", "matrix", "scenarios", "campaign", "all"])
     parser.add_argument("--minutes", type=positive, default=30, help="the campaign's time")
-    parser.add_argument("--jobs", type=positive, default=max(1, (os.cpu_count() or 8) // 8),
+    parser.add_argument("--jobs", type=positive, default=default_jobs(),
                         help="campaign processes at once")
     parser.add_argument("--chunk", type=positive, default=600, help="seconds each campaign process runs")
     parser.add_argument("--seed", type=int, default=random.SystemRandom().getrandbits(63),

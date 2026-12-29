@@ -1318,6 +1318,15 @@ def pytest_configure(config):
     )
 
 
+def pytest_xdist_auto_num_workers():
+    """The workers `-n auto` and `-n logical` start: `RUST_TEST_THREADS` where it is a positive
+    number and `PYTEST_XDIST_AUTO_NUM_WORKERS` isn't set, else xdist's own answer."""
+    threads = os.environ.get("RUST_TEST_THREADS", "")
+    if "PYTEST_XDIST_AUTO_NUM_WORKERS" in os.environ or not threads.isdecimal():
+        return None
+    return int(threads) or None
+
+
 def _xdist_group(item):
     """The xdist group of `item`, its `xdist_group` names joined as xdist joins them, or `None`."""
     names = {

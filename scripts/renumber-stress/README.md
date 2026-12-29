@@ -140,9 +140,10 @@ python3 scripts/renumber-stress/stress.py campaign --minutes 30
 python3 scripts/renumber-stress/stress.py all --minutes 30       # matrix, scenarios and campaign
 ```
 
-Useful options: `--jobs` (campaign processes at once, by default one per eight cores), `--chunk`
-(seconds each campaign process runs), `--seed` (replays a campaign's draws of seeds; the summary
-names it), `--no-renumbering` (passed on to every process, and refused with `build` and
+Useful options: `--jobs` (campaign processes at once, by default an eighth of `RUST_TEST_THREADS`, or
+of the CPUs of the runner's affinity where that isn't set to a positive number, and at least one),
+`--chunk` (seconds each campaign process runs), `--seed` (replays a campaign's draws of seeds; the
+summary names it), `--no-renumbering` (passed on to every process, and refused with `build` and
 `self-check`, which run no cases), `--process-timeout` (seconds a matrix or scenarios process, or a
 campaign process past its chunk, may run: by default 4 hours, and 12 hours for the matrix's merge
 part, which took over five hours on a shared 44-core machine) and `--results`.

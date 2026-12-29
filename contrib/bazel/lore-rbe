@@ -36,7 +36,8 @@
 # $LORE_RBE_STATE/cas-writes.log.
 #
 # LORE_RBE_STATE is where stores, logs, pid files and scratch go (default .rbe-state next to this
-# script). BAZEL is the bazel binary `seed` and `deps-repos` query (default bazel on PATH).
+# script). BAZEL is the bazel binary `seed` and `deps-repos` query (default bazel on PATH). JOBS is
+# how many jobs each cargo command of `build` runs at once (default CARGO_BUILD_JOBS, else 6).
 #
 # `workers` options: --workers, --slots, plus the two that say where the fleet is:
 #   --server URL    the scheduler, e.g. http://build-host:8980
@@ -71,7 +72,7 @@ BAZEL="${BAZEL:-bazel}"
 
 RBE_PORT="${RBE_PORT:-8980}"
 LORE_PORT="${LORE_PORT:-41337}"
-JOBS="${JOBS:-6}"
+JOBS="${JOBS:-${CARGO_BUILD_JOBS:-6}}"
 # The address this stack is reachable at. Loopback keeps a single-machine run private; `up --host`
 # sets it to something routable, which also switches the bind address to 0.0.0.0.
 HOST="${HOST:-127.0.0.1}"
