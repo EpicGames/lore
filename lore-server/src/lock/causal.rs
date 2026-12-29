@@ -31,6 +31,8 @@ use lore_revision::lock::causal::Latest;
 use lore_revision::lock::causal::Lease;
 use lore_revision::lock::causal::LockHolder;
 use lore_revision::lock::causal::Move;
+use lore_revision::lock::causal::REAP_BATCH;
+use lore_revision::lock::causal::ReapSink;
 use lore_revision::lock::causal::Reaped;
 use lore_revision::lock::causal::Released;
 use lore_revision::lock::causal::ReleasedLock;
@@ -40,6 +42,7 @@ use lore_revision::lock::causal::ReservationFailure;
 use lore_revision::lock::causal::Seed;
 use lore_revision::lock::causal::TransactionId;
 use lore_revision::lock::causal::backfill_key;
+use lore_revision::lock::causal::hand_reaped;
 use lore_revision::lock::causal::metrics::CausalLockMetrics;
 use lore_revision::lock::causal::metrics::Operation;
 use lore_revision::lock::causal::transaction::Reserve;
@@ -73,6 +76,8 @@ pub struct LocalCausalLockStore {
     metrics: CausalLockMetrics,
     #[cfg(feature = "test-util")]
     visits: std::sync::atomic::AtomicU64,
+    #[cfg(feature = "test-util")]
+    largest_page: std::sync::atomic::AtomicUsize,
     #[cfg(feature = "test-util")]
     after_held_keys: std::sync::Mutex<Option<test_util::HeldKeysHook>>,
     /// Whether `after_held_keys` holds a hook, read without its lock.
@@ -118,6 +123,7 @@ impl LockHalf {
             repository,
             branch: holder.branch,
             owner: holder.owner,
+            transaction: holder.transaction,
             file,
             node_id: holder.node_id,
             confirmed: holder.confirmed,
@@ -189,6 +195,24 @@ impl ScopeIndex {
         match branch {
             Some(branch) => self.held.get(&branch).map_or(0, HashSet::len),
             None => self.held.values().map(HashSet::len).sum(),
+        }
+    }
+
+    /// Appends to `keys` the keys of the locks every branch holds, in the index's order, past the
+    /// first `skip`, which it counts down by the keys it passes, until `keys` holds `limit`. Passes
+    /// a branch's set by its length, and the keys it skips within a set one by one.
+    fn held_page(&self, skip: &mut usize, keys: &mut Vec<Hash>, limit: usize) {
+        for held in self.held.values() {
+            let room = limit - keys.len();
+            if room == 0 {
+                return;
+            }
+            if *skip >= held.len() {
+                *skip -= held.len();
+                continue;
+            }
+            keys.extend(held.iter().skip(*skip).take(room));
+            *skip = 0;
         }
     }
 
@@ -274,6 +298,8 @@ impl LocalCausalLockStore {
             #[cfg(feature = "test-util")]
             visits: std::sync::atomic::AtomicU64::new(0),
             #[cfg(feature = "test-util")]
+            largest_page: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(feature = "test-util")]
             after_held_keys: std::sync::Mutex::new(None),
             #[cfg(feature = "test-util")]
             after_held_keys_armed: std::sync::atomic::AtomicBool::new(false),
@@ -358,6 +384,29 @@ impl LocalCausalLockStore {
         let mut keys = Vec::with_capacity(scope.held_count(branch));
         scope.held_keys(branch, &mut keys);
         keys
+    }
+
+    /// Appends to `keys`, which the caller empties, at most [`REAP_BATCH`] keys of `repository`
+    /// whose lock, expired or not, the index lists, in the index's order past the first `passed`
+    /// of them, copied out of the index so that its lock is released before any item is read. It
+    /// copies only the page's keys, and its time under the index's lock grows with the keys it
+    /// passes to reach them: a whole reap of n keys one branch holds walks past about
+    /// n² / (2 × [`REAP_BATCH`]) of them in total, fewer where they spread over branches, whose
+    /// sets it passes whole, in passes none longer than one full copy.
+    fn held_page(&self, repository: RepositoryId, passed: usize, keys: &mut Vec<Hash>) {
+        let Some(index) = self.index.get(&repository) else {
+            return;
+        };
+        let mut skip = passed;
+        for scope in index.scopes.values() {
+            if keys.len() == REAP_BATCH {
+                break;
+            }
+            scope.held_page(&mut skip, keys, REAP_BATCH);
+        }
+        #[cfg(feature = "test-util")]
+        self.largest_page
+            .fetch_max(keys.len(), std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Applies `change` to the row under `key`, where one exists, keeps the index to what the
@@ -953,32 +1002,69 @@ impl LocalCausalLockStore {
             .timed(Operation::Count, async move { Ok(self.items.len() as u64) })
     }
 
-    /// [`CausalLockStore::reap`], synchronously: reads each lock the index lists for each of
-    /// `repositories`, and releases each expired one under its item's lock. A reap in memory
-    /// can't fail.
-    pub fn reap(&self, repositories: &[RepositoryId]) -> Reaped {
+    /// [`Self::reap_into`] of every repository the index lists a key of, which include every
+    /// repository whose locks the store holds, so a sweep of it needs no listing of the server's
+    /// repositories. Allocates the list of those repositories.
+    pub async fn reap_indexed_into(&self, reaped: &mut Reaped, sink: &mut dyn ReapSink) {
+        let repositories: Vec<RepositoryId> = self.index.iter().map(|entry| *entry.key()).collect();
+        self.reap_into(&repositories, reaped, sink).await;
+    }
+
+    /// [`CausalLockStore::reap_into`]: reads each lock the index lists for each of `repositories`,
+    /// a page of at most [`REAP_BATCH`] keys copied out of the index at a time
+    /// ([`Self::held_page`]), releases each expired one under its item's lock, and hands the locks
+    /// released in a page to `sink` before it copies the next, which goes on past the keys the page
+    /// left listed. A write that reorders or removes listed keys between two pages can make the
+    /// reap pass over a key, which the next reap reads, or read a key again, which releases nothing
+    /// more. Each page costs what [`Self::held_page`] says. The reap yields to the runtime after
+    /// each page, the last of each repository included, holding no lock of the index, so that its
+    /// worker runs other tasks during a reap of many pages or many repositories. Holds one buffer
+    /// of [`REAP_BATCH`] keys per call. A reap in memory can't fail.
+    pub async fn reap_into(
+        &self,
+        repositories: &[RepositoryId],
+        reaped: &mut Reaped,
+        sink: &mut dyn ReapSink,
+    ) {
         let started = Instant::now();
+        let mut in_sink = Duration::ZERO;
         let now = self.clock.now();
-        let mut reaped = Reaped::default();
+        let mut keys = Vec::with_capacity(REAP_BATCH);
         for repository in repositories {
-            let keys = self.held_keys(*repository, HeldRange::Repository);
-            self.visited(keys.len());
-            for key in keys {
-                self.change_row(key, |row| {
-                    let Some(lock) = row.lock.take_if(|lock| lock.holder.expires_at < now) else {
-                        return;
-                    };
-                    if lock.holder.confirmed {
-                        reaped.expired += 1;
-                    } else {
-                        reaped.abandoned += 1;
-                    }
-                    reaped.released.push((*lock).released(row.repository));
-                });
+            let mut passed = 0;
+            loop {
+                keys.clear();
+                self.held_page(*repository, passed, &mut keys);
+                self.visited(keys.len());
+                let released = reaped.released.len();
+                self.reap_keys(&keys, now, reaped);
+                passed += keys.len() - (reaped.released.len() - released);
+                in_sink += hand_reaped(&self.metrics, &mut reaped.released, sink, now).await;
+                tokio::task::yield_now().await;
+                if keys.len() < REAP_BATCH {
+                    break;
+                }
             }
         }
-        self.metrics.record_reap(started, &reaped);
-        reaped
+        self.metrics.record_reap(started, in_sink, reaped);
+    }
+
+    /// Releases each lock of `keys` whose expiry is earlier than `now`, under its item's lock,
+    /// counting it in `reaped` and adding it to [`Reaped::released`].
+    fn reap_keys(&self, keys: &[Hash], now: u64, reaped: &mut Reaped) {
+        for &key in keys {
+            self.change_row(key, |row| {
+                let Some(lock) = row.lock.take_if(|lock| lock.holder.expires_at < now) else {
+                    return;
+                };
+                if lock.holder.confirmed {
+                    reaped.expired += 1;
+                } else {
+                    reaped.abandoned += 1;
+                }
+                reaped.released.push((*lock).released(row.repository));
+            });
+        }
     }
 }
 
@@ -1148,8 +1234,13 @@ impl CausalLockStore for LocalCausalLockStore {
         LocalCausalLockStore::count(self).await
     }
 
-    async fn reap(&self, repositories: &[RepositoryId]) -> Reaped {
-        LocalCausalLockStore::reap(self, repositories)
+    async fn reap_into(
+        &self,
+        repositories: &[RepositoryId],
+        reaped: &mut Reaped,
+        sink: &mut dyn ReapSink,
+    ) {
+        LocalCausalLockStore::reap_into(self, repositories, reaped, sink).await;
     }
 }
 
@@ -1398,14 +1489,16 @@ impl CausalStore {
         }
     }
 
-    /// [`CausalLockStore::reap`].
-    pub fn reap<'a>(
+    /// [`CausalLockStore::reap_into`].
+    pub fn reap_into<'a>(
         &'a self,
         repositories: &'a [RepositoryId],
-    ) -> impl Future<Output = Reaped> + Send + 'a {
+        reaped: &'a mut Reaped,
+        sink: &'a mut dyn ReapSink,
+    ) -> impl Future<Output = ()> + Send + 'a {
         match self {
-            Self::Local(store) => Either::Left(async move { store.reap(repositories) }),
-            Self::Plugin(store) => Either::Right(store.reap(repositories)),
+            Self::Local(store) => Either::Left(store.reap_into(repositories, reaped, sink)),
+            Self::Plugin(store) => Either::Right(store.reap_into(repositories, reaped, sink)),
         }
     }
 }
@@ -1468,6 +1561,11 @@ pub mod test_util {
         /// How many keys the store's listings and reaps have read since it was made.
         pub fn visits(&self) -> u64 {
             self.visits.load(std::sync::atomic::Ordering::Relaxed)
+        }
+
+        /// The most keys one page of a reap has copied out of the index since the store was made.
+        pub fn largest_reap_page(&self) -> usize {
+            self.largest_page.load(std::sync::atomic::Ordering::Relaxed)
         }
 
         /// Runs `hook` on the store once, in the next listing of locks, after the listing has

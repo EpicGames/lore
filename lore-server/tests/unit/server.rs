@@ -809,3 +809,38 @@ mod stream_held_limits {
         );
     }
 }
+
+/// Which causal lock store the server's mutable store lets its reaper reap.
+mod reapable_stores {
+    use std::sync::Arc;
+
+    use lore_revision::lock::causal::Clock;
+    use lore_revision::lock::causal::Lease;
+    use lore_revision::lock::causal::metrics::CausalLockInstrumentProvider;
+    use lore_revision::lock::causal::metrics::CausalLockMetrics;
+    use lore_server::lock::causal::CausalStore;
+    use lore_server::lock::causal::LocalCausalLockStore;
+    use lore_server::server::check_reapable;
+
+    fn local() -> Arc<LocalCausalLockStore> {
+        Arc::new(LocalCausalLockStore::new(
+            Lease::default(),
+            Clock::system(),
+            CausalLockMetrics::new(&CausalLockInstrumentProvider),
+        ))
+    }
+
+    /// A plugin's causal lock store beside a `remote` mutable store, which can't list the
+    /// repositories its reaper reaps, refuses to start; beside any other mutable store, and the
+    /// in-memory store beside any, start.
+    #[test]
+    fn a_plugin_store_beside_a_remote_mutable_store_is_refused() {
+        let plugin = CausalStore::Plugin(local());
+        check_reapable(&plugin, "remote").expect_err("the pairing is refused");
+        for mode in ["local", "aws"] {
+            check_reapable(&plugin, mode).expect("a mutable store that lists repositories");
+        }
+        check_reapable(&CausalStore::Local(local()), "remote")
+            .expect("the in-memory store reaps what its index lists");
+    }
+}

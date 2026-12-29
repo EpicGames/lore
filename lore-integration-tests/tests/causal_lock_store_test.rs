@@ -13,10 +13,12 @@ mod causal_lock_store_tests {
     use std::time::Duration;
 
     use async_trait::async_trait;
+    use futures::StreamExt;
     use lore_aws::aws::item::AttributeValue;
     use lore_aws::aws::item::ByteStr;
     use lore_aws::aws::item::Item;
     use lore_aws::dynamodb::DynamoDb;
+    use lore_aws::store::causal_lock_store::COUNT_REFRESH_MS;
     use lore_aws::store::causal_lock_store::DynamoDbCausalLockStore;
     use lore_aws::store::causal_lock_store::HELD_SK;
     use lore_aws::store::causal_lock_store::KEY;
@@ -35,6 +37,7 @@ mod causal_lock_store_tests {
     use lore_revision::lock::causal::Lease;
     use lore_revision::lock::causal::Move;
     use lore_revision::lock::causal::OffProtocol;
+    use lore_revision::lock::causal::Reaped;
     use lore_revision::lock::causal::Released;
     use lore_revision::lock::causal::Reservation;
     use lore_revision::lock::causal::Seed;
@@ -43,6 +46,7 @@ mod causal_lock_store_tests {
     use lore_revision::lock::causal::metrics::CausalLockInstrumentProvider;
     use lore_revision::lock::causal::metrics::CausalLockMetrics;
     use lore_revision::lock::causal::suite::Harness;
+    use lore_revision::lock::causal::suite::SlowSink;
     use lore_revision::lore::RepositoryId;
     use lore_revision::repository::RepositoryContext;
     use lore_revision::scope;
@@ -337,7 +341,6 @@ mod causal_lock_store_tests {
             kept: Kept::No,
         };
 
-        assert_eq!(store.count().await?, 0);
         store
             .set_if_absent(repository, scope, &[Seed { key, file, latest }])
             .await?;
@@ -348,6 +351,220 @@ mod causal_lock_store_tests {
             [Chain::Latest(latest)]
         );
         assert_eq!(store.count().await?, 2);
+        Ok(())
+    }
+
+    /// A count read within the refresh window answers the count read before it, with no call to
+    /// `DynamoDB`, and one read once the window has passed calls again and sees what was written
+    /// meanwhile: `DynamoDB` Local counts items as they are written.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_count_within_the_refresh_window_reads_the_table_once() -> Result<(), Box<dyn Error>>
+    {
+        let table = fresh_table("causal-count").await?;
+        let clock = Clock::manual(1_700_000_000_000);
+        let store = DynamoDbCausalLockStore::new(
+            dynamodb_setup(Vec::new()).await?,
+            table.as_str(),
+            LEASE,
+            clock.clone(),
+            CausalLockMetrics::new(&CausalLockInstrumentProvider),
+        );
+        let repository = RepositoryId::from(uuid::Uuid::new_v4());
+
+        assert_eq!(store.count().await?, 0);
+        store.mark_backfill_complete(repository).await?;
+        clock.advance(COUNT_REFRESH_MS - 1);
+        assert_eq!(store.count().await?, 0);
+        clock.advance(1);
+        assert_eq!(store.count().await?, 1);
+        Ok(())
+    }
+
+    /// How long one reaper sweep takes over `LORE_REAP_SCALE_COUNT` abandoned reservations, 100,000
+    /// unless set, in one repository of a table of its own, measured on `DynamoDB` Local and
+    /// printed with what the sweep released. Ignored by default for its time: seeding takes the
+    /// most. `contrib/lock-model/scale.py`'s `reap` section reports the capacity units of the same
+    /// sweep.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "a measurement, run by hand"]
+    async fn a_reaper_sweep_over_many_abandoned_reservations() -> Result<(), Box<dyn Error>> {
+        let count = std::env::var("LORE_REAP_SCALE_COUNT")
+            .ok()
+            .and_then(|count| count.parse().ok())
+            .unwrap_or(100_000usize);
+        let table = fresh_table("causal-reap-scale").await?;
+        let clock = Clock::manual(1_700_000_000_000);
+        let store = DynamoDbCausalLockStore::new(
+            dynamodb_setup(Vec::new()).await?,
+            table.as_str(),
+            LEASE,
+            clock.clone(),
+            CausalLockMetrics::new(&CausalLockInstrumentProvider),
+        );
+        let repository = RepositoryId::from(uuid::Uuid::new_v4());
+        let [scope, branch] = [random_context(), random_context()];
+        let owner: Arc<str> = "alice".into();
+        let seeding = std::time::Instant::now();
+        futures::stream::iter(0..count)
+            .for_each_concurrent(64, |_| {
+                let owner = &owner;
+                let store = &store;
+                async move {
+                    let file = random_context();
+                    let reservation = Reservation {
+                        key: entry_key(repository, scope, file),
+                        file,
+                        granted_content: None,
+                        node_id: 1,
+                        resolved_revision: Hash::from([3; 32]),
+                    };
+                    let reserved = store
+                        .reserve_one(
+                            TransactionId::now(),
+                            branch,
+                            owner,
+                            repository,
+                            scope,
+                            &reservation,
+                        )
+                        .await;
+                    assert!(reserved.is_ok(), "seeding a reservation");
+                }
+            })
+            .await;
+        println!("seeded {count} reservations in {:?}", seeding.elapsed());
+        clock.advance(LEASE.reservation_ms + 1);
+
+        let sweeping = std::time::Instant::now();
+        let reaped = store.reap(&[repository]).await;
+        let elapsed = sweeping.elapsed();
+
+        println!(
+            "reaped {} abandoned of {count} in {elapsed:?}, {:.0} a second",
+            reaped.abandoned,
+            reaped.abandoned as f64 / elapsed.as_secs_f64()
+        );
+        assert_eq!(
+            (reaped.abandoned, reaped.expired, reaped.failed),
+            (count as u64, 0, 0)
+        );
+        Ok(())
+    }
+
+    /// An instrument provider whose `store.latency` samples a test reads back.
+    struct Recorder {
+        provider: opentelemetry_sdk::metrics::SdkMeterProvider,
+        exporter: opentelemetry_sdk::metrics::InMemoryMetricExporter,
+    }
+
+    impl lore_telemetry::InstrumentProvider for Recorder {
+        fn namespace(&self) -> &'static str {
+            "test"
+        }
+
+        fn meter(&self) -> opentelemetry::metrics::Meter {
+            use opentelemetry::metrics::MeterProvider;
+            self.provider.meter("causal_lock_store_test")
+        }
+    }
+
+    impl Recorder {
+        fn new() -> Self {
+            let exporter = opentelemetry_sdk::metrics::InMemoryMetricExporter::default();
+            let provider = opentelemetry_sdk::metrics::SdkMeterProvider::builder()
+                .with_reader(
+                    opentelemetry_sdk::metrics::PeriodicReader::builder(exporter.clone()).build(),
+                )
+                .build();
+            Self { provider, exporter }
+        }
+
+        /// How many `store.latency` samples `operation` recorded, and their sum in milliseconds.
+        fn latency(&self, operation: &str) -> (u64, f64) {
+            use opentelemetry_sdk::metrics::data::AggregatedMetrics;
+            use opentelemetry_sdk::metrics::data::MetricData;
+            self.provider.force_flush().expect("the metrics flush");
+            let snapshots = self
+                .exporter
+                .get_finished_metrics()
+                .expect("the metrics export");
+            snapshots
+                .last()
+                .into_iter()
+                .flat_map(|metrics| metrics.scope_metrics())
+                .flat_map(|scope| scope.metrics())
+                .filter(|metric| metric.name() == "test.store.latency")
+                .filter_map(|metric| match metric.data() {
+                    AggregatedMetrics::F64(MetricData::Histogram(histogram)) => Some(histogram),
+                    _ => None,
+                })
+                .flat_map(|histogram| histogram.data_points())
+                .filter(|point| {
+                    point.attributes().any(|attribute| {
+                        attribute.key.as_str() == "operation"
+                            && attribute.value.as_str() == operation
+                    })
+                })
+                .fold((0, 0.0), |(count, sum), point| {
+                    (count + point.count(), sum + point.sum())
+                })
+        }
+    }
+
+    /// How long [`SlowSink`] holds each hand-over: far longer than a reap of one lock on
+    /// `DynamoDB` Local takes.
+    const SINK_HOLD: Duration = Duration::from_secs(2);
+
+    /// A reap's one `store.latency` sample leaves out the time its sink takes: with a sink that
+    /// holds the hand-over of the lock it released for [`SINK_HOLD`], the `reap` sample is below it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_reap_s_store_latency_leaves_out_the_time_its_sink_takes()
+    -> Result<(), Box<dyn Error>> {
+        drop(harness().await);
+        let recorder = Recorder::new();
+        let clock = Clock::manual(1_700_000_000_000);
+        let store = DynamoDbCausalLockStore::new(
+            client().await?,
+            CAUSAL_LOCKS_TABLE_NAME,
+            LEASE,
+            clock.clone(),
+            CausalLockMetrics::new(&recorder),
+        );
+        let repository = RepositoryId::from(uuid::Uuid::new_v4());
+        let file = random_context();
+        let scope = random_context();
+        let reservation = Reservation {
+            key: entry_key(repository, scope, file),
+            file,
+            granted_content: None,
+            node_id: 1,
+            resolved_revision: Hash::from([3; 32]),
+        };
+        let reserved = store
+            .reserve_one(
+                TransactionId::now(),
+                random_context(),
+                &Arc::from("alice"),
+                repository,
+                scope,
+                &reservation,
+            )
+            .await;
+        assert!(reserved.is_ok(), "reserving the file");
+        clock.advance(LEASE.reservation_ms + 1);
+        let mut reaped = Reaped::default();
+
+        store
+            .reap_into(&[repository], &mut reaped, &mut SlowSink(SINK_HOLD))
+            .await;
+
+        assert_eq!((reaped.abandoned, reaped.failed), (1, 0));
+        let (samples, reap_ms) = recorder.latency("reap");
+        assert_eq!(samples, 1);
+        assert!(
+            reap_ms < SINK_HOLD.as_secs_f64() * 1_000.0,
+            "the reap recorded {reap_ms} ms"
+        );
         Ok(())
     }
 

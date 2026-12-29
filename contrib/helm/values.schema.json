@@ -33,6 +33,7 @@
             "fragmentMetadataTable": { "type": "string", "description": "Optional DynamoDB table of legacy fragment metadata, read as a fallback." },
             "mutableTable": { "type": "string", "description": "DynamoDB table for the mutable store." },
             "locksTable": { "type": "string", "description": "DynamoDB table for the lock store." },
+            "causalLocksTable": { "type": "string", "description": "Optional DynamoDB table for the causal lock store, with its held and scope indexes. Empty = no causal lock store." },
             "cacheFlushDelaySeconds": { "type": "integer", "minimum": 0, "description": "How long the local cache batches its index writes." },
             "forceWrite": { "type": "boolean", "description": "Write to the immutable and mutable stores without first checking whether the entry exists." }
           }

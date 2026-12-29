@@ -165,6 +165,22 @@ mod store_mode {
     pub const NONE: &str = "none";
 }
 
+/// Refuses a lock-store plugin's causal lock store beside a mutable store of mode `remote`: the
+/// reaper reaps the repositories the mutable store lists, and a `remote` mutable store lists none,
+/// so no expired lock would ever be released or announced. The in-memory causal lock store reaps
+/// the repositories its own index lists, beside any mutable store.
+#[lore_macro::test_pub]
+fn check_reapable(causal: &CausalStore, mutable_mode: &str) -> anyhow::Result<()> {
+    if matches!(causal, CausalStore::Plugin(_)) && mutable_mode == store_mode::REMOTE {
+        return Err(anyhow!(
+            "A lock-store plugin's causal lock store can't run beside a `remote` mutable store: \
+             its reaper reaps the repositories the mutable store lists, and a `remote` mutable \
+             store lists none. Use a `local` or plugin mutable store, or lock-store mode `local`"
+        ));
+    }
+    Ok(())
+}
+
 /// Command-line options for the Lore server binary.
 ///
 /// All configuration is optional: with no arguments the server starts from the
@@ -2568,6 +2584,28 @@ async fn async_main(settings: (Settings, StringHash), config: ServerConfig) -> R
                 settings.server.storage_usage_report_interval(),
             ),
         );
+
+        if let Some(causal) = lock_stores.causal.clone() {
+            check_reapable(&causal, &settings.mutable_store.mode)?;
+            let intervals = settings.lock_store.clone().unwrap_or_default();
+            info!(
+                reap_interval_ms = intervals.reap_interval_ms.get(),
+                sample_interval_ms = intervals.sample_interval_ms.get(),
+                "Starting the causal lock store's reaper and item count sampler"
+            );
+            lore_spawn!(
+                endpoints,
+                crate::lock::sweep::sweep_until_shutdown(
+                    causal,
+                    immutable_store.clone(),
+                    mutable_store.clone(),
+                    notification.clone(),
+                    Duration::from_millis(intervals.reap_interval_ms.get()),
+                    Duration::from_millis(intervals.sample_interval_ms.get()),
+                    _shutdown_rx.clone(),
+                )
+            );
+        }
         // One for the process, so that direct and forwarded calls share reads.
         let branch_list_reads = BranchListReads::new(
             settings.feature.as_ref().map_or(

@@ -576,31 +576,57 @@ pub(super) async fn file_node(
     node: NodeID,
     file: Context,
 ) -> Result<Option<Node>, Status> {
-    if !node.is_valid_node_id() || NodeBlock::index(node) >= state.block_count() {
-        return Ok(None);
-    }
-    match state.node(repository.clone(), node).await {
-        Ok(found) => Ok((found.is_file() && found.address.context == file).then_some(found)),
+    match file_block(state, repository, node, file).await {
+        Ok(held) => Ok(held.map(|(_, found)| found)),
         Err(error) if is_gone(&error) => Ok(None),
         Err(error) => Err(read_status(&error)),
     }
 }
 
+/// The block that holds node `node` of `state`, whose tree is read, with the node, where the node
+/// is the file `file`, and `None` where it holds another node, or the tree has no such node. One
+/// block read.
+pub(super) async fn file_block(
+    state: &State,
+    repository: &Arc<RepositoryContext>,
+    node: NodeID,
+    file: Context,
+) -> Result<Option<(Arc<NodeBlock>, Node)>, StateError> {
+    if !node.is_valid_node_id() || NodeBlock::index(node) >= state.block_count() {
+        return Ok(None);
+    }
+    let block = state
+        .block(repository.clone(), NodeBlock::index(node))
+        .await?;
+    let found = *block.read().node(Node::index(node));
+    Ok((found.is_file() && found.address.context == file).then_some((block, found)))
+}
+
 /// The state of `revision`, with its tree read so that its block count is known, or `None`
-/// where the store no longer holds it.
+/// where the store no longer holds it; a failed read answers as [`read_status`] maps it.
 pub(super) async fn read_state(
     repository: &Arc<RepositoryContext>,
     revision: Hash,
 ) -> Result<Option<Arc<State>>, Status> {
+    state_with_tree(repository, revision)
+        .await
+        .map_err(|error| read_status(&error))
+}
+
+/// As [`read_state`], failing with the store's error, for which it logs nothing.
+pub(super) async fn state_with_tree(
+    repository: &Arc<RepositoryContext>,
+    revision: Hash,
+) -> Result<Option<Arc<State>>, StateError> {
     let state = match State::deserialize(repository.clone(), revision).await {
         Ok(state) => state,
         Err(error) if is_gone(&error) => return Ok(None),
-        Err(error) => return Err(read_status(&error)),
+        Err(error) => return Err(error),
     };
     match state.tree(repository.clone()).await {
         Ok(_) => Ok(Some(state)),
         Err(error) if is_gone(&error) => Ok(None),
-        Err(error) => Err(read_status(&error)),
+        Err(error) => Err(error),
     }
 }
 

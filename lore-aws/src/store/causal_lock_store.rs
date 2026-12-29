@@ -94,8 +94,6 @@ use std::future::Future;
 use std::pin::pin;
 use std::sync::Arc;
 use std::sync::LazyLock;
-use std::sync::Mutex;
-use std::sync::PoisonError;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 use std::time::Instant;
@@ -131,6 +129,8 @@ use lore_revision::lock::causal::Lease;
 use lore_revision::lock::causal::LockHolder;
 use lore_revision::lock::causal::Move;
 use lore_revision::lock::causal::OffProtocol;
+use lore_revision::lock::causal::REAP_BATCH;
+use lore_revision::lock::causal::ReapSink;
 use lore_revision::lock::causal::Reaped;
 use lore_revision::lock::causal::Released;
 use lore_revision::lock::causal::ReleasedLock;
@@ -140,10 +140,12 @@ use lore_revision::lock::causal::ReservationFailure;
 use lore_revision::lock::causal::Seed;
 use lore_revision::lock::causal::TransactionId;
 use lore_revision::lock::causal::backfill_key;
+use lore_revision::lock::causal::hand_reaped;
 use lore_revision::lock::causal::metrics::CausalLockMetrics;
 use lore_revision::lock::causal::metrics::Operation;
 use lore_revision::lore::BranchId;
 use lore_revision::lore::RepositoryId;
+use parking_lot::Mutex;
 use tracing::warn;
 
 use crate::aws::dynamodb::QueryOutput;
@@ -197,6 +199,12 @@ pub const SCOPE_INDEX: &str = "scope";
 /// 5 to 7.5 seconds after the last write. Eight seconds cover that measurement, so a listing after
 /// them is best effort.
 const SCOPE_INDEX_LAG: Duration = Duration::from_secs(8);
+/// How long [`CausalLockStore::count`] answers the item count it last read, in milliseconds, before
+/// it calls `DescribeTable` again: an hour. `DynamoDB` refreshes a table's `ItemCount` about every
+/// six hours, so a read more often than that mostly repeats the last one. A store then calls
+/// `DescribeTable` at most once an hour while its reads succeed, however often the count is
+/// sampled.
+pub const COUNT_REFRESH_MS: u64 = 60 * 60 * 1_000;
 /// How many shards each index partition key spreads over.
 #[lore_macro::test_pub]
 const SHARDS: u8 = 64;
@@ -260,6 +268,7 @@ const RELEASED_ATTRIBUTES: ItemAttributes = ItemAttributes::Only(&[
     HELD_PK,
     HOLDER,
     OWNER,
+    TRANSACTION,
     CONFIRMED,
     NODE_ID,
     RESOLVED_REVISION,
@@ -272,6 +281,7 @@ const REAPED_ATTRIBUTES: ItemAttributes = ItemAttributes::Only(&[
     HELD_PK,
     HOLDER,
     OWNER,
+    TRANSACTION,
     CONFIRMED,
     NODE_ID,
     RESOLVED_REVISION,
@@ -488,12 +498,21 @@ fn seed_expression(latest: &Latest) -> &'static str {
 /// A multi-key operation writes each key with its own conditional write, at most [`IN_FLIGHT`]
 /// at a time. Every call `DynamoDB` sheds, or that finds the table unavailable, is retried on the
 /// store's back-off ladder, and one still failing once the ladder runs out fails with `SlowDown`
-/// or `Unavailable`. Each call records one `store.latency` sample in its [`CausalLockMetrics`].
+/// or `Unavailable`. Each call records one `store.latency` sample in its [`CausalLockMetrics`],
+/// except a [`CausalLockStore::count`] answered from the count it read before.
 pub struct DynamoDbCausalLockStore {
     table: Table,
     lease: Lease,
     clock: Clock,
     metrics: CausalLockMetrics,
+    counted: Mutex<Option<Counted>>,
+}
+
+/// An item count [`CausalLockStore::count`] read, and when, by the store's clock.
+#[derive(Clone, Copy)]
+struct Counted {
+    count: u64,
+    at: u64,
 }
 
 impl DynamoDbCausalLockStore {
@@ -514,7 +533,20 @@ impl DynamoDbCausalLockStore {
             lease,
             clock,
             metrics,
+            counted: Mutex::new(None),
         }
+    }
+
+    /// The count read last, where it was read less than [`COUNT_REFRESH_MS`] before `now`. A
+    /// clock that went back since reads it as stale.
+    fn recent_count(&self, now: u64) -> Option<u64> {
+        let counted = *self.counted.lock();
+        counted
+            .filter(|counted| {
+                now.checked_sub(counted.at)
+                    .is_some_and(|age| age < COUNT_REFRESH_MS)
+            })
+            .map(|counted| counted.count)
     }
 }
 
@@ -908,7 +940,7 @@ impl Table {
 
 /// Runs `write` for each of `items`, at most [`IN_FLIGHT`] at once, handing each outcome to `done`.
 /// After a failure it starts no more, and once the writes in flight have finished it returns the
-/// failure [`keep_failure`] keeps.
+/// failure [`keep_failure`] keeps. [`each_bounded_checked`] with a `done` that can't fail.
 #[lore_macro::test_pub]
 fn each_bounded<T, R, Fut>(
     items: impl IntoIterator<Item = T>,
@@ -927,32 +959,53 @@ where
 /// [`each_bounded`], where `done` can fail on an outcome, as on a write that applied but whose
 /// cleanup failed: its failure counts as a write's does, so no more writes start, those in flight
 /// finish and are handed to `done`, and the failure [`keep_failure`] keeps is returned.
-async fn each_bounded_checked<T, R, Fut>(
+/// [`each_bounded_listed`] with every item ready.
+fn each_bounded_checked<T, R, Fut>(
     items: impl IntoIterator<Item = T>,
+    write: impl FnMut(T) -> Fut,
+    done: impl FnMut(R) -> Result<(), LockError>,
+) -> impl Future<Output = Result<(), LockError>>
+where
+    Fut: Future<Output = Result<R, LockError>>,
+{
+    each_bounded_listed(stream::iter(items.into_iter().map(Ok)), write, done)
+}
+
+/// Runs `write` for each item `items` lists, at most [`IN_FLIGHT`] at once, handing each outcome
+/// to `done`. The caller pins `items`, so the future holds it once. It takes the next item only
+/// while fewer than [`IN_FLIGHT`] writes run, so a listing read as items are taken overlaps the
+/// writes in flight and holds no item beyond what it buffers itself. After a failure of a write or
+/// of the listing, or of `done` on an outcome, it starts no more writes and takes no more items,
+/// and once the writes in flight have finished it returns the failure [`keep_failure`] keeps.
+#[lore_macro::test_pub]
+async fn each_bounded_listed<T, R, Fut>(
+    mut items: impl Stream<Item = Result<T, LockError>> + Unpin,
     mut write: impl FnMut(T) -> Fut,
     mut done: impl FnMut(R) -> Result<(), LockError>,
 ) -> Result<(), LockError>
 where
     Fut: Future<Output = Result<R, LockError>>,
 {
-    let mut items = items.into_iter();
     let mut in_flight = FuturesUnordered::new();
     let mut failure = None;
+    let mut listed = false;
     loop {
-        while failure.is_none() && in_flight.len() < IN_FLIGHT {
-            let Some(item) = items.next() else {
-                break;
-            };
-            in_flight.push(write(item));
+        let take = !listed && failure.is_none() && in_flight.len() < IN_FLIGHT;
+        if !take && in_flight.is_empty() {
+            return failure.map_or(Ok(()), Err);
         }
-        match in_flight
-            .next()
-            .await
-            .map(|written| written.and_then(&mut done))
-        {
-            Some(Ok(())) => {}
-            Some(Err(error)) => keep_failure(&mut failure, error),
-            None => return failure.map_or(Ok(()), Err),
+        tokio::select! {
+            biased;
+            item = items.next(), if take => match item {
+                Some(Ok(item)) => in_flight.push(write(item)),
+                Some(Err(error)) => keep_failure(&mut failure, error),
+                None => listed = true,
+            },
+            Some(outcome) = in_flight.next(), if !in_flight.is_empty() => {
+                if let Err(error) = outcome.and_then(&mut done) {
+                    keep_failure(&mut failure, error);
+                }
+            },
         }
     }
 }
@@ -1642,6 +1695,7 @@ fn released_lock(item: &Item, owner: Arc<str>, file: Context) -> Result<Released
         repository: Context::from(&partition[..16]).into(),
         branch: context_of(required(item, HOLDER)?)?,
         owner,
+        transaction: TransactionId::from_bytes(bytes_of(required(item, TRANSACTION)?)?),
         file,
         node_id: number_of(required(item, NODE_ID)?)?,
         confirmed: confirmed_of(item)?,
@@ -1665,7 +1719,7 @@ impl SharedOwner {
     /// allocated and kept for the next. Costs a comparison of `name` per lock, and an allocation
     /// per change of user.
     fn of(&self, name: &str) -> Arc<str> {
-        let mut last = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut last = self.0.lock();
         match &*last {
             Some(owner) if **owner == *name => owner.clone(),
             _ => last.insert(Arc::from(name)).clone(),
@@ -2147,34 +2201,36 @@ impl DynamoDbCausalLockStore {
         Ok((released, deleted))
     }
 
-    /// Reaps `repository`'s expired locks into `reaped`, one page of the `held` index at a time. A
-    /// failed delete of an item a release left bare fails the reap once its page's writes end,
-    /// with the lock it released in `reaped`.
+    /// Reaps `repository`'s expired locks into `reaped`, releasing them as the `held` index is
+    /// listed, through [`each_bounded_listed`]: the listing reads on while fewer than
+    /// [`IN_FLIGHT`] releases run, and holds one page of locks it read. It takes the expired locks
+    /// [`REAP_BATCH`] at a time, and once a batch's releases have finished hands the locks they
+    /// released to `sink` before it takes the next, so it holds at most one batch of records.
+    /// After a failed release, listing or delete of an item a release left bare, no more releases
+    /// start, and once those in flight have finished the locks released are handed to `sink` and
+    /// the call returns the first failure.
     async fn reap_repository(
         &self,
         repository: RepositoryId,
         reaped: &mut Reaped,
+        sink: &mut dyn ReapSink,
+        in_sink: &mut Duration,
     ) -> Result<(), LockError> {
         let now = self.clock.now();
-        let mut pages = pin!(held_items(
-            self.table.clone(),
-            repository,
-            None,
-            Some(&REAP_PROJECTION),
-        ));
-        let mut expired = Vec::new();
+        let mut expired = pin!(
+            held_items(self.table.clone(), repository, None, Some(&REAP_PROJECTION))
+                .map_ok(|page| stream::iter(page.into_iter().map(Ok)))
+                .try_flatten()
+                .try_filter_map(move |item| std::future::ready(expired_lock(&item, now)))
+        );
         let shared = SharedOwner::default();
         loop {
-            let Some(page) = pages.next().await else {
-                return Ok(());
-            };
-            for item in &page? {
-                expired.extend(expired_lock(item, now)?);
-            }
-            each_bounded_checked(
-                expired.drain(..),
+            let mut taken = 0usize;
+            let batch = expired.as_mut().inspect(|_| taken += 1).take(REAP_BATCH);
+            let written = each_bounded_listed(
+                batch,
                 |(key, transaction)| self.reap_one(key, transaction, now, &shared),
-                |(released, deleted)| {
+                |(released, deleted): (Option<ReleasedLock>, Result<(), LockError>)| {
                     if let Some(lock) = released {
                         if lock.confirmed {
                             reaped.expired += 1;
@@ -2186,7 +2242,12 @@ impl DynamoDbCausalLockStore {
                     deleted
                 },
             )
-            .await?;
+            .await;
+            *in_sink += hand_reaped(&self.metrics, &mut reaped.released, sink, now).await;
+            written?;
+            if taken < REAP_BATCH {
+                return Ok(());
+            }
         }
     }
 
@@ -2720,9 +2781,15 @@ impl CausalLockStore for DynamoDbCausalLockStore {
 
     /// The table's `ItemCount` from `DescribeTable`. It counts every item, rows that carry only a
     /// lock and backfill markers included, and is approximate: `DynamoDB` refreshes it about every
-    /// six hours.
+    /// six hours. A count read less than [`COUNT_REFRESH_MS`] before is answered again without a
+    /// call, and without a `store.latency` sample; a failed read leaves the last count as it was.
     async fn count(&self) -> Result<u64, LockError> {
-        self.metrics
+        let now = self.clock.now();
+        if let Some(count) = self.recent_count(now) {
+            return Ok(count);
+        }
+        let count = self
+            .metrics
             .timed(Operation::Count, async {
                 let description = with_backoff(is_retried, || async {
                     self.table
@@ -2736,25 +2803,34 @@ impl CausalLockStore for DynamoDbCausalLockStore {
                     .map(|description| description.item_count)
                     .ok_or_else(|| LockError::internal("the causal lock table doesn't exist"))
             })
-            .await
+            .await?;
+        *self.counted.lock() = Some(Counted { count, at: now });
+        Ok(count)
     }
 
     /// For each repository, queries the `held` index's shards, reads each listed lock's expiry
     /// with a consistent `BatchGetItem`, and releases each expired lock with its own conditional
     /// write, which hands back the item as it was, so the lock released is reported from it. Once
     /// a repository's read or write fails, no more of its writes start, and the next repository
-    /// is reaped; the locks it released before the failure are reported.
-    async fn reap(&self, repositories: &[RepositoryId]) -> Reaped {
+    /// is reaped; the locks it released before the failure are handed to `sink`.
+    async fn reap_into(
+        &self,
+        repositories: &[RepositoryId],
+        reaped: &mut Reaped,
+        sink: &mut dyn ReapSink,
+    ) {
         let started = Instant::now();
-        let mut reaped = Reaped::default();
+        let mut in_sink = Duration::ZERO;
         for repository in repositories {
-            if let Err(error) = self.reap_repository(*repository, &mut reaped).await {
+            if let Err(error) = self
+                .reap_repository(*repository, reaped, sink, &mut in_sink)
+                .await
+            {
                 warn!(%repository, ?error, "Reaping a repository's expired causal locks failed");
                 reaped.failed += 1;
             }
         }
-        self.metrics.record_reap(started, &reaped);
-        reaped
+        self.metrics.record_reap(started, in_sink, reaped);
     }
 }
 

@@ -1395,6 +1395,7 @@ fn topology_context() -> TopologyPluginContext {
 fn lock_store_settings(mode: &str) -> lore_server::settings::LockStoreSettings {
     lore_server::settings::LockStoreSettings {
         mode: mode.to_string(),
+        ..Default::default()
     }
 }
 

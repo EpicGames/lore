@@ -286,6 +286,12 @@ replication:
 `backend.aws.forceWrite: true` writes to the immutable and mutable stores without first checking
 whether the entry exists, which saves a round trip per write.
 
+`backend.aws.causalLocksTable` names the DynamoDB table of the causal lock store, with its `held`
+and `scope` indexes (`contrib/aws/storage.tf` gives its key schema), which the chart writes as the
+lock-store plugin's `causal_dynamodb_table`. Left empty, the default, the servers that use the AWS
+lock store build no causal lock store. With one, each of them also runs the causal lock store's
+reaper and samples its item count.
+
 **Peers.** With `replication.topology.provider: statefulset`, every server replicates fragments
 it receives to the other servers, so a fragment written through one is already cached on the
 rest, and a cache miss asks the other servers before S3. The chart lists every data pod by its

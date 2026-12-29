@@ -33,12 +33,18 @@ use lore_revision::lock::causal::metrics::CausalLockMetrics;
 use lore_revision::lock::util::assemble_resource_for_path;
 use lore_revision::lore::BranchId;
 use lore_revision::lore::RepositoryId;
+use lore_revision::node::NodeBlock;
 use lore_revision::node::NodeID;
 use lore_revision::notification::NotificationError;
 use lore_revision::notification::NotificationSender;
+use lore_revision::repository::RepositoryContext;
 use lore_revision::runtime::Cancellation;
+use lore_revision::state::State;
+use lore_revision::state::allow_all_repositories;
 use lore_server::grpc::causal_lock::BATCH;
 use lore_server::grpc::causal_lock::ResponseStream;
+use lore_server::grpc::causal_lock::acquire::NOTIFIED_BYTES;
+use lore_server::grpc::causal_lock::acquire::NOTIFIED_LOCKS;
 use lore_server::grpc::causal_lock::unlocked::UnlockNaming;
 use lore_server::grpc::causal_lock::unlocked::notify_unlocked;
 use lore_server::grpc::get_write_token;
@@ -1054,6 +1060,227 @@ impl NotificationSender for NeverUnlocks {
     }
 }
 
+/// Naming a released lock at its branch's latest revision reads the file's node block once,
+/// though the latest revision's state keeps no block in its cache: a second read would wait at
+/// the gate.
+#[tokio::test(flavor = "multi_thread")]
+async fn naming_a_released_lock_at_the_latest_reads_its_node_block_once() {
+    run(|| async {
+        let fixture = Fixture::new(1).await;
+        let (file, node, path) = fixture.files[0].clone();
+        let block = {
+            let latest = State::deserialize(fixture.context(), fixture.revision)
+                .await
+                .expect("the latest revision reads");
+            latest
+                .node(fixture.context(), node)
+                .await
+                .expect("the node reads");
+            latest
+                .block_hash_for_tests(NodeBlock::index(node))
+                .expect("the node's block is stored")
+        };
+        let gate = GatedGetStore::passing_first(fixture.immutable.clone(), [block], 1);
+        let mut naming = UnlockNaming::new(gate.clone(), fixture.mutable.clone());
+        let context = Arc::new(RepositoryContext::new_server_context(
+            gate.clone(),
+            fixture.mutable.clone(),
+            fixture.repository,
+            allow_all_repositories(),
+        ));
+        let latest = State::deserialize(context.clone(), fixture.revision)
+            .await
+            .expect("the latest revision reads");
+        latest
+            .tree(context.clone())
+            .await
+            .expect("the latest revision's tree reads");
+        latest.set_block_cache_limit_for_tests(0);
+        naming.repository = Some(context);
+        naming.latest.keep(fixture.revision, latest);
+        let (notification, sent) = recording_unlocks();
+        let mut released = vec![ReleasedLock {
+            repository: fixture.repository,
+            branch: fixture.branch,
+            owner: Arc::from("alice"),
+            file,
+            node_id: node,
+            confirmed: true,
+            resolved_revision: fixture.revision,
+            transaction: TransactionId::now(),
+        }];
+        tokio::select! {
+            () = notify_unlocked(&notification, &mut naming, &mut released) => {}
+            () = gate.wait_for_in_flight(|held| *held > 0) => {
+                panic!("the node's block was read again")
+            }
+        }
+        assert_eq!(
+            sent.lock().unwrap().clone(),
+            vec![(
+                fixture.branch,
+                "alice".to_string(),
+                vec![assemble_resource_for_path(&path, fixture.branch)]
+            )]
+        );
+    })
+    .await;
+}
+
+/// A confirmed lock of `fixture`'s each file released, held for `alice` on the branch `branch`
+/// names for the file's place in `fixture.files`, resolved against the fixture's revision.
+fn released_by(fixture: &Fixture, mut branch: impl FnMut(usize) -> BranchId) -> Vec<ReleasedLock> {
+    fixture
+        .files
+        .iter()
+        .enumerate()
+        .map(|(at, (file, node, _))| ReleasedLock {
+            repository: fixture.repository,
+            branch: branch(at),
+            owner: Arc::from("alice"),
+            file: *file,
+            node_id: *node,
+            confirmed: true,
+            resolved_revision: fixture.revision,
+            transaction: TransactionId::now(),
+        })
+        .collect()
+}
+
+/// Released locks of one holder branch and user past the most one notification names are
+/// announced in notifications of at most that many, each lock once.
+#[tokio::test(flavor = "multi_thread")]
+async fn released_locks_past_one_notification_are_announced_in_several() {
+    run(|| async {
+        let fixture = Fixture::new(NOTIFIED_LOCKS + 1).await;
+        let mut naming = UnlockNaming::new(fixture.immutable.clone(), fixture.mutable.clone());
+        let mut released: Vec<ReleasedLock> = released_by(&fixture, |_| fixture.branch);
+        let (notification, sent) = recording_unlocks();
+        notify_unlocked(&notification, &mut naming, &mut released).await;
+        let sizes: Vec<usize> = sent
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, _, resources)| resources.len())
+            .collect();
+        assert_eq!(sizes, [NOTIFIED_LOCKS, 1]);
+    })
+    .await;
+}
+
+/// Released locks of several holder branches whose latest revisions the mutable store fails to
+/// read are named at the revisions they were resolved against, and the call logs one warning that
+/// counts the branches.
+#[tokio::test]
+async fn an_outage_over_several_branches_logs_one_warning_counting_them() {
+    run(|| async {
+        let fixture = Fixture::new(3).await;
+        let failing = lore_storage::test_util::HookedStore::wrap(
+            fixture.mutable.clone(),
+            |call, _, _| match call {
+                lore_storage::test_util::StoreCall::Load => Err(lore_storage::StoreError::from(
+                    lore_base::error::Disconnected,
+                )),
+                _ => Ok(()),
+            },
+            None,
+        );
+        let mut naming = UnlockNaming::new(fixture.immutable.clone(), failing);
+        let mut released: Vec<ReleasedLock> =
+            released_by(&fixture, |_| BranchId::from(uuid::Uuid::now_v7()));
+        let (notification, sent) = recording_unlocks();
+        let (logs, _guard) = crate::log_capture::CapturedLogs::start();
+        notify_unlocked(&notification, &mut naming, &mut released).await;
+        let warnings: Vec<_> = logs
+            .lines()
+            .into_iter()
+            .filter(|line| line["level"] == "WARN")
+            .collect();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert_eq!(warnings[0]["fields"]["branches"], 3);
+        assert_eq!(sent.lock().unwrap().len(), 3);
+    })
+    .await;
+}
+
+/// Released locks of holder branches whose latest revision the store no longer holds are named at
+/// the revisions they were resolved against, and the call logs one warning that counts those
+/// branches and not the branch whose latest revision it reads.
+#[tokio::test]
+async fn branches_whose_latest_revision_is_gone_are_counted_in_one_warning() {
+    run(|| async {
+        let fixture = Fixture::new(3).await;
+        let context = Arc::new(RepositoryContext::new_server_context(
+            fixture.immutable.clone(),
+            fixture.mutable.clone(),
+            fixture.repository,
+            allow_all_repositories(),
+        ));
+        let branches = [
+            BranchId::from(uuid::Uuid::now_v7()),
+            BranchId::from(uuid::Uuid::now_v7()),
+            fixture.branch,
+        ];
+        for &branch in &branches[..2] {
+            branch::store_latest(
+                context.clone(),
+                branch,
+                Hash::default(),
+                Hash::from(rand::random::<[u8; 32]>()),
+                lore_revision::branch::BranchLatestStatus::Convergent,
+            )
+            .await
+            .expect("the latest stores");
+        }
+        let mut naming = UnlockNaming::new(fixture.immutable.clone(), fixture.mutable.clone());
+        let mut released: Vec<ReleasedLock> = released_by(&fixture, |at| branches[at]);
+        let (notification, sent) = recording_unlocks();
+        let (logs, _guard) = crate::log_capture::CapturedLogs::start();
+        notify_unlocked(&notification, &mut naming, &mut released).await;
+        let warnings: Vec<_> = logs
+            .lines()
+            .into_iter()
+            .filter(|line| line["level"] == "WARN")
+            .collect();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert_eq!(warnings[0]["fields"]["branches"], 2);
+        assert_eq!(sent.lock().unwrap().len(), 3);
+    })
+    .await;
+}
+
+/// Released locks of one holder branch and user, fewer than one notification names, whose paths
+/// together pass the bytes one notification carries, are announced in several notifications, each
+/// within those bytes, every lock once.
+#[tokio::test(flavor = "multi_thread")]
+async fn released_locks_whose_paths_pass_one_notification_s_bytes_are_announced_in_several() {
+    run(|| async {
+        let directories: Vec<String> = (0..4)
+            .map(|level| format!("{level}{}", "d".repeat(899)))
+            .collect();
+        let fixture = Fixture::below(400, &directories).await;
+        let mut naming = UnlockNaming::new(fixture.immutable.clone(), fixture.mutable.clone());
+        let mut released: Vec<ReleasedLock> = released_by(&fixture, |_| fixture.branch);
+        let (notification, sent) = recording_unlocks();
+        notify_unlocked(&notification, &mut naming, &mut released).await;
+        let sent = sent.lock().unwrap();
+        assert!(sent.len() > 1, "{} notifications", sent.len());
+        let announced: usize = sent.iter().map(|(_, _, resources)| resources.len()).sum();
+        assert_eq!(announced, 400);
+        for (_, _, resources) in sent.iter() {
+            let bytes: usize = resources
+                .iter()
+                .map(|resource| resource.description.len())
+                .sum();
+            assert!(
+                bytes <= NOTIFIED_BYTES,
+                "{bytes} bytes of paths in one notification"
+            );
+        }
+    })
+    .await;
+}
+
 /// A notification of released locks dropped while it sends leaves none of its resources to the
 /// next notification of the same stream.
 #[tokio::test(flavor = "multi_thread")]
@@ -1069,6 +1296,7 @@ async fn an_unlock_dropped_while_it_sends_leaves_nothing_to_the_next() {
             node_id: fixture.files[index].1,
             confirmed: true,
             resolved_revision: fixture.revision,
+            transaction: TransactionId::now(),
         };
         let never = NeverUnlocks {
             called: tokio::sync::Notify::new(),
@@ -1174,6 +1402,7 @@ async fn an_unlock_of_a_file_whose_path_passes_one_notification_s_bytes_cuts_its
             node_id: node,
             confirmed: true,
             resolved_revision: fixture.revision,
+            transaction: TransactionId::now(),
         }];
         let (notification, sent) = recording_unlocks();
         notify_unlocked(&notification, &mut naming, &mut released).await;
@@ -1207,19 +1436,7 @@ async fn released_locks_are_announced_in_parts_built_as_their_paths_are_read() {
         let count = NOTIFIED_LOCKS + NOTIFIED_LOCKS / 2;
         let fixture = Fixture::below(count, &directories).await;
         let mut naming = UnlockNaming::new(fixture.immutable.clone(), fixture.mutable.clone());
-        let mut released: Vec<ReleasedLock> = fixture
-            .files
-            .iter()
-            .map(|(file, node, _)| ReleasedLock {
-                repository: fixture.repository,
-                branch: fixture.branch,
-                owner: Arc::from("alice"),
-                file: *file,
-                node_id: *node,
-                confirmed: true,
-                resolved_revision: fixture.revision,
-            })
-            .collect();
+        let mut released: Vec<ReleasedLock> = released_by(&fixture, |_| fixture.branch);
         let (notification, sent) = recording_unlocks();
         notify_unlocked(&notification, &mut naming, &mut released).await;
         assert!(
@@ -1327,6 +1544,28 @@ async fn an_unlock_reads_again_a_resolved_revision_whose_read_failed() {
                 vec![assemble_resource_for_path(&fixture.files[1].2, holder)]
             )]
         );
+    })
+    .await;
+}
+
+/// A lock whose node holds no file at its branch's latest revision, and whose node at the
+/// revision it was resolved against has an empty path, as the root has, is left out of
+/// `resource_unlocked` rather than announced with an empty path.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unlock_leaves_out_a_lock_whose_resolved_path_is_empty() {
+    run(|| async {
+        let fixture = Fixture::new(1).await;
+        let holder = fixture.another_branch("holder").await;
+        fixture
+            .lock_files(
+                fixture.scope(),
+                holder,
+                "alice",
+                &[(fixture.files[0].0, ROOT_NODE)],
+                true,
+            )
+            .await;
+        assert_eq!(unlocked_paths(&fixture, holder).await, Vec::<String>::new());
     })
     .await;
 }

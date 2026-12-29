@@ -87,9 +87,12 @@ pub async fn lock_path_node(
     Ok(Some(node))
 }
 
-pub fn assemble_resource_for_path(path: &str, branch: BranchId) -> lock::LockResource {
-    let hash = hash::hash_slice(path.as_bytes());
-    let description = path.to_string();
+/// The resource the original lock service names the file at `path` of `branch` by: the branch,
+/// the BLAKE3 hash of the path and the path itself. Takes the path as an owned string where the
+/// caller has one, so the resource keeps it without a copy.
+pub fn assemble_resource_for_path(path: impl Into<String>, branch: BranchId) -> lock::LockResource {
+    let description = path.into();
+    let hash = hash::hash_slice(description.as_bytes());
     lock::LockResource {
         branch,
         hash,

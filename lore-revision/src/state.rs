@@ -1920,6 +1920,9 @@ struct StateRuntime {
     block_cache: Vec<Arc<NodeBlock>>,
     /// Cache counter
     block_cache_counter: AtomicU64,
+    /// The most blocks `block_cache` keeps, [`MAX_BLOCK_CACHE`] unless a test sets it
+    #[cfg(all(feature = "test-util", not(feature = "bench")))]
+    block_cache_limit: usize,
     /// Memory buffer holding all file metadata block addresses
     block_file_metadata_address: Bytes,
     /// Weak references to each file metadata block
@@ -1962,6 +1965,8 @@ impl StateRuntime {
             block_dirty: vec![],
             block_cache: vec![],
             block_cache_counter: AtomicU64::new(0),
+            #[cfg(all(feature = "test-util", not(feature = "bench")))]
+            block_cache_limit: MAX_BLOCK_CACHE,
             block_file_metadata_address: Bytes::default(),
             block_file_metadata: vec![],
             block_file_metadata_dirty: vec![],
@@ -1977,17 +1982,31 @@ impl StateRuntime {
         }
     }
 
-    /// Keeps `block` in memory until [`MAX_BLOCK_CACHE`] blocks cached after it have taken its
-    /// place.
+    /// Keeps `block` in memory until [`Self::block_cache_limit`] blocks cached after it have taken
+    /// its place.
     fn cache_block(&mut self, block: &Arc<NodeBlock>) {
-        if self.block_cache.len() < MAX_BLOCK_CACHE {
+        let limit = self.block_cache_limit();
+        if self.block_cache.len() < limit {
             self.block_cache.push(block.clone());
-        } else {
+        } else if limit > 0 {
             let cache_index =
                 self.block_cache_counter
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed) as usize;
-            self.block_cache[cache_index % MAX_BLOCK_CACHE] = block.clone();
+            self.block_cache[cache_index % limit] = block.clone();
         }
+    }
+
+    /// The most blocks the block cache keeps: [`MAX_BLOCK_CACHE`], which a test can set
+    /// (`State::set_block_cache_limit_for_tests`).
+    #[cfg_attr(
+        not(all(feature = "test-util", not(feature = "bench"))),
+        allow(clippy::unused_self)
+    )]
+    fn block_cache_limit(&self) -> usize {
+        #[cfg(all(feature = "test-util", not(feature = "bench")))]
+        return self.block_cache_limit;
+        #[cfg(not(all(feature = "test-util", not(feature = "bench"))))]
+        MAX_BLOCK_CACHE
     }
 
     /// Node blocks the tree has, whether or not any of them is in memory.
@@ -16136,6 +16155,19 @@ pub mod test_util {
                 )
             };
             drop(held);
+        }
+
+        /// Keeps at most `limit` blocks in the State's block cache from now on, dropping its hold
+        /// on those past it. For tests.
+        #[cfg(not(feature = "bench"))]
+        pub fn set_block_cache_limit_for_tests(&self, limit: usize) {
+            let dropped = {
+                let mut runtime = self.runtime_write();
+                runtime.block_cache_limit = limit;
+                let kept = limit.min(runtime.block_cache.len());
+                runtime.block_cache.split_off(kept)
+            };
+            drop(dropped);
         }
 
         /// Clears this state's directory lookup index, for tests.

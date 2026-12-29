@@ -684,6 +684,8 @@ Lore Server keeps three stores: an immutable store for content-addressed fragmen
 
 `lock_store.mode = "none"` builds no lock store, so `LockService` does not register. The mode exists because `default.toml` sets `[lock_store]` and a layered configuration cannot remove a key a lower layer supplied.
 
+A lock-store plugin that builds a causal lock store, such as `aws` with `causal_dynamodb_table` set, needs a mutable store that lists the repositories it holds: its reaper reaps the repositories the mutable store lists, and a `remote` mutable store lists none, so the server refuses to start with that pairing. The `local` lock store reaps what its own index lists, beside any mutable store.
+
 Each mode reads its settings from a matching sub-table. The `local` mode uses `[immutable_store.local]`, `[mutable_store.local]`, and the in-memory local lock store. Plugin modes such as `aws` read from `[plugins.<name>]` (see [Plugin backends](#plugin-backends)).
 
 ### Local store mode
@@ -707,6 +709,26 @@ Each mode reads its settings from a matching sub-table. The `local` mode uses `[
 > The `composite` mode layers a local cache tier over a durable plugin tier (for example, a local cache in front of S3). It reads `[immutable_store.composite.local]` and `[immutable_store.composite.durable]`, where the durable tier names a plugin mode such as `aws`, or `remote` (see [Remote store mode](#remote-store-mode)). `[immutable_store.composite] local_cache_min_free_bytes` sets the free space, in bytes, read at the local tier's path below which the composite store stops writing to the local tier what it reads, stores and copies; those are still answered and stored durably. Writes start again once free space reaches the threshold plus a tenth. Absent, the local tier is written whatever its free space. Writes that peers send to the local store, such as replicated puts, are not stopped by it. The reading is the one `[server.local_store_monitor]` takes, so with the monitor off the threshold has no effect. Other composite store internals are out of scope here. Of the replicated store's settings, only `congestion_algorithm` is covered, in [Replicated store mode](#replicated-store-mode).
 
 The lock store's `local` mode takes no sub-table — it builds two in-process, in-memory stores with no fields to configure: the lock store, and the causal lock store, which holds each scope's latest entries beside its locks. Neither persists: a server restart clears every lock and latest entry they hold. Because they live entirely within one server process, they coordinate locks only on that node; distributed locking across a multi-node cluster requires a plugin backend such as `aws` (DynamoDB).
+
+### Causal lock store sweeps
+
+A server with a causal lock store, the `local` mode's or a plugin's, runs two sweeps of it for as long as it serves, from startup until it shuts down: the reaper and the item count sampler. Maintenance mode runs neither. Every server of a deployment runs both. Each lock the reaper releases is released by a write conditional on the lock as the sweep found it, so where several servers share a store, one of them releases each expired lock and announces it. With `local` notifications each server announces only to its own subscribers, so a fleet whose servers share a causal lock table needs a notification plugin for subscribers to see the locks any server's reaper releases, as for every other announcement.
+
+The reaper releases each expired lock without concluding it: a reservation its transaction never confirmed, counted in `lore.causal_lock.lock.abandoned`, and a confirmed lock left past its lease, counted in `lore.causal_lock.lock.expired`, with how long it was held, from when it came to its branch, in the histogram `lore.causal_lock.lock.hold_duration` as `ended` `expired`. A repository it couldn't sweep is counted in `lore.causal_lock.reap.failed`, and the next sweep tries it again. It announces the confirmed locks it releases with the `resource_unlocked` notification, in bounded batches: each batch of locks a sweep releases is announced on its own, one notification for each holder branch and user, split again at 1,024 resources or 1 MiB of encoded resources, so one holder branch and user can get several notifications from a sweep. Each names a file under its path at the branch's latest revision, or, where the file's node there no longer holds the file, at the revision the lock was taken against. It leaves out a confirmed lock whose path neither revision gives, and, for each batch that leaves any out, logs a warning with how many. A reservation that was never confirmed was never announced, and sends nothing. An expired lock that an acquisition takes over before a sweep reaches it is replaced by that acquisition, and isn't announced as unlocked.
+
+The sampler sets the gauge `lore.causal_lock.latest.live_entries` to the store's item count. On DynamoDB that's the table's `ItemCount`, which DynamoDB refreshes about every six hours, so the store calls `DescribeTable` for it at most once an hour while its reads succeed, and answers the count it read in between. After a failed read, the next sample calls again.
+
+| Field | Default | Description |
+| --- | --- | --- |
+| `reap_interval_ms` | `600000` | How often the reaper sweeps, in milliseconds. An expired lock blocks no acquisition; the reaper releases one that no acquisition has taken over at most about this long after it expires, besides the time the sweep takes. The `local` mode's store can pass over a lock that a write moved in its index during the sweep, which waits for a later sweep, and its sweep of n locks one branch holds walks past about n²/2,048 index entries in all, in pages of at most 1,024. Each sweep lists every repository's held locks, on every server, so a shorter interval costs more reads. A sweep that takes longer than the interval delays the next one rather than running beside it. With `local` notifications, a sweep announces the locks it releases only to this server's subscribers. From 1 to 86,400,000 (a day); any other value fails startup. |
+| `sample_interval_ms` | `60000` | How often the sampler reads the item count, in milliseconds. From 1 to 86,400,000 (a day); any other value fails startup. |
+
+```toml
+[lock_store]
+mode = "local"
+reap_interval_ms = 600000
+sample_interval_ms = 60000
+```
 
 ### Remote store mode
 
@@ -1165,7 +1187,7 @@ args = ['C:\lore\hooks\protect-branches.py', "branch={metadata:branch_name}", "u
 
 | Field | Default | Description |
 | --- | --- | --- |
-| `notification.mode` | `local` | Notification backend. `local` uses in-process broadcast channels; any other value names a notification plugin. |
+| `notification.mode` | `local` | Notification backend. `local` uses in-process broadcast channels, so each server announces only to its own subscribers: servers that share their stores need a notification plugin for every announcement to reach the subscribers of each. Any other value names a notification plugin. |
 
 ## Examples
 

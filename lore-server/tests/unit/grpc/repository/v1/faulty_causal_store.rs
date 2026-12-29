@@ -27,6 +27,7 @@ use lore_revision::lock::causal::HeldStream;
 use lore_revision::lock::causal::KeyStream;
 use lore_revision::lock::causal::LockHolder;
 use lore_revision::lock::causal::Move;
+use lore_revision::lock::causal::ReapSink;
 use lore_revision::lock::causal::Reaped;
 use lore_revision::lock::causal::Released;
 use lore_revision::lock::causal::ReleasedLock;
@@ -497,8 +498,13 @@ impl CausalLockStore for FaultyCausalStore {
         self.inner.count().await
     }
 
-    async fn reap(&self, repositories: &[RepositoryId]) -> Reaped {
-        self.inner.reap(repositories).await
+    async fn reap_into(
+        &self,
+        repositories: &[RepositoryId],
+        reaped: &mut Reaped,
+        sink: &mut dyn ReapSink,
+    ) {
+        self.inner.reap_into(repositories, reaped, sink).await;
     }
 }
 

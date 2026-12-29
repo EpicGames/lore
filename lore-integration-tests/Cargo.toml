@@ -64,6 +64,10 @@ http = { workspace = true }
 toml = { workspace = true }
 # The handle that stops the causal lock store tests' proxy with the test.
 tokio-util = { workspace = true }
+# The instruments the causal lock store tests read back.
+lore-telemetry = { workspace = true }
+opentelemetry = { workspace = true }
+opentelemetry_sdk = { workspace = true, features = ["testing"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 libc = { workspace = true }

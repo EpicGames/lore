@@ -42,6 +42,29 @@ mod tiebreak;
 
 pub use tiebreak::*;
 
+/// A reap sink that records the size of each batch a reap hands over, and keeps no lock.
+#[derive(Default)]
+pub struct Batches(pub Vec<usize>);
+
+#[async_trait]
+impl super::ReapSink for Batches {
+    async fn take(&mut self, released: &mut Vec<ReleasedLock>) {
+        self.0.push(released.len());
+        released.clear();
+    }
+}
+
+/// A reap sink that holds each hand-over of reaped locks for its duration, and keeps no lock.
+pub struct SlowSink(pub std::time::Duration);
+
+#[async_trait]
+impl super::ReapSink for SlowSink {
+    async fn take(&mut self, released: &mut Vec<ReleasedLock>) {
+        tokio::time::sleep(self.0).await;
+        released.clear();
+    }
+}
+
 /// A store under test, with the clock it judges expiry by and a view of its raw items.
 #[async_trait]
 pub trait Harness: Send + Sync {
@@ -384,12 +407,13 @@ fn released(mut released: Vec<ReleasedLock>) -> Vec<ReleasedLock> {
     released
 }
 
-/// The locks a release of `files`, reserved with [`reservation`] in `scene` by `branch` for
-/// `owner`, reports, in the order [`released`] gives.
+/// The locks a release or a reap of `files`, reserved with [`reservation`] in `scene` under
+/// `transaction` by `branch` for `owner`, reports, in the order [`released`] gives.
 fn released_locks(
     scene: &Scene,
     branch: BranchId,
     owner: &str,
+    transaction: TransactionId,
     confirmed: bool,
     files: &[FileKey],
 ) -> Vec<ReleasedLock> {
@@ -401,6 +425,7 @@ fn released_locks(
                 repository: scene.repository,
                 branch,
                 owner: owner.into(),
+                transaction,
                 file: file.file,
                 node_id: granted.node_id,
                 confirmed,
@@ -1032,7 +1057,7 @@ pub async fn release_and_cancel_leave_no_item_for_a_file_with_no_chain(harness: 
         whole_latest(&scene),
     )
     .await;
-    acquire(harness, &scene, scene.a, ALICE, &[released, released_chain]).await;
+    let session = acquire(harness, &scene, scene.a, ALICE, &[released, released_chain]).await;
     let transaction = TransactionId::now();
     reserve(
         harness,
@@ -1051,7 +1076,14 @@ pub async fn release_and_cancel_leave_no_item_for_a_file_with_no_chain(harness: 
                 .await
                 .released
         ),
-        released_locks(&scene, scene.a, ALICE, true, &[released, released_chain]),
+        released_locks(
+            &scene,
+            scene.a,
+            ALICE,
+            session,
+            true,
+            &[released, released_chain]
+        ),
         "the release reports the lock it deleted with the item and the one it removed"
     );
     store
@@ -1079,10 +1111,11 @@ pub async fn release_removes_a_reservation_and_an_expired_lock(harness: &dyn Har
     let scene = Scene::new();
     let [reserved, kept, released] = [scene.file(), scene.file(), scene.file()];
     let store = harness.store();
+    let reservation = TransactionId::now();
     reserve(
         harness,
         &scene,
-        TransactionId::now(),
+        reservation,
         scene.a,
         ALICE,
         std::slice::from_ref(&reserved),
@@ -1101,7 +1134,7 @@ pub async fn release_removes_a_reservation_and_an_expired_lock(harness: &dyn Har
         release(store, scene.a, Some(ALICE), &[reserved]).await,
         Released {
             refused: Vec::new(),
-            released: released_locks(&scene, scene.a, ALICE, false, &[reserved]),
+            released: released_locks(&scene, scene.a, ALICE, reservation, false, &[reserved]),
         },
         "the release reports the reservation as unconfirmed"
     );
@@ -1109,7 +1142,7 @@ pub async fn release_removes_a_reservation_and_an_expired_lock(harness: &dyn Har
     assert!(!harness.has_item(reserved.key).await);
 
     seed(harness, &scene, std::slice::from_ref(&kept), latest(1)).await;
-    acquire(harness, &scene, scene.a, ALICE, &[kept, released]).await;
+    let session = acquire(harness, &scene, scene.a, ALICE, &[kept, released]).await;
     harness.clock().advance(harness.lease().lock_ms + 1);
     release(store, scene.b, None, &[kept]).await;
     release(store, scene.a, Some(BOB), &[kept]).await;
@@ -1117,7 +1150,7 @@ pub async fn release_removes_a_reservation_and_an_expired_lock(harness: &dyn Har
         release(store, scene.a, Some(ALICE), &[released])
             .await
             .released,
-        released_locks(&scene, scene.a, ALICE, true, &[released]),
+        released_locks(&scene, scene.a, ALICE, session, true, &[released]),
         "the release reports the expired lock"
     );
 
@@ -1139,7 +1172,7 @@ pub async fn release_removes_a_reservation_and_an_expired_lock(harness: &dyn Har
 pub async fn release_is_conditional_on_holder_and_owner(harness: &dyn Harness) {
     let scene = Scene::new();
     let file = scene.file();
-    acquire(harness, &scene, scene.a, ALICE, std::slice::from_ref(&file)).await;
+    let session = acquire(harness, &scene, scene.a, ALICE, std::slice::from_ref(&file)).await;
     let store = harness.store();
 
     let refused = Released {
@@ -1154,7 +1187,7 @@ pub async fn release_is_conditional_on_holder_and_owner(harness: &dyn Harness) {
         release(store, scene.a, None, &[file]).await,
         Released {
             refused: Vec::new(),
-            released: released_locks(&scene, scene.a, ALICE, true, &[file]),
+            released: released_locks(&scene, scene.a, ALICE, session, true, &[file]),
         },
         "the release reports the lock it released"
     );
@@ -1171,8 +1204,8 @@ pub async fn release_is_conditional_on_holder_and_owner(harness: &dyn Harness) {
 pub async fn release_checks_each_key_against_its_own_branch(harness: &dyn Harness) {
     let scene = Scene::new();
     let [first, second, third] = [scene.file(), scene.file(), scene.file()];
-    acquire(harness, &scene, scene.a, ALICE, &[first, third]).await;
-    acquire(
+    let on_a = acquire(harness, &scene, scene.a, ALICE, &[first, third]).await;
+    let on_b = acquire(
         harness,
         &scene,
         scene.b,
@@ -1191,8 +1224,15 @@ pub async fn release_checks_each_key_against_its_own_branch(harness: &dyn Harnes
         .await
         .unwrap();
 
-    let mut expected = released_locks(&scene, scene.a, ALICE, true, &[first]);
-    expected.extend(released_locks(&scene, scene.b, ALICE, true, &[second]));
+    let mut expected = released_locks(&scene, scene.a, ALICE, on_a, true, &[first]);
+    expected.extend(released_locks(
+        &scene,
+        scene.b,
+        ALICE,
+        on_b,
+        true,
+        &[second],
+    ));
     assert_eq!(released(outcome.released), released(expected));
     assert_eq!(outcome.refused, [third.key]);
     assert!(holder(harness, &third).await.is_some());
@@ -1585,7 +1625,14 @@ pub async fn an_abandoned_reservation_is_never_pushable_and_is_reaped(harness: &
     assert_eq!(counts(&reaped), (2, 0, 0));
     assert_eq!(
         released(reaped.released),
-        released_locks(&scene, scene.a, ALICE, false, &[with_chain, without_chain]),
+        released_locks(
+            &scene,
+            scene.a,
+            ALICE,
+            transaction,
+            false,
+            &[with_chain, without_chain],
+        ),
         "the reap reports each abandoned reservation"
     );
     assert_eq!(
@@ -1623,7 +1670,7 @@ pub async fn an_expired_lock_is_reaped_and_a_renewed_one_is_not(harness: &dyn Ha
         &[with_chain, without_chain, renewed],
     )
     .await;
-    acquire(
+    let elsewhere_session = acquire(
         harness,
         &elsewhere,
         elsewhere.a,
@@ -1646,7 +1693,14 @@ pub async fn an_expired_lock_is_reaped_and_a_renewed_one_is_not(harness: &dyn Ha
     assert_eq!(counts(&reaped), (0, 2, 0));
     assert_eq!(
         released(reaped.released),
-        released_locks(&scene, scene.a, ALICE, true, &[with_chain, without_chain]),
+        released_locks(
+            &scene,
+            scene.a,
+            ALICE,
+            session,
+            true,
+            &[with_chain, without_chain],
+        ),
         "the reap reports each expired lock, and not the renewed one"
     );
     assert_eq!(
@@ -1664,7 +1718,14 @@ pub async fn an_expired_lock_is_reaped_and_a_renewed_one_is_not(harness: &dyn Ha
     assert_eq!(counts(&reaped), (0, 1, 0));
     assert_eq!(
         released(reaped.released),
-        released_locks(&elsewhere, elsewhere.a, ALICE, true, &[other_repository]),
+        released_locks(
+            &elsewhere,
+            elsewhere.a,
+            ALICE,
+            elsewhere_session,
+            true,
+            &[other_repository],
+        ),
         "the reap reports the other repository's lock with its repository"
     );
 }
@@ -2044,7 +2105,7 @@ pub async fn force_release_releases_without_a_holder_check(harness: &dyn Harness
         whole_latest(&scene),
     )
     .await;
-    acquire(
+    let session = acquire(
         harness,
         &scene,
         scene.a,
@@ -2055,7 +2116,14 @@ pub async fn force_release_releases_without_a_holder_check(harness: &dyn Harness
 
     assert_eq!(
         released(force_release(harness.store(), &[without_chain, with_chain, scene.file()]).await),
-        released_locks(&scene, scene.a, ALICE, true, &[without_chain, with_chain]),
+        released_locks(
+            &scene,
+            scene.a,
+            ALICE,
+            session,
+            true,
+            &[without_chain, with_chain],
+        ),
         "the force-release reports each lock it released, and no key without one"
     );
 

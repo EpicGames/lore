@@ -37,6 +37,7 @@ use lore_aws::aws_error::AwsError;
 use lore_aws::dynamodb::DynamoError;
 use lore_aws::dynamodb::MockDynamoDb;
 use lore_aws::dynamodb::ReturnValue;
+use lore_aws::store::causal_lock_store::COUNT_REFRESH_MS;
 use lore_aws::store::causal_lock_store::DynamoDbCausalLockStore;
 use lore_aws::store::causal_lock_store::HELD_PK;
 use lore_aws::store::causal_lock_store::HELD_SK;
@@ -47,6 +48,7 @@ use lore_aws::store::causal_lock_store::SCOPE_SK;
 use lore_aws::store::causal_lock_store::SHARDS;
 use lore_aws::store::causal_lock_store::ScopeQuery;
 use lore_aws::store::causal_lock_store::each_bounded;
+use lore_aws::store::causal_lock_store::each_bounded_listed;
 use lore_aws::store::causal_lock_store::every_shard;
 use lore_base::types::Context;
 use lore_base::types::Hash;
@@ -65,6 +67,7 @@ use lore_revision::lock::causal::Latest;
 use lore_revision::lock::causal::Lease;
 use lore_revision::lock::causal::LockHolder;
 use lore_revision::lock::causal::Move;
+use lore_revision::lock::causal::REAP_BATCH;
 use lore_revision::lock::causal::Reaped;
 use lore_revision::lock::causal::Released;
 use lore_revision::lock::causal::ReleasedLock;
@@ -74,6 +77,7 @@ use lore_revision::lock::causal::Seed;
 use lore_revision::lock::causal::TransactionId;
 use lore_revision::lock::causal::metrics::CausalLockInstrumentProvider;
 use lore_revision::lock::causal::metrics::CausalLockMetrics;
+use lore_revision::lock::causal::suite::Batches;
 use lore_revision::lore::BranchId;
 use lore_revision::lore::RepositoryId;
 use lore_telemetry::InstrumentProvider;
@@ -1980,6 +1984,75 @@ async fn a_missing_table_has_no_count() {
     assert!(matches!(error, LockError::Internal(_)));
 }
 
+/// A count read before the clock went back is read again: its age can't be told, so it is stale.
+#[tokio::test]
+async fn a_count_read_before_the_clock_went_back_is_read_again() {
+    let mut dynamodb = MockDynamoDb::default();
+    let mut reads = mockall::Sequence::new();
+    for item_count in [5, 7] {
+        dynamodb
+            .expect_describe_table()
+            .times(1)
+            .in_sequence(&mut reads)
+            .returning(move |_| Ok(Some(TableDescription { item_count })));
+    }
+    let clock = Clock::manual(NOW);
+    let store = counting_store(dynamodb, &clock);
+
+    assert_eq!(store.count().await.expect("the count is read"), 5);
+    clock.rewind(1);
+    assert_eq!(store.count().await.expect("the count is read again"), 7);
+}
+
+/// A failed read of the count leaves the count read before it, and when it was read, in place: it
+/// is returned within its refresh window, and once past it every call reads the count again.
+#[tokio::test]
+async fn a_failed_count_leaves_the_last_count_in_place() {
+    let mut dynamodb = MockDynamoDb::default();
+    let mut reads = mockall::Sequence::new();
+    dynamodb
+        .expect_describe_table()
+        .times(1)
+        .in_sequence(&mut reads)
+        .returning(|_| Ok(Some(TableDescription { item_count: 5 })));
+    dynamodb
+        .expect_describe_table()
+        .times(1)
+        .in_sequence(&mut reads)
+        .returning(|_| {
+            Err(service_failure(
+                DynamoErrorCode::ValidationException,
+                ErrorPayload::None,
+            ))
+        });
+    dynamodb
+        .expect_describe_table()
+        .times(1)
+        .in_sequence(&mut reads)
+        .returning(|_| Ok(Some(TableDescription { item_count: 9 })));
+    let clock = Clock::manual(NOW);
+    let store = counting_store(dynamodb, &clock);
+
+    assert_eq!(store.count().await.expect("the count is read"), 5);
+    clock.advance(COUNT_REFRESH_MS);
+    assert!(store.count().await.is_err());
+    clock.rewind(1);
+    assert_eq!(store.count().await.expect("the last count is answered"), 5);
+    clock.advance(1);
+    assert_eq!(store.count().await.expect("the count is read again"), 9);
+}
+
+/// A store over `dynamodb` that judges time by `clock`.
+fn counting_store(dynamodb: MockDynamoDb, clock: &Clock) -> DynamoDbCausalLockStore {
+    DynamoDbCausalLockStore::new(
+        dynamodb.into(),
+        TABLE,
+        LEASE,
+        clock.clone(),
+        CausalLockMetrics::new(&CausalLockInstrumentProvider),
+    )
+}
+
 /// Renewal writes each key with its own conditional update, and reports the new expiry only
 /// where the condition held.
 #[tokio::test]
@@ -2218,6 +2291,7 @@ fn released_lock(repository: RepositoryId, lock: &LockHolder, file: Context) -> 
         repository,
         branch: lock.branch,
         owner: lock.owner.clone(),
+        transaction: lock.transaction,
         file,
         node_id: lock.node_id,
         confirmed: lock.confirmed,
@@ -2304,6 +2378,186 @@ async fn a_reap_skips_a_repository_that_fails_and_reaps_the_next() {
     );
     assert_eq!(recorder.latency_samples("reap", "error"), 1);
     assert_eq!(recorder.latency_samples("reap", "ok"), 0);
+}
+
+/// A mock whose `held` index lists `rows` of `repository` on one shard, in two pages split at
+/// `split`, and whose consistent read gives back each listed key as `with_lock` of `expired`.
+fn reaping(
+    repository: RepositoryId,
+    keys: &[Hash],
+    split: usize,
+    expired: &LockHolder,
+) -> MockDynamoDb {
+    let shard = partition(repository.data(), 5);
+    let rows: Vec<Item> = keys
+        .iter()
+        .map(|key| {
+            let mut row = entry_item(*key);
+            attribute(&mut row, HELD_PK, AttributeValue::blob(&shard));
+            row
+        })
+        .collect();
+    let cursor = rows[split - 1].clone();
+    let mut dynamodb = MockDynamoDb::default();
+    dynamodb
+        .expect_query_page::<HeldQuery>()
+        .returning(move |_, query, start| {
+            if query.partition.as_slice() != shard {
+                return Ok(QueryOutput::default());
+            }
+            Ok(match start {
+                None => QueryOutput {
+                    items: Some(rows[..split].to_vec()),
+                    last_evaluated_key: Some(cursor.clone()),
+                    ..QueryOutput::default()
+                },
+                Some(_) => QueryOutput {
+                    items: Some(rows[split..].to_vec()),
+                    ..QueryOutput::default()
+                },
+            })
+        });
+    let expired = expired.clone();
+    dynamodb
+        .expect_batch_get_item()
+        .returning(move |_, keys, _, _| {
+            Ok(keys
+                .into_iter()
+                .map(|key| with_lock(key, &expired))
+                .collect())
+        });
+    dynamodb
+}
+
+/// A reap of more expired locks than one consistent read takes, listed across two pages,
+/// releases and reports every one, each with its own conditional delete.
+#[tokio::test]
+async fn a_reap_releases_every_expired_lock_past_one_read_across_pages() {
+    let repository = RepositoryId::from([2; 16]);
+    let count = 3 * IN_FLIGHT + 50;
+    let keys = keys(count);
+    let expired = LockHolder {
+        expires_at: NOW - 1,
+        ..lock(TransactionId::now(), false)
+    };
+    let mut dynamodb = reaping(repository, &keys, count - 40, &expired);
+    let file = Context::from([0x1a; 16]);
+    let released = released_item(
+        entry_item(keys[0]),
+        &expired,
+        repository,
+        Context::from([0xef; 16]),
+        file,
+    );
+    let deleted = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&deleted);
+    dynamodb
+        .expect_delete_item_conditional()
+        .returning(move |_, _, _, _| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            Ok(DeleteItemOutput {
+                resent: false,
+                attributes: Some(released.clone()),
+                request_id: None,
+            })
+        });
+
+    let reaped = store(dynamodb).reap(&[repository]).await;
+
+    assert_eq!(deleted.load(Ordering::SeqCst), count);
+    assert_eq!(
+        (reaped.abandoned, reaped.expired, reaped.failed),
+        (count as u64, 0, 0)
+    );
+    assert_eq!(reaped.released.len(), count);
+}
+
+/// A reap of more expired locks than one batch holds hands the locks released to its sink a
+/// batch of at most [`REAP_BATCH`] at a time, and where a release of a later batch fails, still
+/// hands over what that batch released before the failure, and keeps none of them.
+#[tokio::test]
+async fn a_reap_hands_its_released_locks_over_a_batch_at_a_time() {
+    let repository = RepositoryId::from([2; 16]);
+    let count = 2 * REAP_BATCH + 100;
+    let failing = 2 * REAP_BATCH + 10;
+    let keys = keys(count);
+    let expired = LockHolder {
+        expires_at: NOW - 1,
+        ..lock(TransactionId::now(), true)
+    };
+    let mut dynamodb = reaping(repository, &keys, 300, &expired);
+    let released = released_item(
+        entry_item(keys[0]),
+        &expired,
+        repository,
+        Context::from([0xef; 16]),
+        Context::from([0x1a; 16]),
+    );
+    let deletes = AtomicUsize::new(0);
+    dynamodb
+        .expect_delete_item_conditional()
+        .returning(move |_, _, _, _| {
+            if deletes.fetch_add(1, Ordering::SeqCst) + 1 == failing {
+                return Err(service_failure(
+                    DynamoErrorCode::ValidationException,
+                    ErrorPayload::None,
+                ));
+            }
+            Ok(DeleteItemOutput {
+                resent: false,
+                attributes: Some(released.clone()),
+                request_id: None,
+            })
+        });
+    let mut reaped = Reaped::default();
+    let mut batches = Batches::default();
+
+    store(dynamodb)
+        .reap_into(&[repository], &mut reaped, &mut batches)
+        .await;
+
+    assert_eq!(&batches.0[..2], [REAP_BATCH, REAP_BATCH]);
+    assert_eq!(batches.0.len(), 3, "{:?}", batches.0);
+    assert!(batches.0[2] >= failing - 2 * REAP_BATCH - 1);
+    assert_eq!(reaped.expired, batches.0.iter().sum::<usize>() as u64);
+    assert_eq!(reaped.failed, 1);
+    assert!(reaped.released.is_empty());
+}
+
+/// A reap starts at most [`IN_FLIGHT`] releases before one finishes, and none after a release
+/// fails: it waits for those in flight and counts the repository as failed.
+#[tokio::test]
+async fn a_reap_starts_no_release_after_one_fails() {
+    let repository = RepositoryId::from([2; 16]);
+    let count = 3 * IN_FLIGHT + 50;
+    let keys = keys(count);
+    let expired = LockHolder {
+        expires_at: NOW - 1,
+        ..lock(TransactionId::now(), true)
+    };
+    let mut dynamodb = reaping(repository, &keys, count - 40, &expired);
+    let deleted = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&deleted);
+    dynamodb
+        .expect_delete_item_conditional()
+        .returning(move |_, _, _, _| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            Err(service_failure(
+                DynamoErrorCode::ValidationException,
+                ErrorPayload::None,
+            ))
+        });
+
+    let reaped = store(dynamodb).reap(&[repository]).await;
+
+    assert_eq!(deleted.load(Ordering::SeqCst), IN_FLIGHT);
+    assert_eq!(
+        reaped,
+        Reaped {
+            failed: 1,
+            ..Reaped::default()
+        }
+    );
 }
 
 /// A reap whose delete applies but hands back no item, which no item the reaper's condition holds
@@ -2426,54 +2680,23 @@ async fn the_reaper_reads_three_attributes_of_each_listed_lock() {
     );
 }
 
-/// A reap of expired locks of one owner reports them sharing the owner's name.
+/// A reap of expired locks of one owner, listed on two pages, reports them sharing the owner's
+/// name.
 #[tokio::test]
 async fn a_reap_reports_the_locks_of_one_owner_sharing_its_name() {
     let repository = RepositoryId::from([2; 16]);
-    let held_shard = partition(repository.data(), 5);
     let abandoned = LockHolder {
         expires_at: NOW - 1,
         ..lock(TransactionId::now(), false)
     };
-    let file = Context::from([0x1a; 16]);
-    let (mut rows, mut reads) = (Vec::new(), Vec::new());
-    for first in [1u8, 2] {
-        let mut key = [9u8; 32];
-        key[0] = first;
-        key[31] = 5;
-        let key = Hash::from(key);
-        let mut row = entry_item(key);
-        attribute(&mut row, HELD_PK, AttributeValue::blob(&held_shard));
-        rows.push(row);
-        let mut read = entry_item(key);
-        attribute(&mut read, "expires_at", AttributeValue::number(NOW - 1));
-        attribute(
-            &mut read,
-            "transaction",
-            AttributeValue::blob(abandoned.transaction.as_bytes()),
-        );
-        reads.push(read);
-    }
     let released = released_item(
         entry_item(Hash::default()),
         &abandoned,
         repository,
         Context::from([0xef; 16]),
-        file,
+        Context::from([0x1a; 16]),
     );
-    let mut dynamodb = MockDynamoDb::default();
-    dynamodb
-        .expect_query_page::<HeldQuery>()
-        .returning(move |_, query, _| {
-            Ok(QueryOutput {
-                items: (query.partition.as_slice() == held_shard).then(|| rows.clone()),
-                ..QueryOutput::default()
-            })
-        });
-    dynamodb
-        .expect_batch_get_item()
-        .times(1)
-        .returning(move |_, _, _, _| Ok(reads.clone()));
+    let mut dynamodb = reaping(repository, &keys(2), 1, &abandoned);
     dynamodb
         .expect_delete_item_conditional()
         .times(2)
@@ -2856,6 +3079,47 @@ async fn each_bounded_starts_no_write_after_a_failure() {
     assert!(matches!(outcome, Err(LockError::Internal(_))));
     assert_eq!(started.get(), IN_FLIGHT);
     assert_eq!(finished, IN_FLIGHT - 1);
+}
+
+/// After the listing fails, no more items are taken and no more writes start, the writes in flight
+/// finish, and the listing's failure is returned.
+#[tokio::test]
+async fn each_bounded_listed_takes_no_item_after_the_listing_fails() {
+    const FAILS_AT: usize = 5;
+    let taken = std::cell::Cell::new(0usize);
+    let started = std::cell::Cell::new(0usize);
+    let mut finished = 0;
+    let listing = stream::iter((0..FAILS_AT * 3).map(|index| {
+        if index == FAILS_AT {
+            Err(LockError::internal("the listing failed"))
+        } else {
+            Ok(index)
+        }
+    }))
+    .inspect(|_| taken.set(taken.get() + 1));
+
+    let outcome = each_bounded_listed(
+        listing,
+        |_| {
+            started.set(started.get() + 1);
+            async {
+                for _ in 0..3 {
+                    tokio::task::yield_now().await;
+                }
+                Ok(())
+            }
+        },
+        |()| {
+            finished += 1;
+            Ok(())
+        },
+    )
+    .await;
+
+    assert!(matches!(outcome, Err(LockError::Internal(_))));
+    assert_eq!(taken.get(), FAILS_AT + 1);
+    assert_eq!(started.get(), FAILS_AT);
+    assert_eq!(finished, FAILS_AT);
 }
 
 /// A batch whose write found unavailable fails after another's was throttled answers

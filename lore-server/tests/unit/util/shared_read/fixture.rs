@@ -106,6 +106,23 @@ impl Recorder {
         })
     }
 
+    /// The sum of the values the f64 histogram `name` recorded with the attribute `key` set to
+    /// `value`.
+    pub(crate) fn histogram_sum_where(&self, name: &str, key: &str, value: &str) -> f64 {
+        self.collect(name, |data| match data {
+            AggregatedMetrics::F64(MetricData::Histogram(histogram)) => histogram
+                .data_points()
+                .filter(|point| {
+                    point.attributes().any(|attribute| {
+                        attribute.key.as_str() == key && attribute.value.as_str() == value
+                    })
+                })
+                .map(|point| point.sum())
+                .sum(),
+            other => panic!("{name} is not an f64 histogram: {other:?}"),
+        })
+    }
+
     /// The number of values the u64 histogram `name` recorded, by its `key` label, sorted, and
     /// none where nothing was recorded.
     pub(crate) fn length_count_by(&self, name: &str, key: &str) -> Vec<(String, u64)> {

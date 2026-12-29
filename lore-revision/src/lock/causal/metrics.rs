@@ -42,6 +42,25 @@ const LOCK_ABANDONED: &str = "lock.abandoned";
 /// The name of the counter of confirmed locks the reaper released past their lease.
 const LOCK_EXPIRED: &str = "lock.expired";
 
+/// The name of the histogram of how long a lock was held, in milliseconds, from when it came to
+/// its branch until its session ended, by how the session `ended`.
+const LOCK_HOLD_DURATION: &str = "lock.hold_duration";
+
+/// The bucket boundaries of `lock.hold_duration`, in milliseconds: a minute, ten minutes, an
+/// hour, four hours, then one, three, seven, fourteen and thirty days. A session lasts from one
+/// push to days, and the reaper ends one only after the lock lease, seven days by default.
+const HOLD_DURATION_BOUNDARIES_MS: [f64; 9] = [
+    60_000.,
+    600_000.,
+    3_600_000.,
+    14_400_000.,
+    86_400_000.,
+    259_200_000.,
+    604_800_000.,
+    1_209_600_000.,
+    2_592_000_000.,
+];
+
 /// The name of the counter of repositories whose reap failed and was skipped.
 const REAP_FAILED: &str = "reap.failed";
 
@@ -114,18 +133,23 @@ pub struct CausalLockMetrics {
     latency: Histogram<f64>,
     abandoned: Counter<u64>,
     expired: Counter<u64>,
+    hold_duration: Histogram<f64>,
     reap_failed: Counter<u64>,
     live_entries: Gauge<u64>,
 }
 
 impl CausalLockMetrics {
-    /// The instruments `store.latency`, `lock.abandoned`, `lock.expired`, `reap.failed` and
-    /// `latest.live_entries` in the namespace of `provider`.
+    /// The instruments `store.latency`, `lock.abandoned`, `lock.expired`, `lock.hold_duration`,
+    /// `reap.failed` and `latest.live_entries` in the namespace of `provider`.
     pub fn new(provider: &impl InstrumentProvider) -> Self {
         Self {
             latency: provider.latency_histogram_ms(STORE_LATENCY),
             abandoned: provider.counter(LOCK_ABANDONED),
             expired: provider.counter(LOCK_EXPIRED),
+            hold_duration: provider.latency_histogram_ms_with_boundaries(
+                LOCK_HOLD_DURATION,
+                HOLD_DURATION_BOUNDARIES_MS.to_vec(),
+            ),
             reap_failed: provider.counter(REAP_FAILED),
             live_entries: provider.gauge(LATEST_LIVE_ENTRIES),
         }
@@ -135,9 +159,15 @@ impl CausalLockMetrics {
     /// outcome `error` where it `failed`. The attributes are static strings in a fixed order, so
     /// once an attribute set has been recorded, recording it again allocates nothing.
     pub fn record(&self, operation: Operation, started: Instant, failed: bool) {
+        self.record_elapsed(operation, started.elapsed(), failed);
+    }
+
+    /// Records `elapsed`, the store's time for one `operation`, as [`Self::record`] records the
+    /// time since its start.
+    fn record_elapsed(&self, operation: Operation, elapsed: std::time::Duration, failed: bool) {
         let outcome = if failed { ERROR } else { OK };
         self.latency.record(
-            started.elapsed().as_secs_f64() * 1_000.0,
+            elapsed.as_secs_f64() * 1_000.0,
             &[
                 KeyValue::new("operation", operation.name()),
                 KeyValue::new("outcome", outcome),
@@ -163,10 +193,26 @@ impl CausalLockMetrics {
         self.record(Operation::Reserve, started, failed);
     }
 
-    /// Records one [`super::CausalLockStore::reap`] of every listed repository that ran from
-    /// `started` until now, failed where any repository's reap failed.
-    pub fn record_reap(&self, started: Instant, reaped: &Reaped) {
-        self.record(Operation::Reap, started, reaped.failed > 0);
+    /// Records one [`super::CausalLockStore::reap_into`] of every listed repository that ran from
+    /// `started` until now, less `in_sink`, the time its sink took ([`super::hand_reaped`]), failed
+    /// where any repository's reap failed.
+    pub fn record_reap(&self, started: Instant, in_sink: std::time::Duration, reaped: &Reaped) {
+        self.record_elapsed(
+            Operation::Reap,
+            started.elapsed().saturating_sub(in_sink),
+            reaped.failed > 0,
+        );
+    }
+
+    /// Records in `lock.hold_duration`, as `expired`, how long each confirmed lock of `released`,
+    /// locks a reap released, was held: from the time its transaction id carries until `now_ms`, in
+    /// Unix milliseconds by the store's clock, or zero where the id is later.
+    pub fn record_expired_holds(&self, released: &[super::ReleasedLock], now_ms: u64) {
+        for lock in released.iter().filter(|lock| lock.confirmed) {
+            let held_ms = now_ms.saturating_sub(lock.transaction.millis());
+            self.hold_duration
+                .record(held_ms as f64, &[KeyValue::new("ended", "expired")]);
+        }
     }
 
     /// Counts what one sweep of the reaper released, and the repositories it skipped.

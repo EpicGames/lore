@@ -840,6 +840,9 @@ force_write = true
 
 [plugins.aws.lock_store]
 dynamodb_table = {{ $aws.locksTable | quote }}
+{{- with $aws.causalLocksTable }}
+causal_dynamodb_table = {{ . | quote }}
+{{- end }}
 {{- with $aws.region }}
 dynamodb_region = {{ . | quote }}
 {{- end }}

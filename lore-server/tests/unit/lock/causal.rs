@@ -12,6 +12,7 @@ use lore_revision::lock::causal::FileKey;
 use lore_revision::lock::causal::Kept;
 use lore_revision::lock::causal::Latest;
 use lore_revision::lock::causal::Lease;
+use lore_revision::lock::causal::Reaped;
 use lore_revision::lock::causal::Released;
 use lore_revision::lock::causal::Reservation;
 use lore_revision::lock::causal::ReservationFailure;
@@ -184,7 +185,9 @@ async fn the_local_store_records_each_operation_with_its_outcome() {
         reserve(backfill_key(repository)).await,
         Err(ReservationFailure::Store(_))
     ));
-    store.reap(&[repository]);
+    store
+        .reap_into(&[repository], &mut Reaped::default(), &mut Vec::new())
+        .await;
 
     let latency = "test.store.latency";
     let by_operation = |operation| recorder.histogram_count_where(latency, "operation", operation);
@@ -542,11 +545,11 @@ async fn listings_and_reaps_read_only_the_keys_they_list() {
 
     harness.clock.advance(harness.lease.reservation_ms + 1);
     let before = store.visits();
-    let reaped = store.reap(&[repository]);
-    assert_eq!(
-        (reaped.released.len() as u64, store.visits() - before),
-        (7, 7)
-    );
+    let mut released = Vec::new();
+    store
+        .reap_into(&[repository], &mut Reaped::default(), &mut released)
+        .await;
+    assert_eq!((released.len() as u64, store.visits() - before), (7, 7));
 }
 
 /// A write that creates an item lists it in the index under the item's lock, so a clear racing

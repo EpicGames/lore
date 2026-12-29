@@ -35,6 +35,8 @@ use crate::authnz::repository_catalog::select_repository_catalog;
 use crate::grpc::server::FeatureSettings;
 use crate::grpc::server::GrpcPublicServicesSettings;
 use crate::hooks::HookSettings;
+use crate::lock::sweep::DEFAULT_REAP_INTERVAL_MS;
+use crate::lock::sweep::DEFAULT_SAMPLE_INTERVAL_MS;
 use crate::quic::client_monitor::default_quic_client_monitor_interval_secs;
 use crate::quic::initial_cwnd::DEFAULT_PEER_INITIAL_CWND_BYTES;
 use crate::quic::initial_cwnd::InitialCwndBytes;
@@ -1321,12 +1323,60 @@ pub enum ReplicationMode {
 /// Lock-related settings
 ///
 /// Settings for lock store configuration using dynamic plugin selection.
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 //#[serde(deny_unknown_fields)]
 pub struct LockStoreSettings {
     /// The lock store plugin mode (e.g., "dynamodb", "local")
     #[allow(dead_code)]
     pub mode: String,
+    /// How often the causal lock store's reaper sweeps, in milliseconds.
+    #[serde(
+        default = "default_reap_interval_ms",
+        deserialize_with = "bounded_interval_ms"
+    )]
+    pub reap_interval_ms: NonZeroU64,
+    /// How often the causal lock store's item count is sampled into `latest.live_entries`, in
+    /// milliseconds.
+    #[serde(
+        default = "default_sample_interval_ms",
+        deserialize_with = "bounded_interval_ms"
+    )]
+    pub sample_interval_ms: NonZeroU64,
+}
+
+impl Default for LockStoreSettings {
+    fn default() -> Self {
+        Self {
+            mode: String::new(),
+            reap_interval_ms: DEFAULT_REAP_INTERVAL_MS,
+            sample_interval_ms: DEFAULT_SAMPLE_INTERVAL_MS,
+        }
+    }
+}
+
+fn default_reap_interval_ms() -> NonZeroU64 {
+    DEFAULT_REAP_INTERVAL_MS
+}
+
+fn default_sample_interval_ms() -> NonZeroU64 {
+    DEFAULT_SAMPLE_INTERVAL_MS
+}
+
+/// Longest interval a lock store setting takes, in milliseconds: a day. A timer adds its
+/// interval to the current instant, which panics past the clock's range, so a setting above this
+/// is refused when the settings are read.
+const MAX_LOCK_STORE_INTERVAL_MS: u64 = 24 * 60 * 60 * 1_000;
+
+fn bounded_interval_ms<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<NonZeroU64, D::Error> {
+    let interval = NonZeroU64::deserialize(deserializer)?;
+    if interval.get() > MAX_LOCK_STORE_INTERVAL_MS {
+        return Err(serde::de::Error::custom(format!(
+            "{interval} milliseconds is more than the {MAX_LOCK_STORE_INTERVAL_MS} allowed"
+        )));
+    }
+    Ok(interval)
 }
 
 /// Notification system configuration.

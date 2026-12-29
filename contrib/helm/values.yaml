@@ -40,6 +40,9 @@ backend:
     fragmentMetadataTable: ""   # optional: legacy fragment metadata, read as a fallback
     mutableTable: ""            # mutable store (repositories, branches)
     locksTable: ""              # lock store
+    # causalLocksTable: optional, the causal lock store, with its held and scope
+    # indexes. Empty, the server builds no causal lock store.
+    causalLocksTable: ""
     # cacheFlushDelaySeconds: how long the local cache batches its index writes.
     cacheFlushDelaySeconds: 10
     # forceWrite: write to the immutable and mutable stores without first checking

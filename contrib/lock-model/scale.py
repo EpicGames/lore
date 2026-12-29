@@ -46,6 +46,18 @@ parentheses:
           listed lock's item, strongly consistent, 100 to a BatchGetItem, as
           the server reads them, are reported apart.
 
+  Reap  (reap) what one reaper sweep over --locks abandoned reservations in
+          one repository costs in the store's layout: a Query of each of the 64
+          shards of the held index, a strongly consistent read of each listed
+          item's key, expiry and transaction, 100 to a BatchGetItem, and one
+          DeleteItem conditional on the transaction, the expiry and the item
+          holding no chain latest or pending mark for each expired reservation,
+          handing back the item as it was. The index's read units, the items'
+          read units and the releases' write units are reported apart, with
+          the sweep's wall time. The store's own sweep runs IN_FLIGHT writes at
+          once where this runs WINDOW, so its wall time comes from the ignored
+          integration test a_reaper_sweep_over_many_abandoned_reservations.
+
   Throttle  (throttle) sustained reservation load on one scope: the acquire
           UpdateItem on distinct files of one scope, each followed by its
           release, at --throttle-rate operations a second (200) for
@@ -185,6 +197,7 @@ SECTIONS = (
     "cancel",
     "page-size",
     "held-scope",
+    "reap",
     "throttle",
 )
 SHARDS = 64
@@ -668,7 +681,7 @@ def parser():
         type=positive(int),
         default=100_000,
         metavar="N",
-        help="live locks in the scope query and page-size list",
+        help="live locks in the scope query and page-size list, and reservations reap sweeps",
     )
     add(
         "--workers",
@@ -1215,30 +1228,42 @@ def put_items(items):
     )
 
 
+def batch_get(keys, call, consistent=True, projection=None):
+    """The items `keys` name, each a table key, read with BatchGetItem through
+    `call`, which takes the target and the body, retrying after a backoff the
+    keys DynamoDB leaves unprocessed. `projection` is a ProjectionExpression
+    and its ExpressionAttributeNames, where only those attributes are read."""
+    request = {TABLE: {"Keys": keys, "ConsistentRead": consistent}}
+    if projection:
+        request[TABLE]["ProjectionExpression"], request[TABLE]["ExpressionAttributeNames"] = (
+            projection
+        )
+    found, attempt = [], 0
+    while request:
+        response = require_ok(
+            "BatchGetItem",
+            call(
+                "BatchGetItem",
+                {"RequestItems": request, "ReturnConsumedCapacity": "TOTAL"},
+            ),
+        )
+        found.extend(response.get("Responses", {}).get(TABLE, []))
+        request = response.get("UnprocessedKeys") or None
+        if request:
+            time.sleep(backoff(attempt))
+            attempt += 1
+    return found
+
+
 def read_back(keys):
     """The items of `keys` that exist, read strongly consistent and keyed by
     file key. Not part of any measurement."""
-
-    def read(batch):
-        request = {
-            TABLE: {"Keys": [{"k": {"B": k}} for k in batch], "ConsistentRead": True}
-        }
-        found = []
-        attempt = 0
-        while request:
-            response = require_ok(
-                "BatchGetItem", ddb("BatchGetItem", {"RequestItems": request})
-            )
-            found.extend(response.get("Responses", {}).get(TABLE, []))
-            request = response.get("UnprocessedKeys") or None
-            if request:
-                time.sleep(backoff(attempt))
-                attempt += 1
-        return found
-
     return {
         item["k"]["B"]: item
-        for found in in_window(read, chunks(keys, 100))
+        for found in in_window(
+            lambda batch: batch_get([{"k": {"B": k}} for k in batch], ddb),
+            chunks(keys, 100),
+        )
         for item in found
     }
 
@@ -1275,40 +1300,22 @@ def status(keys, consistent):
     tally = Tally()
 
     def read(batch):
-        request = {
-            TABLE: {
-                "Keys": [{"k": {"B": file_key}} for file_key in batch],
-                "ProjectionExpression": "#k, #h, #o, #c, #e",
-                "ExpressionAttributeNames": {
+        found = batch_get(
+            [{"k": {"B": file_key}} for file_key in batch],
+            tally.call,
+            consistent,
+            (
+                "#k, #h, #o, #c, #e",
+                {
                     "#k": "k",
                     "#h": "holder",
                     "#o": "owner_id",
                     "#c": "confirmed",
                     "#e": "expires_at",
                 },
-                "ConsistentRead": consistent,
-            }
-        }
-        held = 0
-        attempt = 0
-        while request:
-            response = require_ok(
-                "BatchGetItem",
-                tally.call(
-                    "BatchGetItem",
-                    {"RequestItems": request, "ReturnConsumedCapacity": "TOTAL"},
-                ),
-            )
-            held += sum(
-                1
-                for item in response.get("Responses", {}).get(TABLE, [])
-                if "holder" in item
-            )
-            request = response.get("UnprocessedKeys") or None
-            if request:
-                time.sleep(backoff(attempt))
-                attempt += 1
-        return held
+            ),
+        )
+        return sum(1 for item in found if "holder" in item)
 
     held = sum(in_window(read, chunks(keys, 100)))
     return held, tally.stop()
@@ -1670,6 +1677,37 @@ def held_lock_item(index, scope):
     }
 
 
+def held_rows(repository, tally, prefix=None, window=WINDOW):
+    """The rows the held index lists for `repository`, each of its shards
+    queried through `tally` to its last page, `window` shards at once; with
+    `prefix`, a base64 sort-key prefix, only the rows whose sort key starts
+    with it."""
+    condition = "hp = :p AND begins_with(hs, :s)" if prefix else "hp = :p"
+
+    def list_shard(suffix):
+        values = {":p": {"B": base64.b64encode(repository + bytes([suffix])).decode()}}
+        if prefix:
+            values[":s"] = {"B": prefix}
+        rows, start_key = [], None
+        while True:
+            body = {
+                "TableName": TABLE,
+                "IndexName": "held",
+                "KeyConditionExpression": condition,
+                "ExpressionAttributeValues": values,
+                "ReturnConsumedCapacity": "INDEXES",
+            }
+            if start_key:
+                body["ExclusiveStartKey"] = start_key
+            response = require_ok("Query", tally.call("Query", body))
+            rows.extend(response.get("Items", []))
+            start_key = response.get("LastEvaluatedKey")
+            if not start_key:
+                return rows
+
+    return [row for rows in in_window(list_shard, range(SHARDS), window=window) for row in rows]
+
+
 def list_held_scope(scope):
     """Lists the locks of `scope` through every shard of the held index by the
     sort key's prefix, then reads each listed item strongly consistent, 100 to
@@ -1678,54 +1716,12 @@ def list_held_scope(scope):
     index_tally, item_tally = Tally(), Tally()
     prefix = base64.b64encode(id_bytes(f"scope-{scope}")).decode()
 
-    def list_shard(suffix):
-        rows, start_key = [], None
-        while True:
-            body = {
-                "TableName": TABLE,
-                "IndexName": "held",
-                "KeyConditionExpression": "hp = :p AND begins_with(hs, :s)",
-                "ExpressionAttributeValues": {
-                    ":p": {
-                        "B": base64.b64encode(id_bytes("repository") + bytes([suffix])).decode()
-                    },
-                    ":s": {"B": prefix},
-                },
-                "ReturnConsumedCapacity": "INDEXES",
-            }
-            if start_key:
-                body["ExclusiveStartKey"] = start_key
-            response = require_ok("Query", index_tally.call("Query", body))
-            rows.extend(response.get("Items", []))
-            start_key = response.get("LastEvaluatedKey")
-            if not start_key:
-                return rows
-
-    rows = [
-        row
-        for rows in in_window(list_shard, range(SHARDS), window=SHARDS // 2)
-        for row in rows
-    ]
+    rows = held_rows(id_bytes("repository"), index_tally, prefix, window=SHARDS // 2)
     index_tally.stop()
     scopes = {base64.b64decode(row["hs"]["B"])[:16] for row in rows}
 
     def read(batch):
-        request = {TABLE: {"Keys": [{"k": row["k"]} for row in batch], "ConsistentRead": True}}
-        read_count, attempt = 0, 0
-        while request:
-            response = require_ok(
-                "BatchGetItem",
-                item_tally.call(
-                    "BatchGetItem",
-                    {"RequestItems": request, "ReturnConsumedCapacity": "TOTAL"},
-                ),
-            )
-            read_count += len(response.get("Responses", {}).get(TABLE, []))
-            request = response.get("UnprocessedKeys") or None
-            if request:
-                time.sleep(backoff(attempt))
-                attempt += 1
-        return read_count
+        return len(batch_get([{"k": row["k"]} for row in batch], item_tally.call))
 
     items = sum(in_window(read, chunks(rows, 100)))
     return len(rows), items, scopes, index_tally, item_tally.stop()
@@ -1758,6 +1754,99 @@ def measure_held_scope(count):
         "read units per 1,000 locks, index and items",
         f"{index_tally.units / count * 1000:.2f} and {item_tally.units / count * 1000:.2f}",
     )
+
+
+def abandoned_reservation_item(index):
+    """A reservation of file `index` its transaction never confirmed, past its
+    expiry, as the store writes one."""
+    item = held_lock_item(index, 1)
+    item["confirmed"] = {"BOOL": False}
+    item["expires_at"] = {"N": "1"}
+    del item["observed_latest"]
+    return item
+
+
+def reap_repository():
+    """Reaps the repository as the store's reaper does: queries each of the 64
+    shards of the held index, at most WINDOW shards at once; reads each listed
+    item's key, expiry and transaction strongly consistent, 100 to a
+    BatchGetItem; and releases each expired lock with a DeleteItem conditional
+    on its transaction, its expiry and the item holding no chain latest or
+    pending mark, handing back the item as it was, WINDOW in flight. Returns
+    the released count and the index, item and write tallies."""
+    index_tally, item_tally, write_tally = Tally(), Tally(), Tally()
+    repository = id_bytes("repository")
+
+    rows = held_rows(repository, index_tally)
+    index_tally.stop()
+
+    def read(batch):
+        return batch_get(
+            [{"k": row["k"]} for row in batch],
+            item_tally.call,
+            projection=("k, expires_at, #transaction", {"#transaction": "transaction"}),
+        )
+
+    expired = [
+        item
+        for items in in_window(read, chunks(rows, 100))
+        for item in items
+        if int(item["expires_at"]["N"]) < int(time.time() * 1000)
+    ]
+    item_tally.stop()
+
+    def release(item):
+        response = write_tally.call(
+            "DeleteItem",
+            {
+                "TableName": TABLE,
+                "Key": {"k": item["k"]},
+                "ConditionExpression": "#transaction = :transaction AND expires_at < :now "
+                "AND attribute_not_exists(revision) AND attribute_not_exists(pending)",
+                "ExpressionAttributeNames": {"#transaction": "transaction"},
+                "ExpressionAttributeValues": {
+                    ":transaction": item["transaction"],
+                    ":now": {"N": str(int(time.time() * 1000))},
+                },
+                "ReturnValues": "ALL_OLD",
+                "ReturnConsumedCapacity": "INDEXES",
+            },
+        )
+        return "Attributes" in require_ok("DeleteItem", response)
+
+    released = sum(in_window(release, expired))
+    return released, index_tally, item_tally, write_tally.stop()
+
+
+def measure_reap(count):
+    print(f"\nReap — a reaper sweep over {count:,} abandoned reservations in one repository")
+    create_table("B", ("hp", "hs"))
+    seeded = time.time()
+    throttled = put_items([abandoned_reservation_item(i) for i in range(count)])
+    note("seeding took", f"{time.time() - seeded:.1f}s")
+    note_throttling(*throttled)
+    await_index(
+        "the held index lists every reservation",
+        lambda: count_where({"IndexName": "held"}),
+        count,
+    )
+    started = time.time()
+    released, index_tally, item_tally, write_tally = reap_repository()
+    elapsed = time.time() - started
+    check("every abandoned reservation is released", count, released)
+    check(
+        "the held index lists none once the sweep is done",
+        0,
+        await_index(
+            "the held index lists none once the sweep is done",
+            lambda: count_where({"IndexName": "held"}),
+            0,
+        ),
+    )
+    note("index", index_tally.summary("read units"))
+    note("items", item_tally.summary("read units"))
+    note("releases", write_tally.summary("write units"))
+    note("sweep wall time", f"{elapsed:.2f}s, {count / max(elapsed, 1e-9):,.0f} a second")
 
 
 def throttle_reserve(index, now):
@@ -2018,6 +2107,9 @@ def run(options):
 
     if "held-scope" in sections:
         measure_held_scope(locks)
+
+    if "reap" in sections:
+        measure_reap(locks)
 
     if "throttle" in sections:
         measure_throttle(options.throttle_rate, options.throttle_seconds)

@@ -3170,6 +3170,36 @@ mod load {
     }
 }
 
+/// The lock store's sweep intervals take their defaults when absent, and refuse zero and anything
+/// past a day, which a timer adding it to the current instant could overflow.
+#[test]
+fn lock_store_sweep_intervals_take_a_nonzero_value_of_at_most_a_day() {
+    let absent: LockStoreSettings = toml::from_str("mode = \"local\"").expect("no intervals");
+    assert_eq!(
+        (absent.reap_interval_ms, absent.sample_interval_ms),
+        (
+            lore_server::lock::sweep::DEFAULT_REAP_INTERVAL_MS,
+            lore_server::lock::sweep::DEFAULT_SAMPLE_INTERVAL_MS
+        )
+    );
+    for key in ["reap_interval_ms", "sample_interval_ms"] {
+        for refused in [0, 86_400_001] {
+            assert!(
+                toml::from_str::<LockStoreSettings>(&format!(
+                    "mode = \"local\"\n{key} = {refused}"
+                ))
+                .is_err(),
+                "{key} = {refused}"
+            );
+        }
+        assert!(
+            toml::from_str::<LockStoreSettings>(&format!("mode = \"local\"\n{key} = 86400000"))
+                .is_ok(),
+            "{key} of a day"
+        );
+    }
+}
+
 /// Loads the settings from the built-in defaults and `local` as `local.toml`, with no `LORE__`
 /// variable in the environment.
 fn load(local: &str) -> Result<Settings, config::ConfigError> {

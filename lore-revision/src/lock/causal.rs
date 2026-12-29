@@ -160,6 +160,13 @@ impl Clock {
             now.fetch_add(millis, std::sync::atomic::Ordering::Relaxed);
         }
     }
+
+    /// Moves a manual clock, and every clone of it, `millis` back. A system clock is left alone.
+    pub fn rewind(&self, millis: u64) {
+        if let ClockSource::Manual(now) = &self.0 {
+            now.fetch_sub(millis, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
 }
 
 /// A change to an unmergeable file that landed without the protocol's approval.
@@ -400,7 +407,9 @@ pub struct Reaped {
     /// Repositories whose reap failed and were skipped.
     pub failed: u64,
     /// Each lock released, in no set order: one per reservation `abandoned` counts and per lock
-    /// `expired` counts. Empty, with nothing allocated, when nothing was released.
+    /// `expired` counts, as [`CausalLockStore::reap`] answers them; during
+    /// [`CausalLockStore::reap_into`], the batch not yet handed to its sink. Empty, with nothing
+    /// allocated, when nothing was released.
     pub released: Vec<ReleasedLock>,
 }
 
@@ -414,6 +423,8 @@ pub struct ReleasedLock {
     pub branch: BranchId,
     /// The user who acquired it.
     pub owner: Arc<str>,
+    /// The acquisition that took it, or that moved it to the branch.
+    pub transaction: TransactionId,
     /// The locked file.
     pub file: Context,
     /// The file's node at the holder branch, at `resolved_revision`.
@@ -454,7 +465,8 @@ pub type KeyStream = BoxStream<'static, Result<Hash, LockError>>;
 /// [`Self::force_release`] reports the lock released and returns the failure, and
 /// [`Self::cancel`] and [`Self::clear_latest`] return the failure. No listing returns the empty
 /// item, though [`Self::count`] counts it, and the file's next lock reuses it. Each call that
-/// completes records one `store.latency` sample through [`metrics::CausalLockMetrics`].
+/// completes records one `store.latency` sample through [`metrics::CausalLockMetrics`], except a
+/// [`Self::count`] answered from a count the store read before, which reads nothing.
 ///
 /// A store reports a failure a retry can clear as [`LockError::SlowDown`] where the store shed the
 /// call under load, and as [`LockError::Unavailable`] where it couldn't be reached, didn't answer
@@ -719,16 +731,30 @@ pub trait CausalLockStore: Send + Sync {
         Duration::ZERO
     }
 
-    /// How many items the whole store holds, across every repository. What an item is, and how
-    /// exact the count is, each implementation documents.
+    /// How many items the whole store holds, across every repository. What an item is and how
+    /// exact the count is, each implementation documents, as does one that answers a count it read
+    /// before again.
     async fn count(&self) -> Result<u64, LockError>;
+
+    /// [`Self::reap_into`], with every lock it released kept in [`Reaped::released`]: for a caller
+    /// that wants them all at once, which holds one record per lock released.
+    async fn reap(&self, repositories: &[RepositoryId]) -> Reaped {
+        let mut reaped = Reaped::default();
+        let mut kept = Vec::new();
+        self.reap_into(repositories, &mut reaped, &mut kept).await;
+        reaped.released = kept;
+        reaped
+    }
 
     /// Releases, without concluding, each lock of `repositories` whose expiry is earlier than
     /// the store's clock, each conditional on that holding when written, so a lock renewed or
     /// taken over meanwhile is left alone. Keeps the chain. A repository whose reap fails is
     /// logged, counted in [`Reaped::failed`] and skipped, so the others are still reaped.
-    /// Returns what it released, with each released lock as the write that released it found
-    /// it, which allocates only for a lock released.
+    /// Counts what it released in `reaped`, and hands each released lock, as the write that
+    /// released it found it, to `sink`, in batches of at most [`REAP_BATCH`] it gathers in
+    /// [`Reaped::released`] and hands over as their writes finish, the locks released before a
+    /// failure included: it holds at most one batch of records, whatever the store holds, and
+    /// leaves [`Reaped::released`] empty. Allocates only for a lock released.
     ///
     /// Reads every lock the held index lists for each repository, and writes each expired one:
     /// one conditional delete where the item carries nothing else, handing back the item as it
@@ -743,5 +769,48 @@ pub trait CausalLockStore: Send + Sync {
     ///
     /// The call is one `store.latency` sample for all of `repositories`, whose outcome is `error`
     /// where any repository failed.
-    async fn reap(&self, repositories: &[RepositoryId]) -> Reaped;
+    async fn reap_into(
+        &self,
+        repositories: &[RepositoryId],
+        reaped: &mut Reaped,
+        sink: &mut dyn ReapSink,
+    );
+}
+
+/// The most released locks a reap gathers before it hands them to its [`ReapSink`].
+pub const REAP_BATCH: usize = 1_024;
+
+/// Where [`CausalLockStore::reap_into`] hands the locks it released, a batch at a time.
+#[async_trait]
+pub trait ReapSink: Send {
+    /// Takes the locks of `released`, leaving it empty.
+    async fn take(&mut self, released: &mut Vec<ReleasedLock>);
+}
+
+/// Keeps every batch, as [`CausalLockStore::reap`] does.
+#[async_trait]
+impl ReapSink for Vec<ReleasedLock> {
+    async fn take(&mut self, released: &mut Vec<ReleasedLock>) {
+        self.append(released);
+    }
+}
+
+/// Hands `released`, locks a reap released at `now_ms` by the store's clock, to `sink`, where it
+/// holds any, after recording in `metrics` how long each confirmed one was held
+/// ([`metrics::CausalLockMetrics::record_expired_holds`]), and answers how long `sink` took, which
+/// a reap leaves out of its store latency ([`metrics::CausalLockMetrics::record_reap`]): two clock
+/// reads where it hands any over, none otherwise.
+pub async fn hand_reaped(
+    metrics: &metrics::CausalLockMetrics,
+    released: &mut Vec<ReleasedLock>,
+    sink: &mut dyn ReapSink,
+    now_ms: u64,
+) -> Duration {
+    if released.is_empty() {
+        return Duration::ZERO;
+    }
+    metrics.record_expired_holds(released, now_ms);
+    let handed = std::time::Instant::now();
+    sink.take(released).await;
+    handed.elapsed()
 }
