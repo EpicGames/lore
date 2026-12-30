@@ -1097,11 +1097,11 @@ async fn a_directory_lists_the_children_it_holds() {
     assert!(entries[1].info.is_dir());
 }
 
-/// A listing describes the children the repository tracks and passes over the rest: a link
-/// is left out rather than described as what it points at.
+/// A listing describes the children the repository tracks, a symbolic link as a link rather
+/// than as what it points at.
 #[cfg(target_family = "unix")]
 #[tokio::test]
-async fn a_listing_passes_over_what_the_repository_holds_nothing_for() {
+async fn a_listing_describes_a_symbolic_link_as_a_link() {
     let dir = lore_base::test_util::TempDir::new("lore-fs-provider-listing-");
     let operation = os_operation(dir.path()).await;
     let held = dir.path().join("held");
@@ -1113,12 +1113,13 @@ async fn a_listing_passes_over_what_the_repository_holds_nothing_for() {
     let entries = read_all(&operation, "held").await;
 
     assert_eq!(
-        vec!["file.txt"],
+        vec!["file.txt", "link.txt"],
         entries
             .iter()
             .map(|entry| entry.name.as_str())
             .collect::<Vec<&str>>()
     );
+    assert!(matches!(entries[1].info, FileInfo::Symlink { .. }));
 }
 
 /// A name that is not text is reported rather than passed over: it hashes to a node the tree

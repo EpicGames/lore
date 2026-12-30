@@ -530,34 +530,31 @@ impl OsDirectoryListing {
                 })
                 .await
                 .internal("reading a listed symbolic link's target");
-                Some(match normalized {
-                    Ok(normalized) => normalized,
+                match normalized {
+                    Ok(Ok(target)) => Some(target),
+                    Ok(Err(error)) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                        lore_warn!(
+                            "Skipping symbolic link '{}': {}",
+                            self.directory.join(&found.file_name).display(),
+                            error
+                        );
+                        if let Ok(name) = entry_name(found.file_name.clone()) {
+                            return Some(Ok(ListedEntry::Untracked(name)));
+                        }
+                        continue;
+                    }
+                    Ok(Err(error)) => return Some(Err(error.into())),
                     Err(error) => return Some(Err(error.into())),
-                })
+                }
             } else {
                 None
             };
-            if let Some(Err(error)) = &link_target
-                && error.kind() == std::io::ErrorKind::PermissionDenied
-            {
-                if let Ok(found) = &entry {
-                    lore_warn!(
-                        "Skipping symbolic link '{}': {}",
-                        self.directory.join(&found.file_name).display(),
-                        error
-                    );
-                    if let Ok(name) = entry_name(found.file_name.clone()) {
-                        return Some(Ok(ListedEntry::Untracked(name)));
-                    }
-                }
-                continue;
-            }
             match file_list_item(entry)
                 .forward_any::<FsError>("A directory entry names what is not text")
             {
                 Ok(Some(item)) => {
                     let mut info = item.info;
-                    if let Some(Ok(target)) = link_target {
+                    if let Some(target) = link_target {
                         info = FileInfo::Symlink {
                             // Whether the link is written as a directory or file link is
                             // decided from what its target resolves to when it is written.

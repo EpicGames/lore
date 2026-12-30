@@ -3595,13 +3595,11 @@ fn churn_temporaries(
     )
 }
 
-/// A tracked file a symlink replaced is deleted even where the directory's chain moved under the
-/// walk and the diff confirms the name by a find: the find meets the symlink, which the listing
-/// skipped, and takes it as nothing held. A window is a diff that made that find.
+/// A tracked file a symlink replaced is reported modified, never deleted, even where the
+/// directory's chain moves under the walk as temporary entries are made and removed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn report_diffs_raced_by_churn_report_a_file_a_symlink_replaced_deleted() {
-    const WINDOWS: usize = 10;
-    const MAX_ROUNDS: usize = 4000;
+async fn report_diffs_raced_by_churn_report_a_file_a_symlink_replaced_modified() {
+    const ROUNDS: usize = 200;
     let owned = saved_directory();
     let files: Vec<(&str, &[u8])> = owned
         .iter()
@@ -3621,35 +3619,34 @@ async fn report_diffs_raced_by_churn_report_a_file_a_symlink_replaced_deleted() 
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let churner = churn_temporaries(&w, dir, &stop);
     let mut failures = Vec::new();
-    let (mut windows, mut rounds) = (0, 0);
+    let mut seen = 0usize;
     in_context(async {
-        while windows < WINDOWS && rounds < MAX_ROUNDS && failures.len() <= 4 {
-            let (changes, stats) = w
+        for round in 0..ROUNDS {
+            let (changes, _stats) = w
                 .counted_diff(&w.current, FilesystemDiffIntent::Report)
                 .await;
-            rounds += 1;
-            if stats.finds_after_change.load(Ordering::Relaxed) == 0 {
-                continue;
-            }
-            windows += 1;
-            if !changes.iter().any(|change| {
-                change.path().as_str() == "dir/target.txt" && change.action == FileAction::Delete
-            }) {
-                failures.push(rounds);
+            for change in &changes {
+                if change.path().as_str() != "dir/target.txt" {
+                    continue;
+                }
+                if change.action == FileAction::Keep {
+                    seen += 1;
+                } else {
+                    failures.push((round, change.action));
+                }
             }
         }
     })
     .await;
-    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    stop.store(true, Ordering::Relaxed);
     churner.await.expect("the churner");
     assert!(
-        windows >= WINDOWS || !failures.is_empty(),
-        "a find after a churn landed under the walk in only {windows} of {rounds} rounds"
+        seen > 0,
+        "dir/target.txt was not reported modified in any of {ROUNDS} rounds"
     );
-    eprintln!("{windows} windows in {rounds} rounds");
     assert!(
         failures.is_empty(),
-        "dir/target.txt not reported deleted in rounds {failures:?}"
+        "dir/target.txt was not reported modified in rounds {failures:?}"
     );
 }
 

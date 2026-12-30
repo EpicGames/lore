@@ -5,7 +5,6 @@ use std::path::Path;
 use std::sync::Arc;
 
 use lore_base::runtime::LORE_CONTEXT;
-use lore_revision::fs::filesystem_provider::InstanceOperation;
 use lore_revision::fs::os::OsFilesystem;
 use lore_revision::interface::LoreArray;
 use lore_revision::interface::LoreString;

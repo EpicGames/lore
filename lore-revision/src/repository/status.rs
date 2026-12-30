@@ -239,7 +239,7 @@ impl LoreRepositoryStatusFileEventData {
                 change.path().as_str(),
                 size,
                 change.action,
-                node_type.node_type(),
+                node_type,
                 change.flags,
             )
         }

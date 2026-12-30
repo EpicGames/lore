@@ -233,14 +233,11 @@ async fn a_tracked_layer_path_the_ignore_file_names_is_looked_up_below_the_sourc
         .await;
 }
 
-/// The repository tracks no links, so a listing yields none and the walk marks none: a link
-/// beside a file leaves the file marked and nothing standing for the link.
-///
-/// The listing is what the walk reads a directory through, so one reaching the filesystem
-/// directly instead would mark the link as the file it resolves to.
+/// A valid link beside a file is a node of its own, so the walk marks both the file and the
+/// link rather than following the link to the file it resolves to.
 #[cfg(unix)]
 #[tokio::test]
-async fn a_link_beside_a_file_is_left_unmarked() {
+async fn a_link_beside_a_file_is_marked() {
     let dir = lore_base::test_util::TempDir::new("lore-dirty-test-");
     std::fs::write(dir.path().join("file.txt"), b"content").expect("write file");
     std::os::unix::fs::symlink(dir.path().join("file.txt"), dir.path().join("link.txt"))
@@ -253,30 +250,27 @@ async fn a_link_beside_a_file_is_left_unmarked() {
             let stats = walk_root(&repository, &state).await;
 
             assert_eq!(
-                1,
+                2,
                 stats.add_count.load(Ordering::Relaxed),
-                "The walk marked something beyond the one file the repository tracks"
+                "The walk did not mark both the file and the link beside it"
             );
             assert!(
                 holds(&state, &repository, "file.txt").await,
                 "The file the repository tracks was not marked"
             );
             assert!(
-                !holds(&state, &repository, "link.txt").await,
-                "The link was marked, which the repository tracks nothing for"
+                holds(&state, &repository, "link.txt").await,
+                "The valid link beside the file was not marked"
             );
         })
         .await;
 }
 
-/// A link standing where a tracked file was is a path the repository holds nothing at, so the
-/// node is marked deleted: the listing names what the working tree holds and it names no link.
-///
-/// Presence read from the filesystem per child instead would stat through the link, report the
-/// target it resolves to, and leave the node neither deleted nor modified.
+/// A link standing where a tracked file was is a node of another kind, so the node is marked
+/// modified rather than deleted.
 #[cfg(unix)]
 #[tokio::test]
-async fn a_tracked_file_a_link_now_stands_at_is_deleted() {
+async fn a_tracked_file_a_link_now_stands_at_is_modified() {
     let dir = lore_base::test_util::TempDir::new("lore-dirty-test-");
     std::fs::write(dir.path().join("target.txt"), b"content").expect("write file");
     std::os::unix::fs::symlink(dir.path().join("target.txt"), dir.path().join("file.txt"))
@@ -300,8 +294,13 @@ async fn a_tracked_file_a_link_now_stands_at_is_deleted() {
 
             assert_eq!(
                 1,
+                stats.modify_count.load(Ordering::Relaxed),
+                "The tracked file a link now stands at was not marked modified"
+            );
+            assert_eq!(
+                0,
                 stats.delete_count.load(Ordering::Relaxed),
-                "The tracked file a link now stands at was not marked deleted"
+                "The tracked file a link now stands at was marked deleted"
             );
         })
         .await;

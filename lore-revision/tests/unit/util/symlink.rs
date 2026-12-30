@@ -171,7 +171,7 @@ fn sentinel_matches_its_node_by_text_or_address() {
     assert!(!sentinel_matches(&content, Some("other"), &address));
     // A sentinel whose second line holds the address matches on the address, and one with an
     // unknown version still counts.
-    let addressed = "lore-symbolic-link/9 broken\n".to_owned() + &address.to_string() + "\n";
+    let addressed = format!("lore-symbolic-link/9 broken\n{address}\n");
     assert!(sentinel_matches(&addressed, None, &address));
     assert!(!sentinel_matches(
         "not a sentinel\n../escape\n",

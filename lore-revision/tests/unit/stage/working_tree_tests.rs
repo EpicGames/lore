@@ -4057,15 +4057,21 @@ async fn assert_keep_merge_of_a_link(meets: LinkMeets, walk: bool) {
         .map(|(path, content)| (path.to_string(), content))
         .collect();
         assert_eq!(stage.after, expected, "{label}");
-        assert_eq!(
-            stage.tree,
+        let expected_tree = if walk {
             layout_of(&[
                 ("Dir_Net/A.txt", "-"),
                 ("Dir_Net/C.txt", "A"),
-                ("Other.txt", "-")
-            ]),
-            "{label}"
-        );
+                ("Dir_Net/L", "A"),
+                ("Other.txt", "-"),
+            ])
+        } else {
+            layout_of(&[
+                ("Dir_Net/A.txt", "-"),
+                ("Dir_Net/C.txt", "A"),
+                ("Other.txt", "-"),
+            ])
+        };
+        assert_eq!(stage.tree, expected_tree, "{label}");
         return;
     }
     assert!(!stage.staged, "{label}: the stage must fail: {stage:?}");
@@ -10564,12 +10570,11 @@ async fn stage_of_a_tracked_file_beside_an_ignored_directory_spelled_apart_stage
 
 /// A tracked file the working tree holds as a symbolic link to a file, beside an untracked
 /// directory spelled apart from it that the ignore file excludes: under every case option a
-/// stage of the root, and a dry run, stage the file's deletion, as they do without the
-/// directory, and change nothing on disk. The link is not the file: it is never followed.
+/// stage of the root, and a dry run, stage the link over the file, and change nothing on disk.
 #[cfg(unix)]
 #[tokio::test]
 #[allow(clippy::large_futures)]
-async fn stage_of_a_tracked_file_held_as_a_link_beside_an_ignored_directory_stages_its_deletion() {
+async fn stage_of_a_tracked_file_held_as_a_link_beside_an_ignored_directory_stages_the_link() {
     if !spellings_coexist() {
         return;
     }
@@ -10602,9 +10607,8 @@ async fn stage_of_a_tracked_file_held_as_a_link_beside_an_ignored_directory_stag
                         },
                     )
                     .await;
-                    let deleted =
-                        layout_of(&[(".loreignore", "-"), ("build", "D"), ("t.txt", "-")]);
-                    if !stage.staged || stage.tree != deleted || stage.before != stage.after {
+                    let linked = layout_of(&[(".loreignore", "-"), ("build", "M"), ("t.txt", "-")]);
+                    if !stage.staged || stage.tree != linked || stage.before != stage.after {
                         wrong.push(format!(
                             "{} entries, {case_change:?}, dry run {}: staged {} {:?}, \
                                  error {:?}, disk changed {}",
@@ -11303,6 +11307,13 @@ async fn status_scan_of_two_spellings_takes_the_entry_spelled_as_the_tracked_chi
                 ("file", true) => &[("M", "Guide.txt")],
                 ("same name below", false) => &[("A", "Dir_net/A.txt")],
                 ("same name below", true) => &[],
+                ("link", false) => &[
+                    ("A", "Dir_Net"),
+                    ("A", "Dir_net/A.txt"),
+                    ("D", "Dir_Net"),
+                    ("D", "Dir_Net/A.txt"),
+                ],
+                ("link", true) => &[("A", "Dir_Net"), ("D", "Dir_Net"), ("D", "Dir_Net/A.txt")],
                 _ => &[("V", "Dir_net")],
             }
         };

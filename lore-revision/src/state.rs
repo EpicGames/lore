@@ -11360,6 +11360,14 @@ pub(crate) async fn holds_untracked_kind(
                 }
                 folded = folded || fold_eq(&name, wanted);
             }
+            Some(Ok(ListedEntry::Tracked(entry)))
+                if matches!(entry.info, FileInfo::Symlink { .. }) =>
+            {
+                if entry.name == wanted {
+                    return Some(true);
+                }
+                folded = folded || fold_eq(&entry.name, wanted);
+            }
             Some(Ok(ListedEntry::Tracked(entry))) if entry.name == wanted => {
                 return Some(false);
             }
@@ -11402,6 +11410,11 @@ impl UntrackedKinds {
             match entry {
                 Ok(ListedEntry::Untracked(name)) => {
                     kinds.untracked.insert(name);
+                }
+                Ok(ListedEntry::Tracked(entry))
+                    if matches!(entry.info, FileInfo::Symlink { .. }) =>
+                {
+                    kinds.untracked.insert(entry.name);
                 }
                 Ok(ListedEntry::Tracked(entry)) => tracked.push(entry.name),
                 Ok(ListedEntry::Unnamed) | Err(_) => {}
@@ -12224,7 +12237,7 @@ async fn symlink_node_file_modification(
     file_mtime: u64,
     file_path: &impl WalkPath,
     force_check_hash: bool,
-    operation: &InstanceOperationImpl,
+    operation: &InstanceReadOperationImpl,
 ) -> Result<FileModification, StateError> {
     use crate::util::symlink::MAX_SYMLINK_TEXT_BYTES;
     use crate::util::symlink::sentinel_matches;
@@ -12269,6 +12282,7 @@ async fn symlink_node_file_modification(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn file_modification(
     repository: Arc<RepositoryContext>,
     node: &Node,

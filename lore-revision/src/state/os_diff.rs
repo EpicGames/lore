@@ -1958,10 +1958,12 @@ fn passes_over(
         stats.record_unreadable(ctx.filesystem_path.clone());
         return true;
     };
-    match &found.metadata {
-        _ if found.is_symlink => return true,
-        Some(metadata) => return metadata.kind == lore_io::StatKind::Other,
-        None => {}
+    if found.is_symlink {
+        // A name that is not text names no path to compare; a valid link is compared as a node.
+        return found.file_name.to_str().is_none();
+    }
+    if let Some(metadata) = &found.metadata {
+        return metadata.kind == lore_io::StatKind::Other;
     }
     let Ok(name) = crate::fs::os::entry_name(found.file_name.clone()) else {
         stats.record_unreadable(ctx.filesystem_path.clone());

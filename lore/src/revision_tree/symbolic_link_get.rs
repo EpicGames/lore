@@ -166,8 +166,7 @@ async fn get_batch(
                 Ok(text) => {
                     let resolution = resolve_in_tree(state, context.clone(), &path, text)
                         .await
-                        .map(resolution_of)
-                        .unwrap_or(LoreSymbolicLinkResolution::Unresolved);
+                        .map_or(LoreSymbolicLinkResolution::Unresolved, resolution_of);
                     emit_get_complete(
                         entry_id,
                         entry.node_id,

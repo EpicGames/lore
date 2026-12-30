@@ -164,12 +164,6 @@ pub enum LoreCommand {
         crate::revision_tree::metadata_clear::LoreRevisionTreeMetadataClearArgs,
     ),
     RevisionTreeCommit(crate::revision_tree::commit::LoreRevisionTreeCommitArgs),
-    RevisionTreeSymbolicLinkSet(
-        crate::revision_tree::symbolic_link_set::LoreRevisionTreeSymbolicLinkSetArgs,
-    ),
-    RevisionTreeSymbolicLinkGet(
-        crate::revision_tree::symbolic_link_get::LoreRevisionTreeSymbolicLinkGetArgs,
-    ),
     StorageGetResolved(crate::storage::get_resolved::LoreStorageGetResolvedArgs),
     StoragePutResolved(crate::storage::put_resolved::LoreStoragePutResolvedArgs),
     StorageGetFileResolved(crate::storage::get_file_resolved::LoreStorageGetFileResolvedArgs),
@@ -220,6 +214,12 @@ pub enum LoreCommand {
     ),
     RevisionTreeLinkAdd(crate::revision_tree::link_add::LoreRevisionTreeLinkAddArgs),
     RevisionTreeLinkUpdate(crate::revision_tree::link_update::LoreRevisionTreeLinkUpdateArgs),
+    RevisionTreeSymbolicLinkSet(
+        crate::revision_tree::symbolic_link_set::LoreRevisionTreeSymbolicLinkSetArgs,
+    ),
+    RevisionTreeSymbolicLinkGet(
+        crate::revision_tree::symbolic_link_get::LoreRevisionTreeSymbolicLinkGetArgs,
+    ),
 }
 
 impl LoreCommand {

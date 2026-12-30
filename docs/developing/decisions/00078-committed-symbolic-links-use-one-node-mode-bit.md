@@ -4,7 +4,7 @@ date: 2026-12-01
 updated: 2026-12-05
 ---
 
-# ADR-00048: Committed symbolic links use one node mode bit, with no state format change
+# ADR-00078: Committed symbolic links use one node mode bit, with no state format change
 
 ## Context and Problem Statement
 

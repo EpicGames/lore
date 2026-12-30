@@ -618,11 +618,10 @@ impl FuseOperation {
                 .await
                 .map_err(|error| host_error(path, &error));
         }
-        Ok(FileInfo::File {
-            executable: Some(node.mode & NodeFileMode::Executable == NodeFileMode::Executable),
-            size: node.size,
-            mtime: self.filesystem.base_time(),
-        })
+        Ok(FileInfo::from_node_and_mtime(
+            node,
+            self.filesystem.base_time(),
+        ))
     }
 }
 

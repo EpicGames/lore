@@ -6917,7 +6917,7 @@ fn commit_file(
             }
 
             let info = info_before_fragmenting(&operation, &relative_path).await?;
-            let FileInfo::File { .. } = info else {
+            let (FileInfo::File { .. } | FileInfo::Symlink { .. }) = info else {
                 if holds_merged_content(&node)
                     && excludes_held_directory(&repository, &relative_path, info)
                 {

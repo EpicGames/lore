@@ -3236,7 +3236,7 @@ pub(crate) fn realize_changes<'a>(
                 "A subtree change to realize without the subtrees expanding it, or with a staged state",
             ));
         }
-        if !dry_run {
+        if !writes_nothing {
             // The node's mode carries a single symbolic link flag, with no target-kind bit, so
             // one probe of each form covers every link about to be written.
             let any_links = changes

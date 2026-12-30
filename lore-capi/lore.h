@@ -89,9 +89,9 @@
 #define LORE_INTERFACE_VERSION "0.16.2-nightly"
 
 // The bit of a node's mode reserved for the symbolic link flag: the node names a symbolic
-// link, and its content is the link's relative target text. Whether the link is written as a
-// directory or a file link is decided from what its target resolves to when it is written, so
-// no second bit records the target's kind.
+// link, and its content is the link's relative target text. Whether the link is written as
+// a directory or a file link is decided from what its target resolves to when the link is
+// written, so no second bit records the target's kind.
 #define NodeFileMode_SYMBOLIC_LINK 8192
 
 // The kind of value held by a metadata entry.
@@ -221,6 +221,9 @@ typedef enum lore_node_type_t {
   LORE_NODE_TYPE_FILE = 1,
   // A symbolic link.
   LORE_NODE_TYPE_LINK = 2,
+  // A versioned symbolic link: a file node whose mode's symbolic-link bit is set and whose
+  // content is the link's relative target text.
+  LORE_NODE_TYPE_SYMBOLIC_LINK = 3,
 } lore_node_type_t;
 
 // What a revision specifier names on a branch.
@@ -467,6 +470,22 @@ typedef enum lore_unmergeable_source_t {
   // read, so the file's unmergeability is unknown.
   LORE_UNMERGEABLE_SOURCE_LIST_UNAVAILABLE = 3,
 } lore_unmergeable_source_t;
+
+// How a symbolic link resolved in `symbolic_link_get`, as the versioned symbolic links proposal
+// fixes the outcomes.
+typedef enum lore_symbolic_link_resolution_t {
+  // The text resolves to a file node.
+  FILE = 0,
+  // The text resolves to a directory node.
+  DIRECTORY = 1,
+  // The text breaks a rule at the link's depth, or the node sits at the root ignore file's path.
+  INVALID = 2,
+  // The text is valid but names no node, needs too many hops, or passes through a link that
+  // is invalid or broken.
+  BROKEN = 3,
+  // The text can't be resolved in this session.
+  UNRESOLVED = 4,
+} lore_symbolic_link_resolution_t;
 
 // Which authentication path a client takes if a server advertises both its
 // gRPC auth service and an OIDC issuer. A path the server does not
@@ -4306,6 +4325,35 @@ typedef struct lore_lock_file_not_acquired_event_data_t {
   // For a branch behind or indeterminate, the scope of the chain latest; zero otherwise.
   lore_scope_id_t scope;
 } lore_lock_file_not_acquired_event_data_t;
+// Terminal per-entry event for `symbolic_link_set`. On success `node_id` echoes the created or
+// repointed symbolic link node; on failure it is the invalid-node sentinel, since nothing was
+// written. The call as a whole reports separately on `RevisionTreeBatchComplete`.
+typedef struct lore_revision_tree_symbolic_link_set_complete_event_data_t {
+  // Correlation id of the entry this reports, not of the call.
+  uint64_t entry_id;
+  // The created or repointed symbolic link node.
+  lore_node_id_t node_id;
+  // The outcome: on a failure of the State, any code of the State's error set, while
+  // `Complete` reports the verb's own code.
+  enum lore_error_code_t error_code;
+} lore_revision_tree_symbolic_link_set_complete_event_data_t;
+
+// Terminal per-entry event for `symbolic_link_get`: the node's stored target text and its
+// resolution in the tree the handle reads. The call as a whole reports separately on
+// `RevisionTreeBatchComplete`.
+typedef struct lore_revision_tree_symbolic_link_get_complete_event_data_t {
+  // Correlation id of the entry this reports, not of the call.
+  uint64_t entry_id;
+  // The symbolic link node asked about.
+  lore_node_id_t node_id;
+  // The node's stored target text, as committed.
+  struct lore_string_t target;
+  // What the text resolves to in this tree.
+  enum lore_symbolic_link_resolution_t resolution;
+  // The outcome: on a failure of the State, any code of the State's error set, while
+  // `Complete` reports the verb's own code.
+  enum lore_error_code_t error_code;
+} lore_revision_tree_symbolic_link_get_complete_event_data_t;
 
 // An event delivered to a callback. Each variant names a kind of event and
 // carries the data for that event.
@@ -4866,6 +4914,10 @@ enum lore_event_id_t {
   // A file whose lock an acquisition didn't take, or couldn't read after a confirm that failed,
   // or a lock it took that its release didn't release.
   LORE_EVENT_LOCK_FILE_NOT_ACQUIRED,
+  // A symbolic-link-set entry completed.
+  LORE_EVENT_REVISION_TREE_SYMBOLIC_LINK_SET_COMPLETE,
+  // A symbolic-link-get entry completed.
+  LORE_EVENT_REVISION_TREE_SYMBOLIC_LINK_GET_COMPLETE,
 };
 typedef uint32_t lore_event_tag_t;
 
@@ -5143,6 +5195,8 @@ typedef struct lore_event_t {
     struct lore_repository_prefetch_many_failed_event_data_t repository_prefetch_many_failed;
     struct lore_revision_tree_link_event_data_t revision_tree_link;
     struct lore_lock_file_not_acquired_event_data_t lock_file_not_acquired;
+    struct lore_revision_tree_symbolic_link_set_complete_event_data_t revision_tree_symbolic_link_set_complete;
+    struct lore_revision_tree_symbolic_link_get_complete_event_data_t revision_tree_symbolic_link_get_complete;
   };
 } lore_event_t;
 
@@ -7786,6 +7840,67 @@ typedef struct lore_revision_tree_metadata_get_args_t {
   // Keys to read; a key that resolves emits its own `METADATA_GET_COMPLETE`
   struct lore_revision_tree_metadata_get_entry_array_t entries;
 } lore_revision_tree_metadata_get_args_t;
+
+// One symbolic link to create or repoint.
+typedef struct lore_revision_tree_symbolic_link_set_entry_t {
+  // Caller-chosen id echoed back as `entry_id` on this entry's `SYMBOLIC_LINK_SET_COMPLETE`
+  uint64_t entry_id;
+  // Node to repoint; the invalid-node sentinel to create one under `parent_node_id` with
+  // `name` instead
+  lore_node_id_t node_id;
+  // Parent for a new node; ignored when `node_id` names an existing node
+  lore_node_id_t parent_node_id;
+  // Name for a new node within its parent; ignored when repointing
+  struct lore_string_t name;
+  // Target text: relative and `/`-separated, validated at the node's path at the call
+  struct lore_string_t target;
+} lore_revision_tree_symbolic_link_set_entry_t;
+
+// A contiguous array of elements described by a pointer and a count.
+// Holds zero or more values of the element type laid out one after another.
+typedef struct lore_revision_tree_symbolic_link_set_entry_array_t {
+  // Pointer to the first element.
+  const struct lore_revision_tree_symbolic_link_set_entry_t *ptr;
+  // Number of elements in the array.
+  uintptr_t count;
+} lore_revision_tree_symbolic_link_set_entry_array_t;
+
+// Arguments for `lore_revision_tree_symbolic_link_set`.
+typedef struct lore_revision_tree_symbolic_link_set_args_t {
+  // Caller-chosen id echoed back as `batch_id` on `BATCH_COMPLETE`
+  uint64_t batch_id;
+  // Loaded revision-tree handle to mutate
+  struct lore_revision_tree_t handle;
+  // Links to create or repoint; each emits its own `SYMBOLIC_LINK_SET_COMPLETE`
+  struct lore_revision_tree_symbolic_link_set_entry_array_t entries;
+} lore_revision_tree_symbolic_link_set_args_t;
+
+// One symbolic link node to read.
+typedef struct lore_revision_tree_symbolic_link_get_entry_t {
+  // Caller-chosen id echoed back as `entry_id` on this entry's `SYMBOLIC_LINK_GET_COMPLETE`
+  uint64_t entry_id;
+  // Symbolic link node to read
+  lore_node_id_t node_id;
+} lore_revision_tree_symbolic_link_get_entry_t;
+
+// A contiguous array of elements described by a pointer and a count.
+// Holds zero or more values of the element type laid out one after another.
+typedef struct lore_revision_tree_symbolic_link_get_entry_array_t {
+  // Pointer to the first element.
+  const struct lore_revision_tree_symbolic_link_get_entry_t *ptr;
+  // Number of elements in the array.
+  uintptr_t count;
+} lore_revision_tree_symbolic_link_get_entry_array_t;
+
+// Arguments for `lore_revision_tree_symbolic_link_get`.
+typedef struct lore_revision_tree_symbolic_link_get_args_t {
+  // Caller-chosen id echoed back as `batch_id` on `BATCH_COMPLETE`
+  uint64_t batch_id;
+  // Loaded revision-tree handle to read
+  struct lore_revision_tree_t handle;
+  // Nodes to read; each emits its own `SYMBOLIC_LINK_GET_COMPLETE`
+  struct lore_revision_tree_symbolic_link_get_entry_array_t entries;
+} lore_revision_tree_symbolic_link_get_args_t;
 
 // One metadata key to remove.
 typedef struct lore_revision_tree_metadata_clear_entry_t {
@@ -18442,6 +18557,47 @@ int32_t lore_revision_tree_metadata_get(const struct lore_global_args_t *globals
 void lore_revision_tree_metadata_get_async(const struct lore_global_args_t *globals,
                                            const struct lore_revision_tree_metadata_get_args_t *args,
                                            struct lore_event_callback_config_t callback);
+
+// Create or repoint a batch of symbolic link nodes in a loaded revision tree, from target
+// text. An entry with the invalid-node sentinel as `node_id` creates a link under
+// `parent_node_id` with `name`; any other `node_id` repoints that existing symbolic link node.
+// Each entry's `target` is validated at the node's path at the call — relative, `/`-separated,
+// within the link's boundary, no reserved or device name, no control character, at most 1023
+// bytes — and an invalid one fails the entry with `LORE_ERROR_CODE_INVALID_ARGUMENTS`. Valid
+// text is stored as the node's content, so the link rides the same fragment path any file
+// content takes.
+//
+// | Terminal event                                              | Payload                                                           | Notes                                                      |
+// |-------------------------------------------------------------|-------------------------------------------------------------------|------------------------------------------------------------|
+// | `LORE_EVENT_REVISION_TREE_SYMBOLIC_LINK_SET_COMPLETE`       | `lore_revision_tree_symbolic_link_set_complete_event_data_t`     | One per entry, carrying its `entry_id`                     |
+// | `LORE_EVENT_REVISION_TREE_BATCH_COMPLETE`                   | `lore_revision_tree_batch_complete_event_data_t`                  | Exactly one, carrying the `batch_id` and the call's outcome |
+int32_t lore_revision_tree_symbolic_link_set(const struct lore_global_args_t *globals,
+                                             const struct lore_revision_tree_symbolic_link_set_args_t *args,
+                                             struct lore_event_callback_config_t callback);
+
+// Create or repoint a batch of symbolic link nodes in a loaded revision tree (async variant).
+void lore_revision_tree_symbolic_link_set_async(const struct lore_global_args_t *globals,
+                                                const struct lore_revision_tree_symbolic_link_set_args_t *args,
+                                                struct lore_event_callback_config_t callback);
+
+// Read a batch of symbolic link nodes from a loaded revision tree: each node's stored target
+// text and what it resolves to in this tree (`file`, `directory`, `invalid`, `broken` or
+// `unresolved`), resolved against the root of the repository whose tree the handle reads. This
+// verb is not all-or-nothing: an entry naming no symbolic link node reports
+// `LORE_ERROR_CODE_INVALID_ARGUMENTS` on its own event and the rest still answer.
+//
+// | Terminal event                                              | Payload                                                           | Notes                                                      |
+// |-------------------------------------------------------------|-------------------------------------------------------------------|------------------------------------------------------------|
+// | `LORE_EVENT_REVISION_TREE_SYMBOLIC_LINK_GET_COMPLETE`       | `lore_revision_tree_symbolic_link_get_complete_event_data_t`     | One per entry, carrying its `entry_id`                     |
+// | `LORE_EVENT_REVISION_TREE_BATCH_COMPLETE`                   | `lore_revision_tree_batch_complete_event_data_t`                  | Exactly one, carrying the `batch_id` and the call's outcome |
+int32_t lore_revision_tree_symbolic_link_get(const struct lore_global_args_t *globals,
+                                             const struct lore_revision_tree_symbolic_link_get_args_t *args,
+                                             struct lore_event_callback_config_t callback);
+
+// Read a batch of symbolic link nodes from a loaded revision tree (async variant).
+void lore_revision_tree_symbolic_link_get_async(const struct lore_global_args_t *globals,
+                                                const struct lore_revision_tree_symbolic_link_get_args_t *args,
+                                                struct lore_event_callback_config_t callback);
 
 // Remove a batch of keys from a loaded revision tree's in-progress metadata.
 // Every entry is checked before any key is removed, so one bad entry rejects the

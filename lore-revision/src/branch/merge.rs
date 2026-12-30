@@ -1383,14 +1383,14 @@ async fn merge_start_link(
         (branch, Some(link_context.id)),
         dry_run,
     );
-    let planned = plan_link_merges(
+    let planned = Box::pin(plan_link_merges(
         eligible,
         &HashMap::new(),
         branch,
         &holder_ids,
         &mut reached,
         LinkCheck::WorkingTree(&scope, token),
-    )
+    ))
     .await?;
     check_merge_metadata(
         planned_merge_revisions(&planned, &[])
@@ -3112,14 +3112,14 @@ async fn merge_start_all(
         (branch, None),
         dry_run,
     );
-    let planned_links = plan_link_merges(
+    let planned_links = Box::pin(plan_link_merges(
         eligible_links,
         &pins,
         branch,
         &[repository.id],
         &mut reached,
         LinkCheck::WorkingTree(&scope, token),
-    )
+    ))
     .await?;
     // Planned after the links merged in their own right, so that a link an added repository holds
     // to a repository one of those reaches is pinned at that merge.
@@ -4078,7 +4078,10 @@ async fn plan_nested_link_merges(
     )
     .await?;
     let chosen = chosen_nodes(&eligible, &pins);
-    let planned = plan_link_merges(eligible, &pins, branch, &chain, reached, check).await?;
+    let planned = Box::pin(plan_link_merges(
+        eligible, &pins, branch, &chain, reached, check,
+    ))
+    .await?;
     let incoming = if at_limit {
         Vec::new()
     } else {
@@ -4311,14 +4314,14 @@ fn write_link_merge<'a>(
         )
         .await
         .forward_with::<MergeError, _>(|| format!("merging link {}", eligible.shown_path()))?;
-        let (signature, conflict_context, nested_outcome) = write_repository_merge(
+        let (signature, conflict_context, nested_outcome) = Box::pin(write_repository_merge(
             write,
             link_context,
             merge,
             nested,
             eligible.shown_path(),
             reached,
-        )
+        ))
         .await?;
 
         // The markers are realized once `stage_link_pin` puts the link's pre-merge content on disk,

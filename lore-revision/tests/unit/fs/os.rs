@@ -506,24 +506,24 @@ async fn names_does_not_answer_with_a_neighbouring_name() {
     );
 }
 
-/// A link is not a spelling the repository holds, so it is not reported as one even where its
-/// name is the only thing that folds to the one asked about.
+/// A link is a spelling the repository holds, so it is reported as a case variation even where
+/// its name is the only thing that folds to the one asked about.
 #[tokio::test]
 #[cfg(target_family = "unix")]
-async fn names_leaves_out_a_link() {
+async fn names_reports_a_link() {
     let dir = temp_dir();
     std::fs::write(dir.path().join("target"), b"").expect("write target");
     std::os::unix::fs::symlink(dir.path().join("target"), dir.path().join("Test.file"))
         .expect("create link");
     let operation = os_operation(dir.path()).await;
 
-    assert!(
+    assert_eq!(
         operation
             .names_folding_to(&relative(""), "test.file")
             .await
-            .expect("reading the directory must succeed")
-            .is_empty(),
-        "a link must not be reported as a case variation"
+            .expect("reading the directory must succeed"),
+        vec!["Test.file".to_string()],
+        "a link must be reported as a case variation"
     );
 }
 
@@ -699,9 +699,23 @@ async fn rename_refuses_a_directory_onto_a_file() {
     );
 }
 
+/// [`relative`] for a path below the operation root `/`, which holds both the temporary
+/// directory and `/dev/shm` without passing through a symbolic link.
+#[cfg(target_os = "linux")]
+fn relative_below_slash(path: &Path) -> RelativePath {
+    let below = path.strip_prefix("/").expect("a path below /");
+    relative(
+        below
+            .to_str()
+            .expect("a temporary path is text")
+            .replace('\\', "/")
+            .as_str(),
+    )
+}
+
 /// A move between two filesystems is no rename, so the content is copied and the source
-/// unlinked, whether or not the destination is already taken. The source is reached through a
-/// link, the two paths an operation names lying under one root.
+/// unlinked, whether or not the destination is already taken. The operation is rooted at `/`
+/// so both paths lie below one root without passing through a symbolic link.
 #[tokio::test]
 #[cfg(target_os = "linux")]
 async fn rename_carries_a_file_across_filesystems() {
@@ -710,15 +724,17 @@ async fn rename_carries_a_file_across_filesystems() {
         let Some(elsewhere) = second_filesystem_directory(dir.path()) else {
             return;
         };
-        std::os::unix::fs::symlink(&elsewhere, dir.path().join("elsewhere")).expect("link");
         std::fs::write(elsewhere.join("from"), b"carried").expect("write source");
         if occupied {
             std::fs::write(dir.path().join("to"), b"replaced").expect("write destination");
         }
-        let operation = os_operation(dir.path()).await;
+        let operation = os_operation(Path::new("/")).await;
 
         let moved = operation
-            .rename(&relative("elsewhere/from"), &relative("to"))
+            .rename(
+                &relative_below_slash(&elsewhere.join("from")),
+                &relative_below_slash(&dir.path().join("to")),
+            )
             .await;
 
         let landed = std::fs::read(dir.path().join("to")).ok();
@@ -744,17 +760,19 @@ async fn rename_carries_a_directory_across_filesystems() {
     let Some(elsewhere) = second_filesystem_directory(dir.path()) else {
         return;
     };
-    std::os::unix::fs::symlink(&elsewhere, dir.path().join("elsewhere")).expect("link");
     std::fs::create_dir_all(elsewhere.join("from").join("nested")).expect("create source");
     std::fs::write(
         elsewhere.join("from").join("nested").join("leaf"),
         b"carried",
     )
     .expect("write nested child");
-    let operation = os_operation(dir.path()).await;
+    let operation = os_operation(Path::new("/")).await;
 
     let moved = operation
-        .rename(&relative("elsewhere/from"), &relative("to"))
+        .rename(
+            &relative_below_slash(&elsewhere.join("from")),
+            &relative_below_slash(&dir.path().join("to")),
+        )
         .await;
 
     let landed = std::fs::read(dir.path().join("to").join("nested").join("leaf")).ok();

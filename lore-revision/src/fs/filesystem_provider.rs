@@ -1164,6 +1164,8 @@ impl InstanceReadOperationImpl {
         let mut log = self.respelling_log.lock();
         log.note_changed_in(directory);
         self.respellings.store(log.notes, Ordering::Release);
+    }
+
     pub(crate) async fn preflight_symlinks(
         &self,
         file_links: bool,
