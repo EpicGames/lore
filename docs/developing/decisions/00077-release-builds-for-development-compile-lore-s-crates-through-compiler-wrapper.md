@@ -1,7 +1,7 @@
 ---
 status: accepted
 date: 2026-12-25
-amended: 2026-12-29
+amended: 2026-12-30
 ---
 
 # ADR-00077: Dev builds for development compile Lore's crates through a compiler wrapper
@@ -30,7 +30,8 @@ those options?
   shipped profile is `release`, which `release-lto` inherits unchanged, and a plain
   `cargo build --release` builds it. **Amended 2026-12-27:** `release-lto` was removed, and
   `release` is the shipped build. **Amended 2026-12-29:** CI's lint job lints through the script,
-  as below.
+  as below. **Amended 2026-12-30:** the jobs of GitHub's pull request workflow build
+  through it, as below.
 
 ## Considered Options
 
@@ -44,7 +45,8 @@ Chosen option: "A script that runs any cargo command through the wrapper", becau
 option that gives every `release` build and test run the options on Linux, macOS and Windows while
 the plain commands, `release-lto` and CI stay as they are. **Amended 2026-12-27:** `release-lto`
 was removed, and `release` is the shipped build. **Amended 2026-12-29:** CI's lint job lints
-through the script, as the consequences below describe.
+through the script, as the consequences below describe. **Amended 2026-12-30:** the
+jobs of GitHub's pull request workflow build through it too.
 
 The script compiles the wrapper with plain `rustc` once per content of its source into the target
 directory, and runs cargo with it as both `RUSTC_WRAPPER` and `RUSTC_WORKSPACE_WRAPPER`. Cargo
@@ -101,6 +103,18 @@ change with it.
   through the script, with the options of developers' builds and of CI's change-request validation.
   [running tests](../code-standards/running-tests.md#the-fastest-dev-builds) gives what each command
   reuses.
+- Amended 2026-12-30: the jobs of GitHub's pull request workflow,
+  `.github/workflows/pr-validate.yml`, build through the script. On 4 processors, two x86-64 cores
+  with two threads each, with rustc 1.101.0, `CARGO_INCREMENTAL=0` and an empty target directory,
+  the unit job's build took 18.7 and 20.4 min through the wrapper and 38.4 and 38.9 min plainly,
+  two runs each, and its suite 3.8 min against 3.1 min, one run each. The integration job's build
+  took 7.8 min against 12.2 min, one run each; its suite, which needs services, wasn't run. The
+  smoke job builds through the script so that every job builds in the same way: two runs each,
+  which included the tests marked `slow` that the job leaves out, showed no clear gain and no
+  clear loss. Its build took 7.3 and 7.4 min through the wrapper and 9.9 and 10.0 min plainly, but
+  its suite used about 30% more processor time on the wrapper's binaries, and the two together
+  took 17.4 and 18.8 min against 17.8 and 20.8 min. The machine has no FUSE, so the tests that
+  mount it didn't run.
 
 ## Pros and Cons of the Options
 

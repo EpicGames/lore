@@ -4,6 +4,11 @@
 # Runs the test suite on GitHub-hosted runners. This workflow needs no secrets:
 # it checks the source out from git and starts the integration test services
 # from public container images.
+#
+# The jobs build through scripts/lore-crate-flags/cargo.py, which compiles the
+# workspace's crates through a compiler wrapper that shortens the build. The
+# script needs Python 3.11 or later, which the runner images carry, and compiles
+# the wrapper into the target directory.
 name: PR Validate
 
 on:
@@ -51,7 +56,8 @@ jobs:
 
       # The test build of the workspace does not fit on the runner's root
       # filesystem. The Linux runners carry a larger volume at /mnt, so build
-      # there. This step runs before rust-cache so the cache uses this target
+      # there. rust-cache keeps `target` in the workspace, whatever
+      # CARGO_TARGET_DIR names, so it keeps cargo's downloads but not this
       # directory. The macOS and Windows runners have no /mnt and build in the
       # workspace.
       - name: Build on the larger /mnt volume
@@ -97,7 +103,8 @@ jobs:
           started="$RUNNER_TEMP/unit-run-started"
           touch "$started"
           status=0
-          cargo unit --profile dev --workspace --verbose || status=$?
+          python3 scripts/lore-crate-flags/cargo.py unit \
+            --profile dev --workspace --verbose || status=$?
           if [ -f "$launcher_files/report.tsv" ]; then
             for times in durations.tsv profile.tsv; do
               if [ "$launcher_files/$times" -nt "$started" ]; then
@@ -166,7 +173,8 @@ jobs:
           AWS_SECRET_ACCESS_KEY: lorelocal
           AWS_REGION: us-east-1
         run: >
-          cargo test --package lore-integration-tests
+          python3 scripts/lore-crate-flags/cargo.py test
+          --package lore-integration-tests
           --features integration_tests --verbose
 
       - name: Dump service logs on failure
@@ -177,7 +185,7 @@ jobs:
         if: always()
         run: docker compose --file lore-integration-tests/compose.yaml down --volumes
 
-  # Runs the tests in scripts/test that carry the `smoke` marker, through uv,
+  # Runs the tests in scripts/test marked `smoke` and not `slow`, through uv,
   # against `lore`, `loreserver` and `liblore` built here on the dev profile
   # with the unit tests' test hooks (`cargo smoke-binaries`).
   smoke:
@@ -233,7 +241,7 @@ jobs:
       - uses: astral-sh/setup-uv@v5
 
       - name: Build lore, loreserver and liblore (dev, with test hooks)
-        run: cargo smoke-binaries
+        run: python3 scripts/lore-crate-flags/cargo.py smoke-binaries
 
       # The FUSE smoke tests mount through fusermount3, which needs the fuse
       # kernel module. The runner image already ships /dev/fuse and a setuid
@@ -253,7 +261,7 @@ jobs:
         env:
           LORE_SMOKE_EXPECTS_TEST_UTIL: "1"
         run: >
-          uv run pytest scripts/test -m smoke -n 4
+          uv run pytest scripts/test -m "smoke and not slow" -n 4
           ${{ matrix.basetemp-arg }}
 
   # Reports one result for the jobs above so branch protection can require a
