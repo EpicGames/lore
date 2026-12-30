@@ -29,19 +29,20 @@ runs a cargo command. Where the wrapper isn't compiled yet, the script compiles 
 process it started, which a signal stops as it stops a build. `--jobs` passes `-j` to both builds.
 
 `--unit` then runs the unit suite (`cargo unit`), and `--smoke` the smoke suite (`uv run pytest
-scripts/test/` and the options after `--`), whose default `--lore-client-binary` and
-`--lore-server-binary`, `debug`, name the binaries and `liblore` the binaries' build wrote. The
-smoke suite runs without `LORE_EXECUTABLE_PATH`, `LORE_SERVER_EXECUTABLE_PATH` and
-`LORE_LIBRARY_PATH`, which would name other binaries and another `liblore`, and with
-`LORE_SMOKE_EXPECTS_TEST_UTIL` set, so that the smoke session ends before its tests unless the
-`lore`, `loreserver` and `liblore` it resolves, whichever option or variable names them, were built
-with `test-util`, the C API's tests fail without `liblore` rather than skip, and
-`test_liblore_tls.py` checks that it was built with `test-util`. Where the options after
-`--` name a test file or node ID in `scripts/test/`, the suite runs those in place of the whole
-directory. The exit status is the unit tests' build's where it failed, else 1 where a file built
-without `test-util` can't be removed, else the binaries' build's, else 1 where an artifact the
-smoke suite runs wasn't built with `test-util`, else the unit suite's, else the smoke suite's,
-else 0; a process a signal ended counts as 128 plus the signal.
+scripts/test/ -m "smoke and not slow"` and the options after `--`), whose default
+`--lore-client-binary` and `--lore-server-binary`, `debug`, name the binaries and `liblore` the
+binaries' build wrote. The smoke suite runs without `LORE_EXECUTABLE_PATH`,
+`LORE_SERVER_EXECUTABLE_PATH` and `LORE_LIBRARY_PATH`, which would name other binaries and another
+`liblore`, and with `LORE_SMOKE_EXPECTS_TEST_UTIL` set, so that the smoke session ends before its
+tests unless the `lore`, `loreserver` and `liblore` it resolves, whichever option or variable names
+them, were built with `test-util`, the C API's tests fail without `liblore` rather than skip, and
+`test_liblore_tls.py` checks that it was built with `test-util`. Where the options after `--` name
+a test file, directory or node ID in `scripts/test/`, the suite runs every test of those, whatever
+its marks, and where they hold a `-m` of their own, only the tests it selects. The exit status is
+the unit tests' build's where it failed, else 1 where a file built without `test-util` can't be
+removed, else the binaries' build's, else 1 where an artifact the smoke suite runs wasn't built
+with `test-util`, else the unit suite's, else the smoke suite's, else 0; a process a signal ended
+counts as 128 plus the signal.
 
 Ctrl+C, and Ctrl+Break on Windows, stops the running cargo or pytest, and each ends as it sees fit
 (the smoke suite stops its servers first). On Linux and macOS the terminal's SIGINT reaches them as
@@ -105,6 +106,7 @@ TEST_BUILD = ["test", "--no-run"]
 BINARY_BUILD = ["smoke-binaries"]
 SMOKE_SUITE = ["uv", "run", "pytest"]
 SMOKE_TESTS = ROOT / "scripts" / "test"
+SMOKE_MARKS = "smoke and not slow"
 # The variables that name the binaries the smoke suite runs ahead of `--lore-client-binary` and
 # `--lore-server-binary`, and the `liblore` its tests use ahead of the one beside the client
 # binary. The smoke suite runs without them, so that it runs the binaries and `liblore` the
@@ -191,15 +193,18 @@ def remove_from_deps(binaries: Path) -> None:
 
 
 def smoke_suite(pytest_args: list[str]) -> list[str]:
-    """The command that runs the smoke suite with `pytest_args`: every test in `scripts/test/`,
-    unless an argument names a test file, directory or node ID in it."""
+    """The command that runs the smoke suite with `pytest_args`: the tests in `scripts/test/` that
+    `SMOKE_MARKS` selects, or an `-m` in `pytest_args`, since pytest uses the last one. Where an
+    argument names a test file, directory or node ID in it, every test of those, unless an `-m` in
+    `pytest_args` selects some."""
     names_tests = any(
         not arg.startswith("-")
         and (path := ROOT / arg.split("::")[0]).resolve().is_relative_to(SMOKE_TESTS)
         and path.exists()
         for arg in pytest_args
     )
-    return SMOKE_SUITE + ([] if names_tests else ["scripts/test/"]) + pytest_args
+    selection = [] if names_tests else ["scripts/test/", "-m", SMOKE_MARKS]
+    return SMOKE_SUITE + selection + pytest_args
 
 
 def status(code: int) -> int:

@@ -6,7 +6,7 @@ How to build Lore for development, run its tests, and run the suites that a chan
 
 Build and run tests on the `dev` profile, one test or a full suite, unit and smoke alike. It optimizes the code, and compiles incrementally and without link-time optimization, so a rebuild after an edit is short. Don't build or test on `release`, the shipped build's profile, to iterate: it takes much longer to build, and only the nightly release workflow runs the unit suite on it. A `dev` build keeps debug assertions, and an integer overflow panics in it and wraps in `release`.
 
-While iterating, run only the tests the change touches: a unit test by its name, a smoke test by its node ID. Run the full unit and smoke suites once the change is done.
+While iterating, run only the tests the change touches: a unit test by its name, a smoke test by its node ID. Run the full unit suite and the smoke tests once the change is done.
 
 `dev.py` in the repository's root is the entry point. Each subcommand prints the command it runs, runs it in the root with the arguments after the subcommand (`check` takes none), and exits with its status. On Windows, run `python dev.py`.
 
@@ -39,7 +39,7 @@ python3 dev.py smoke -- "scripts/test/<file>.py::<test>"
 # The full unit suite, its test binaries in parallel
 python3 dev.py unit
 
-# The full unit and smoke suites, from one build
+# The full unit suite and the smoke tests, from one build
 python3 dev.py test
 ```
 
@@ -52,7 +52,7 @@ The unit tests' build turns on each crate's test hooks, its `test-util` feature.
 - The smoke tests run binaries that carry test hooks. [Test points stay inert unless a test arms them](testing.md#test-points-stay-inert-unless-a-test-arms-them) keeps the hooks from changing what the binaries do.
 - A plain `cargo build` builds without test hooks, as the shipped binaries are built. Cargo keeps its crates beside the others, so switching between the two compiles no crate again.
 - `liblore`, and on Windows each executable, has one file for both. The last build wrote it: to use a plain `liblore` after `cargo smoke-binaries`, run `cargo build` last.
-- `uv run pytest scripts/test/` runs the smoke suite against the binaries already in `target/debug`, and checks for their test hooks only where `LORE_SMOKE_EXPECTS_TEST_UTIL` is set. GitHub's change-request smoke job sets it, after `cargo smoke-binaries`.
+- `uv run pytest scripts/test/` runs every test there, the slow ones included, against the binaries already in `target/debug`, and checks for their test hooks only where `LORE_SMOKE_EXPECTS_TEST_UTIL` is set. GitHub's change-request smoke job sets it, after `cargo smoke-binaries`.
 - In such a run, the smoke tests of the C API load `liblore` from the path in `LORE_LIBRARY_PATH`, else from beside the client binary, and skip without it.
 
 Cargo locks a target directory's `debug` directory for the whole of a build, so a second build, check or lint there waits. Give your editor a target directory of its own, such as with rust-analyzer's `rust-analyzer.cargo.targetDir` setting.
@@ -197,11 +197,12 @@ Wall-clock benchmarks on a shared machine vary by more than the regressions wort
 The suite needs Python 3.13 or 3.14 and `uv`. Install the dependencies with `uv sync`. The options of pytest go after `--`:
 
 ```bash
-# All smoke tests, against a local server and the binaries the script builds
+# The tests marked smoke and not slow, against a local server and the binaries the script builds
 python3 dev.py smoke
 
-# Only the tests marked smoke
-python3 dev.py smoke -- -m smoke
+# The slow tests, which a run leaves out unless -m selects them or
+# their file, directory or node ID is given
+python3 dev.py smoke -- -m slow
 
 # In parallel
 python3 dev.py smoke -- -n auto
@@ -230,7 +231,7 @@ The mounting tests in `test_swfs.py` carry the `swfs` marker and run on Windows.
 1. The SWFS library, `swfs.lib`, from `lore-revision/native/swfs/win64` or the directory `SWFS_LIB_DIR` names.
 2. The `epicvfs` driver running. It installs from `EpicVFS.exe` and starts on demand: run `sc start epicvfs` from an elevated session.
 
-Without the driver a mount hangs until the per-test limit. On a machine without it, deselect the smoke tests with `-m "smoke and not swfs"`, and set `LORE_TEST_NO_SWFS=1` for the Rust tests that mount, which then return at once and test nothing.
+Without the driver a mount hangs until the per-test limit. On a machine without it, deselect the smoke tests with `-m "smoke and not slow and not swfs"`, and set `LORE_TEST_NO_SWFS=1` for the Rust tests that mount, which then return at once and test nothing.
 
 ### Running the FUSE tests
 
@@ -257,7 +258,7 @@ LORE_UDS_CONTAINER_IMAGE=ubuntu:26.04 uv run pytest scripts/test/test_uds_contai
 `LORE_TEST_SHARED_SERVICE=1` starts one service from the build under test and runs every command in it, except in tests that manage a service of their own through `lore_service_runner` or are marked `runs_in_process(reason)`:
 
 ```bash
-LORE_TEST_SHARED_SERVICE=1 python3 dev.py smoke -- -m smoke -n 4
+LORE_TEST_SHARED_SERVICE=1 python3 dev.py smoke -- -n 4
 ```
 
 A service that stops partway fails the tests that follow and isn't replaced. Each run has a socket and a global directory of its own, so several runs proceed side by side. The run stops the service when it ends, on Ctrl+C, SIGTERM or SIGHUP as well.
@@ -270,7 +271,7 @@ service_dir=$(mktemp -d)
 LORE_SERVICE_SOCKET=lore_service-smoke LORE_GLOBAL_PATH=$service_dir \
     LORE_AUTH_PATH=$service_dir LORE_AUTH_STORE=fallback LORE_LOG_FILE=0 \
     target/debug/lore service run &
-LORE_TEST_SERVICE_SOCKET=lore_service-smoke python3 dev.py smoke -- -m smoke -n 4
+LORE_TEST_SERVICE_SOCKET=lore_service-smoke python3 dev.py smoke -- -n 4
 ```
 
 ### Running every test over virtual instances
@@ -278,7 +279,7 @@ LORE_TEST_SERVICE_SOCKET=lore_service-smoke python3 dev.py smoke -- -m smoke -n 
 `LORE_TEST_VFS` names the VFS for every repository a test creates or clones through the harness without naming one. The service mounts a virtual instance, so the run needs one:
 
 ```bash
-LORE_TEST_SHARED_SERVICE=1 LORE_TEST_VFS=fuse python3 dev.py smoke -- -m smoke -n 4
+LORE_TEST_SHARED_SERVICE=1 LORE_TEST_VFS=fuse python3 dev.py smoke -- -n 4
 ```
 
 A test that clones bare, untracked or as a dry run keeps that form. A repository the run makes virtual gets a shared store of its own, `<path>.store`, unless the test asks for one. The harness detaches every Lore mount below a test's directories before it removes them.

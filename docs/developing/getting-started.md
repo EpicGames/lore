@@ -74,7 +74,7 @@ python3 dev.py smoke   # python3 scripts/build-both.py --smoke
 The SWFS smoke tests run on Windows and need the EpicVFS driver, which isn't publicly available. Without it, skip them:
 
 ```sh
-python3 dev.py smoke -- -m "smoke and not swfs"
+python3 dev.py smoke -- -m "smoke and not slow and not swfs"
 ```
 
 `scripts/build-both.py` checks that the binaries and `liblore` it runs the smoke suite on were built with `test-util`. The binaries of a plain `cargo build`, which have no test hooks, serve too, run with `uv run pytest scripts/test/` outside that check: a plain `cargo build` writes them to `target/debug` as well, and on Linux links `liblore` again over the other variant's, so the `liblore` there is that of the build that ran last.

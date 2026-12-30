@@ -30,9 +30,11 @@ Any argument that isn't `workers=N` is treated as a test filter and passed to py
 - **Test function name**: `test_basic_put` — runs tests matching that name
 - **Compound expressions**: `test_replication and test_basic` — combines filters with `and`, `or`, `not`
 
+A filter that matches only tests marked `slow` selects none, and pytest exits with 5. Add `-m slow`.
+
 Examples:
-- `/smoke-tests` — all smoke tests, sequential, **dev build** (no filter)
-- `/smoke-tests workers=9` — all smoke tests, 9 parallel workers, **dev build** (no filter)
+- `/smoke-tests` — the smoke tests, sequential, **dev build** (no filter)
+- `/smoke-tests workers=9` — the smoke tests, 9 parallel workers, **dev build** (no filter)
 - `/smoke-tests test_replication` — replication tests, sequential, **dev build**
 - `/smoke-tests workers=4 test_replication` — replication tests, 4 workers, **dev build**
 - `/smoke-tests test_basic_put` — `test_basic_put`, **dev build**
@@ -45,18 +47,18 @@ Examples:
 Split the provided arguments on whitespace:
 
 1. **Arguments matching `workers=N`** set the xdist worker count. If none is given, no `-n` flag is added (sequential execution).
-2. **All other arguments** are treated as a pytest `-k` test filter. If none is given, no `-k` flag is added (all smoke tests run).
+2. **All other arguments** are treated as a pytest `-k` test filter. If none is given, no `-k` flag is added (the smoke tests run).
 
 ### Step 2: Build and Run
 
 Run the build and the smoke tests in one command. Append `-n ${WORKERS}` if workers was specified, and `-k "${TEST_FILTER}"` if a test filter was provided. Do not pass `--lore-remote-*-port` or `--lore-remote-url` (the harness allocates ports dynamically), nor `--lore-client-binary` or `--lore-server-binary`: the script runs the suite on the binaries its build wrote, and the suite's check fails a run on binaries built without `test-util`.
 
-**Base command (sequential, all smoke tests):**
+**Base command (sequential):**
 ```bash
-python3 dev.py smoke -- -m=smoke --log-cli-level=INFO
+python3 dev.py smoke -- --log-cli-level=INFO
 ```
 
-It runs `python3 scripts/build-both.py --smoke -- -m=smoke --log-cli-level=INFO`.
+It runs `python3 scripts/build-both.py --smoke -- --log-cli-level=INFO`, which selects the tests marked `smoke` and not `slow`.
 
 **With workers (parallel execution):** append `-n ${WORKERS}`
 
@@ -64,7 +66,7 @@ It runs `python3 scripts/build-both.py --smoke -- -m=smoke --log-cli-level=INFO`
 
 Example: 4 workers, filter `test_replication`:
 ```bash
-python3 dev.py smoke -- -m=smoke --log-cli-level=INFO \
+python3 dev.py smoke -- --log-cli-level=INFO \
   -n 4 \
   -k "test_replication"
 ```
@@ -84,8 +86,8 @@ If a build or the tests fail:
 ## Notes
 
 - The smoke tests run the `lore` and `loreserver` binaries and `liblore` that the script's build wrote to `debug` in the target directory, `./target/debug/` unless `CARGO_TARGET_DIR` names another
-- To run the full unit suite as well, use `python3 dev.py test -- -m smoke` (`python3 scripts/build-both.py --unit --smoke -- -m smoke`), which runs the build both suites share and then both suites, as `running-tests.md` describes in *One build for both suites*
-- Tests marked `swfs` need the EpicVFS driver (Windows only). If the machine lacks the driver, use `-m "smoke and not swfs"` in place of `-m=smoke`.
+- To run the full unit suite as well, use `python3 dev.py test` (`python3 scripts/build-both.py --unit --smoke`), which runs the build both suites share and then both suites, as `running-tests.md` describes in *One build for both suites*
+- Tests marked `swfs` need the EpicVFS driver (Windows only). If the machine lacks the driver, add `-m "smoke and not slow and not swfs"`.
 - Read relevant code standards from `docs/developing/code-standards/` when fixing issues
 - **Use a 40-minute timeout** for the command, which builds and runs the tests
-- **Do not use `head` or `tail`** to view build or test output. Instead, redirect output to a timestamped temp file (e.g., `python3 dev.py smoke -- -m=smoke 2>&1 | tee /tmp/smoke-20260303-1425.log`) and use the Read tool to inspect the results. The timestamp disambiguates concurrent runs.
+- **Do not use `head` or `tail`** to view build or test output. Instead, redirect output to a timestamped temp file (e.g., `python3 dev.py smoke 2>&1 | tee /tmp/smoke-20260303-1425.log`) and use the Read tool to inspect the results. The timestamp disambiguates concurrent runs.

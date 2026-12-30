@@ -351,7 +351,7 @@ To investigate a failure, pass `--keep-test-data`.
 | --- | --- |
 | `@pytest.mark.smoke` | Smoke tests for basic functionality. Mark every test a smoke run should include. |
 | `@pytest.mark.swfs` | Tests that need the [EpicVFS driver](running-tests.md#running-the-swfs-tests) |
-| `@pytest.mark.slow` | Tests that take about 20 seconds or more on a CI runner. In a run on xdist workers (`-n`) they start first, with the xdist groups that hold one. |
+| `@pytest.mark.slow` | Tests that take about 20 seconds or more on a CI runner. `dev.py smoke` and `dev.py test` leave them out ([Running the smoke suite](running-tests.md#running-the-smoke-suite)). In a run on xdist workers (`-n`) they start first, with the xdist groups that hold one. |
 | `@pytest.mark.xdist_group(name)` | Tests that share a server, a service socket or a rig, which run on one worker. A test with several of these marks is in the group their names make, sorted and joined with `_`. A group that ran on more than one worker fails the run. |
 | `@pytest.mark.disable_auto_server` | Tests that need the `--disable-auto-server` option |
 | `@pytest.mark.verified_volume` | Tests that move the external root ([Scratch space on disk](#scratch-space-on-disk)) |

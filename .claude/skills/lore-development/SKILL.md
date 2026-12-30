@@ -57,7 +57,7 @@ You must review every change locally with the `review-change` skill (`.claude/sk
 
 ## Submitting a change
 
-1. Run the full unit and smoke suites with `python3 dev.py test`, with pytest's options after `--`, as in `python3 dev.py test -- -n 16`. Run the checks with `python3 dev.py check`.
+1. Run the full unit suite and the smoke tests with `python3 dev.py test`, with pytest's options after `--`, as in `python3 dev.py test -- -n 16`. Run the checks with `python3 dev.py check`.
 2. Verify the work by hand: run the changed behaviour and check the result. These steps become the CR's test plan.
 3. Commit with a message that carries no authorship or tool attribution, such as a `Written with`, `Generated with` or `Co-Authored-By` line. Record a co-author as revision metadata instead, with `lore revision metadata set co-author "<name> <email>"` before `lore commit`.
 4. Create the CR, with a description that follows `.crowd/change_request_template.md` and carries no such attribution either.

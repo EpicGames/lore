@@ -1019,29 +1019,28 @@ def test_sigterm_while_the_wrapper_compiles_ends_the_compiler_before_the_builds(
 
 @pytest.mark.smoke
 @pytest.mark.parametrize(
-    "pytest_args, runs_the_directory",
+    "pytest_args, selects",
     [
-        ([], True),
-        (["-n", "8", "-k", "clone"], True),
-        (["-m", "smoke", "lore"], True),
-        (["scripts/test/test_build_both.py"], False),
+        ([], ["scripts/test/", "-m", "smoke and not slow"]),
+        (["-n", "8", "-k", "clone"], ["scripts/test/", "-m", "smoke and not slow"]),
+        (["-m", "slow", "lore"], ["scripts/test/", "-m", "smoke and not slow"]),
+        (["scripts/test/test_build_both.py"], []),
         (
             [
                 "scripts/test/test_build_both.py::test_the_job_option_reaches_both_builds"
             ],
-            False,
+            [],
         ),
-        (["-n", "4", "scripts/test/link"], False),
+        (["-n", "4", "scripts/test/link"], []),
     ],
 )
-def test_the_smoke_suite_runs_the_tests_its_options_name_else_the_whole_directory(
-    pytest_args, runs_the_directory
+def test_the_smoke_suite_runs_the_tests_its_options_name_else_those_marked_smoke_and_not_slow(
+    pytest_args, selects
 ):
     """The suite runs with its default binary options, which name the binaries in `debug` in the
     target directory, where the binaries' build wrote them."""
     command = _build_both().smoke_suite(pytest_args)
-    assert command[len(command) - len(pytest_args) :] == pytest_args
-    assert ("scripts/test/" in command) == runs_the_directory
+    assert command == ["uv", "run", "pytest", *selects, *pytest_args]
     assert not any(
         arg.startswith(("--lore-client-binary", "--lore-server-binary"))
         for arg in command
