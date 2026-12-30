@@ -83,7 +83,11 @@ pub struct FileLockAcquireArgs {
     override_indeterminate: bool,
     /// User, by name or ID, the locks are held for, rather than the caller. Needs a repository
     /// Owner or Admin
-    #[clap(long, value_name = "user")]
+    #[clap(
+        long,
+        value_name = "user",
+        value_parser = clap::builder::NonEmptyStringValueParser::new()
+    )]
     owner: Option<String>,
 }
 
@@ -105,7 +109,11 @@ pub struct FileLockQueryArgs {
     #[arg(long, value_name = "branch-name")]
     branch: Option<String>,
     /// Owner to query locks belonging to them. Can't be combined with `--path`
-    #[arg(long, value_name = "owner-id")]
+    #[arg(
+        long,
+        value_name = "owner-id",
+        value_parser = clap::builder::NonEmptyStringValueParser::new()
+    )]
     owner: Option<String>,
     /// Path to query lock information on. Can't be combined with `--owner`
     #[arg(long, value_name = "path")]
@@ -121,7 +129,11 @@ pub struct FileLockReleaseArgs {
     #[clap(long, value_name = "branch")]
     branch: Option<String>,
     /// Owner of the lock
-    #[clap(long, value_name = "owner")]
+    #[clap(
+        long,
+        value_name = "owner",
+        value_parser = clap::builder::NonEmptyStringValueParser::new()
+    )]
     owner: Option<String>,
     /// With --force and no paths, release every lock this user, by name or ID, holds in the
     /// repository, on whichever branch holds it, and the user's reservations. With --dry-run, lists
