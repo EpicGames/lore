@@ -1020,6 +1020,20 @@ pub fn recorded_in<F: std::future::Future>(
     )
 }
 
+/// [`recorded`] with the default global arguments, in a call that `cancellation` cancels.
+#[allow(dead_code)]
+pub fn recorded_cancellable<F: std::future::Future>(
+    cancellation: lore_revision::runtime::Cancellation,
+    body: F,
+) -> impl std::future::Future<Output = (F::Output, Vec<lore_revision::interface::LoreEvent>)> {
+    recorded_as(
+        lore_revision::interface::LoreGlobalArgs::default(),
+        None,
+        Some(cancellation),
+        body,
+    )
+}
+
 /// [`recorded`], in a call with `environment` where one is given, which `cancellation` cancels
 /// where one is given.
 #[allow(dead_code)]

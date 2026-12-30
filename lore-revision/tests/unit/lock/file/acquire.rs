@@ -53,6 +53,8 @@ async fn acquire_named(
             paths: crate::helper::path_arguments(root, &[name]),
             branch: String::new(),
             owner: String::new(),
+            partial: false,
+            override_indeterminate: false,
         },
     )
     .await

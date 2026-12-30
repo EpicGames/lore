@@ -460,8 +460,14 @@ def parse_complete_json(output: str) -> dict | None:
     return entries[-1] if entries else None
 
 
+def _without_warnings(output: str) -> list[str]:
+    """The lines of `output` that aren't warnings, such as the one a lock command gives where it
+    uses the original lock service."""
+    return [line for line in output.strip().splitlines() if not line.startswith("[Warn]")]
+
+
 def parse_lock_acquire(output: str):
-    lines = output.strip().splitlines()
+    lines = _without_warnings(output)
     is_parsing_already_owned = False
     results = LockAcquire()
     for line in lines:
@@ -471,6 +477,8 @@ def parse_lock_acquire(output: str):
         if "Lock already owned on" in line:
             is_parsing_already_owned = True
             continue
+        if "Lock not acquired" in line or "Lock state unknown" in line:
+            break
         if is_parsing_already_owned:
             results.already_owned.append(line.strip())
         else:
@@ -478,20 +486,24 @@ def parse_lock_acquire(output: str):
     return results
 
 
+#: The line a forced release ends with, giving how many locks it released.
+RELEASED_TOTAL = re.compile(r"Released \d+ lock\(s\)")
+
+
 def parse_lock_release(output: str):
     if "Lock does not exist" in output:
         return LockRelease()
-    lines = output.strip().splitlines()
+    lines = _without_warnings(output)
     results = LockRelease()
     for line in lines:
-        if "Lock released on" in line:
+        if "Lock released on" in line or RELEASED_TOTAL.fullmatch(line.strip()):
             continue
         results.released.append(line.strip())
     return results
 
 
 def parse_lock_query(output: str) -> list[LockQuery]:
-    lines = output.strip().splitlines()
+    lines = _without_warnings(output)
     results = []
     for line in lines:
         if "Locks found" in line:
@@ -506,7 +518,7 @@ def parse_lock_query(output: str) -> list[LockQuery]:
 
 
 def parse_lock_status(output: str) -> list[LockStatus]:
-    lines = output.strip().splitlines()
+    lines = _without_warnings(output)
     results = []
     for line in lines:
         if "Files locked for edit" in line:

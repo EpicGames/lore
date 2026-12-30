@@ -1,0 +1,294 @@
+# SPDX-FileCopyrightText: 2026 Epic Games, Inc.
+# SPDX-License-Identifier: MIT
+"""`lore lock` against a server that serves causal locks, and a client of the original lock
+service beside it."""
+
+import hashlib
+import logging
+import re
+from types import SimpleNamespace
+
+import pytest
+from error_types import LOCK_CONTENTION, LoreException
+from grpc_probe import call, repository_metadata
+from lore_parsers import parse_jsonl
+from lore_server import (
+    _kill_server_by_pid,
+    allocate_free_port,
+    generate_server_config,
+    launch_lore_server,
+)
+from protobuf_wire import (
+    encode_bytes_field,
+    encode_string_field,
+    field_message,
+    field_string,
+    parse_fields,
+)
+
+from lore import Lore
+
+logger = logging.getLogger(__name__)
+
+pytestmark = pytest.mark.xdist_group("lock_causal")
+
+#: The server setting under which Lore Server serves causal locks and says so to clients.
+CAUSAL_LOCKS_SETTING = "LORE__ENVIRONMENT__CONFIG__CAUSAL_LOCKS"
+
+LEGACY_LOCK = "/urc.lock.LockService/Lock"
+LEGACY_QUERY = "/urc.lock.LockService/Query"
+
+
+#: The server setting that caps the entries of one acquisition stream.
+ENTRY_CAP_SETTING = "LORE__CAUSAL_LOCK_SERVICE__MAX_ACQUIRE_ENTRIES"
+
+
+def serve_causal_locks(request, tmp_path_factory, lore_server_executable_path, settings):
+    """Runs a server that serves causal locks, with the extra `settings`, for the life of the
+    generator."""
+    shared_port = allocate_free_port()
+    ports = {
+        "quic": shared_port,
+        "grpc": shared_port,
+        "http": allocate_free_port(),
+        "internal": allocate_free_port(),
+    }
+    server_root, server_env = generate_server_config(request, tmp_path_factory, ports)
+    server_env[CAUSAL_LOCKS_SETTING] = "true"
+    server_env.update(settings)
+    server_proc, server_log_path, server_log_fd = launch_lore_server(
+        server_root, server_env, lore_server_executable_path
+    )
+    try:
+        yield SimpleNamespace(
+            remote_url=f"lore://127.0.0.1:{shared_port}/",
+            target=f"127.0.0.1:{shared_port}",
+        )
+    finally:
+        _kill_server_by_pid(server_proc.pid, server_log_path, label="causal lock server")
+        server_log_fd.close()
+
+
+@pytest.fixture(scope="module")
+def causal_server(request, tmp_path_factory, lore_server_executable_path):
+    """A server that serves causal locks."""
+    yield from serve_causal_locks(request, tmp_path_factory, lore_server_executable_path, {})
+
+
+@pytest.fixture(scope="module")
+def capped_server(request, tmp_path_factory, lore_server_executable_path):
+    """A server that serves causal locks and takes one entry in an acquisition stream."""
+    yield from serve_causal_locks(
+        request, tmp_path_factory, lore_server_executable_path, {ENTRY_CAP_SETTING: "1"}
+    )
+
+
+@pytest.fixture
+def causal_repo(causal_server, new_lore_repo):
+    """A repository on the causal lock server whose `.psd` files are unmergeable, with two of them
+    pushed on `main`."""
+
+    def _causal_repo() -> Lore:
+        repo: Lore = new_lore_repo(remote_url=causal_server.remote_url)
+        repo.repository_metadata_set(["unmergeable", "psd"])
+        repo.write_commit_push("Art", {"art/a.psd": "a\n", "art/b.psd": "b\n"})
+        return repo
+
+    return _causal_repo
+
+
+def acquired(output: str) -> list[str]:
+    """The paths a lock acquisition's JSON output reports acquired."""
+    return sorted(event["path"] for event in parse_jsonl(output, "lockFileAcquire"))
+
+
+def held(repo: Lore, paths: list[str]) -> list[str]:
+    """Which of `paths` `lore lock status` reports locked."""
+    return sorted(
+        event["path"]
+        for event in parse_jsonl(repo.lock_status(paths, json=True), "lockFileStatus")
+    )
+
+
+def released_counts(output: str) -> list[int]:
+    """The count of each `Released N lock(s)` line of a forced release's text output."""
+    return [
+        int(match.group(1))
+        for line in output.splitlines()
+        if (match := re.fullmatch(r"Released (\d+) lock\(s\)", line.strip()))
+    ]
+
+
+def failed_with(command) -> int:
+    """The exit status of `command`, which must fail."""
+    with pytest.raises(LoreException) as refused:
+        command()
+    return refused.value.returncode
+
+
+@pytest.mark.smoke
+def test_acquire_status_query_and_release_take_causal_locks(causal_repo):
+    """Against a server that serves causal locks, `lore lock acquire` takes each file's lock,
+    `status` and `query` report them, the query listing the current branch's scope with no
+    `--branch` and `status` reporting a path the revision doesn't hold as ignored, and `release`
+    releases them."""
+    repo = causal_repo()
+    paths = ["art/a.psd", "art/b.psd"]
+
+    assert acquired(repo.lock_acquire(paths, json=True)) == paths
+    assert held(repo, paths) == paths
+    status = repo.lock_status([*paths, "art/missing.psd"], json=True)
+    assert [event["path"] for event in parse_jsonl(status, "pathIgnore")] == ["art/missing.psd"]
+    listed = parse_jsonl(repo.lock_query(json=True), "lockFileQuery")
+    assert sorted(event["path"] for event in listed) == paths
+
+    released = parse_jsonl(repo.lock_release(paths, json=True), "lockFileRelease")
+    assert sorted(event["path"] for event in released) == paths
+    assert held(repo, paths) == []
+
+
+@pytest.mark.smoke
+def test_a_forced_release_ends_with_how_many_locks_it_released(new_lore_repo):
+    """A forced release ends its text output with the line `Released N lock(s)`, the count of the
+    locks it released, which scripts read. The smoke server leaves `causal_locks` unset, so the
+    client chooses the original lock service, which prints the line too."""
+    repo: Lore = new_lore_repo()
+    paths = ["art/a.psd", "art/b.psd"]
+    repo.write_commit_push("Art", {path: f"{path}\n" for path in paths})
+    repo.lock_acquire(paths)
+
+    output = repo.run(["lock", "release", *paths], force=True)
+    assert released_counts(output) == [len(paths)]
+
+
+@pytest.mark.smoke
+def test_a_forced_release_without_authentication_releases_the_callers_own_locks(causal_repo):
+    """Against a causal lock server without authentication, which records every caller as one
+    user, a forced release releases the caller's own locks, named by path and as the branch's
+    whole set alike."""
+    repo = causal_repo()
+    repo.lock_acquire(["art/a.psd", "art/b.psd"])
+
+    assert released_counts(repo.run(["lock", "release", "art/a.psd"], force=True)) == [1]
+    assert held(repo, ["art/a.psd", "art/b.psd"]) == ["art/b.psd"]
+    assert released_counts(repo.run(["lock", "release"], force=True)) == [1]
+    assert held(repo, ["art/a.psd", "art/b.psd"]) == []
+
+
+@pytest.mark.smoke
+def test_a_denial_takes_no_lock_unless_partial(causal_repo):
+    """A file another branch of the scope holds is denied for contention: the acquisition fails
+    and takes no lock by default, and with `--partial` takes the locks the server grants."""
+    repo = causal_repo()
+    repo.lock_acquire("art/a.psd")
+    other = repo.clone()
+    other.branch_create("other")
+    other.push()
+
+    assert failed_with(lambda: other.lock_acquire(["art/a.psd", "art/b.psd"])) == LOCK_CONTENTION
+    assert held(other, ["art/b.psd"]) == []
+
+    assert (
+        failed_with(lambda: other.run(["lock", "acquire", "art/a.psd", "art/b.psd", "--partial"]))
+        == LOCK_CONTENTION
+    )
+    assert held(other, ["art/b.psd"]) == ["art/b.psd"]
+
+
+#: The `lore_lock_file_not_acquired_reason_t` values the tests read.
+REASON_CONTENTION = 1
+REASON_CANCELLED = 8
+
+
+@pytest.mark.smoke
+def test_a_file_not_acquired_has_its_reason(causal_repo):
+    """Each file an acquisition doesn't take is reported with its reason: the contended file as
+    contention, and the file granted beside it as cancelled with its transaction."""
+    repo = causal_repo()
+    repo.lock_acquire("art/a.psd")
+    other = repo.clone()
+    other.branch_create("other")
+    other.push()
+
+    output = other.run(["lock", "acquire", "art/a.psd", "art/b.psd"], json=True, check=False)
+    reasons = {
+        event["path"]: event["reason"] for event in parse_jsonl(output, "lockFileNotAcquired")
+    }
+    assert reasons == {"art/a.psd": REASON_CONTENTION, "art/b.psd": REASON_CANCELLED}
+    assert acquired(output) == []
+
+
+@pytest.mark.smoke
+def test_a_file_cancelled_with_its_transaction_is_listed(causal_repo):
+    """The text output of an acquisition lists the file it didn't take because its transaction
+    was cancelled, beside the denial of the contended file."""
+    repo = causal_repo()
+    repo.lock_acquire("art/a.psd")
+    other = repo.clone()
+    other.branch_create("other")
+    other.push()
+
+    output = other.run(["lock", "acquire", "art/a.psd", "art/b.psd"], check=False)
+    assert any(line.strip().endswith("art/b.psd") for line in output.splitlines())
+
+
+@pytest.mark.smoke
+def test_a_set_past_the_cap_is_acquired_in_parts(capped_server, new_lore_repo):
+    """Against a server that takes one entry in an acquisition, `lore lock acquire` of three files
+    takes them in parts, one transaction each, and acquires every one."""
+    repo: Lore = new_lore_repo(remote_url=capped_server.remote_url)
+    repo.repository_metadata_set(["unmergeable", "psd"])
+    paths = ["art/a.psd", "art/b.psd", "art/c.psd"]
+    repo.write_commit_push("Art", {path: f"{path}\n" for path in paths})
+
+    assert acquired(repo.lock_acquire(paths, json=True)) == paths
+    assert held(repo, paths) == paths
+
+
+def legacy_resource(branch: bytes, description: str) -> bytes:
+    """A `urc.lock.Resource` of `description` on `branch`, with a 32-byte hash of `description`, which
+    the original lock service keys the resource by and doesn't check."""
+    return (
+        encode_bytes_field(1, branch)
+        + encode_bytes_field(2, hashlib.sha256(description.encode()).digest())
+        + encode_string_field(3, description)
+    )
+
+
+def legacy_locks(target: str, repository: str, branch: bytes) -> list[str]:
+    """The descriptions of the locks the original lock service holds on `branch`."""
+    status, body, details = call(
+        target, LEGACY_QUERY, encode_bytes_field(1, branch), repository_metadata(repository)
+    )
+    assert status.name == "OK", details
+    locks = parse_fields(body).get(1, [])
+    return sorted(
+        field_string(field_message(parse_fields(lock), 1) or {}, 3)
+        for lock in locks
+        if isinstance(lock, bytes)
+    )
+
+
+@pytest.mark.smoke
+def test_an_original_client_and_a_causal_client_each_keep_their_own_locks(
+    causal_server, causal_repo
+):
+    """On one server, a client of the original lock service takes and lists its locks by path as
+    it always has, while the CLI takes causal locks, which the original service doesn't list."""
+    repo = causal_repo()
+    repository = repo.get_id()
+    branch = bytes.fromhex(parse_jsonl(repo.branch_info(json=True), "branchInfo")[0]["id"])
+
+    status, _, details = call(
+        causal_server.target,
+        LEGACY_LOCK,
+        encode_bytes_field(1, legacy_resource(branch, "legacy.bin")),
+        repository_metadata(repository),
+    )
+    assert status.name == "OK", details
+    assert acquired(repo.lock_acquire("art/a.psd", json=True)) == ["art/a.psd"]
+
+    assert legacy_locks(causal_server.target, repository, branch) == ["legacy.bin"]
+    assert held(repo, ["art/a.psd"]) == ["art/a.psd"]
+    listed = [event["path"] for event in parse_jsonl(repo.lock_query(json=True), "lockFileQuery")]
+    assert listed == ["art/a.psd"]

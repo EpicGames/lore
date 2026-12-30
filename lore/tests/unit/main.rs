@@ -15,10 +15,16 @@ mod branch;
 mod call;
 mod call_delegation;
 mod cancel;
+#[allow(dead_code, unused_imports)]
+mod check_sweep {
+    mod fixture;
+    pub(crate) use fixture::*;
+}
 mod close_race;
 mod file;
 mod file_write;
 mod in_memory;
+mod lock;
 mod log;
 mod metadata;
 mod remote;

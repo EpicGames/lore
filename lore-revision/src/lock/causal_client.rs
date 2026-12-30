@@ -1,5 +1,947 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
-//! The lock commands' client of the causal lock service, `lore.lock.v1`.
+//! The lock commands through the causal lock service, `lore.lock.v1`, which a client uses where
+//! the server says it serves it, and the choice between it and the original lock service.
+use std::collections::HashMap;
+use std::sync::Arc;
 
+use bytes::Bytes;
+use lore_base::types::Context;
+use lore_error_set::prelude::*;
+use lore_proto::lore::lock::v1;
+use lore_transport::Connection;
+use lore_transport::EnvironmentConfig;
+use lore_transport::grpc::causal_lock_client::REQUEST_FILES;
+
+use crate::errors::*;
+use crate::event;
+use crate::event::LoreErrorCode;
+use crate::interface::LoreString;
+use crate::lock::file::acquire::AcquireError;
+use crate::lock::file::acquire::LoreLockFileAcquireBeginEventData;
+use crate::lock::file::acquire::LoreLockFileAcquireEventData;
+use crate::lock::file::acquire::LoreLockFileNotAcquiredEventData;
+use crate::lock::file::acquire::LoreLockFileNotAcquiredReason;
+use crate::lock::file::query::LoreLockFileQueryBeginEventData;
+use crate::lock::file::query::LoreLockFileQueryEventData;
+use crate::lock::file::release::LoreLockFileReleaseBeginEventData;
+use crate::lock::file::release::LoreLockFileReleaseEventData;
+use crate::lock::file::status::LoreLockFileStatusBeginEventData;
+use crate::lock::file::status::LoreLockFileStatusEventData;
+use crate::lore::BranchId;
+use crate::lore::execution_context;
+use crate::lore_debug;
+use crate::lore_error;
+use crate::lore_warn;
+use crate::node::BLOCK_NODE_COUNT;
+use crate::path::emit_path_ignore;
+use crate::repository::RepositoryContext;
+use crate::runtime::check_cancelled;
+use crate::scope::ScopeId;
+use crate::state::State;
+use crate::state::StateError;
+use crate::util::path::RelativePath;
+
+pub mod acquisition;
+pub mod denial;
 pub mod route;
+
+use acquisition::AcquirePolicy;
+use acquisition::Acquisition;
+use acquisition::FileState;
+use acquisition::RepositoryOutcome;
+use acquisition::acquire_routed;
+use acquisition::granted;
+use denial::DenialReads;
+use route::Routes;
+
+/// The lock service a command's lock requests go to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LockSurface {
+    /// The causal lock service, `lore.lock.v1`.
+    Causal,
+    /// The original lock service, `urc.lock`.
+    Original,
+}
+
+/// The lock service the requests of a command go to, on a server whose environment is
+/// `environment`: the causal one where it says it serves it, else the original one.
+///
+/// Choosing the original one warns that the locks the command takes or reports have no causal
+/// protection, so a command calls this once and passes the choice to what it shares with other
+/// commands.
+pub fn lock_surface(environment: &EnvironmentConfig) -> LockSurface {
+    if environment.causal_locks() {
+        return LockSurface::Causal;
+    }
+    lore_warn!("{ORIGINAL_LOCK_SERVICE_WARNING}");
+    LockSurface::Original
+}
+
+/// The warning [`lock_surface`] gives where it chooses the original lock service.
+pub const ORIGINAL_LOCK_SERVICE_WARNING: &str = "The server doesn't serve causal locks, so this \
+     command uses the original lock service, whose locks aren't checked against the file's chain \
+     latest";
+
+/// The error an acquisition fails with for the denial `reason`, carrying `message`. A reason that
+/// names no denial reads as contention.
+fn denial_error(reason: LoreLockFileNotAcquiredReason, message: String) -> AcquireError {
+    match reason {
+        LoreLockFileNotAcquiredReason::ChainBehind => LockChainBehind { denial: message }.into(),
+        LoreLockFileNotAcquiredReason::Indeterminate => {
+            LockIndeterminate { denial: message }.into()
+        }
+        LoreLockFileNotAcquiredReason::NotInBranch => FileNotFound { resource: message }.into(),
+        LoreLockFileNotAcquiredReason::NotUnmergeable => {
+            InvalidArguments { reason: message }.into()
+        }
+        _ => LockContention { denial: message }.into(),
+    }
+}
+
+/// What reading the paths a lock command names can fail with.
+#[error_set]
+pub enum LockPathError {
+    InvalidArguments,
+    InvalidPath,
+}
+
+/// The paths of `paths`, user paths, as paths of the instance of `repository`.
+pub fn relative_paths(
+    repository: &Arc<RepositoryContext>,
+    paths: &[LoreString],
+) -> Result<Vec<RelativePath>, LockPathError> {
+    let root = repository.require_path()?;
+    paths
+        .iter()
+        .map(|path| {
+            RelativePath::new_from_user_path(root, path.as_str())
+                .forward_with::<LockPathError, _>(|| format!("Invalid path: {}", path.as_str()))
+        })
+        .collect()
+}
+
+/// The committed revision of the instance of `repository`, which the causal lock service resolves
+/// entries against, and the branch the instance is on.
+pub async fn committed_tree(
+    repository: &Arc<RepositoryContext>,
+) -> Result<(Arc<State>, BranchId), StateError> {
+    let (revision, branch) = crate::instance::load_current_anchor(repository)
+        .await
+        .forward::<StateError>("reading the revision the instance is on")?;
+    Ok((
+        State::deserialize(repository.clone(), revision).await?,
+        branch,
+    ))
+}
+
+/// The requests of one `Status` stream that ask about each of `file_ids` in `scope`, as few as
+/// [`REQUEST_FILES`] allows, each naming `scope`, 16 bytes a request, as one stream reads one scope
+/// and a server may read the scope of each request.
+pub fn status_requests(
+    scope: ScopeId,
+    file_ids: impl Iterator<Item = Bytes>,
+) -> Vec<v1::StatusRequest> {
+    let scope_id: Bytes = scope.into();
+    let (fewest, most) = file_ids.size_hint();
+    let mut requests = Vec::with_capacity(most.unwrap_or(fewest).div_ceil(REQUEST_FILES));
+    let mut file_ids = file_ids.peekable();
+    while file_ids.peek().is_some() {
+        requests.push(v1::StatusRequest {
+            scope_id: scope_id.clone(),
+            file_ids: file_ids.by_ref().take(REQUEST_FILES).collect(),
+        });
+    }
+    requests
+}
+
+/// The position in `entries`, in file-id order, of the entry of `file_id`.
+pub fn entry_of(entries: &[route::LockEntry], file_id: &[u8]) -> Option<usize> {
+    entries
+        .binary_search_by(|entry| entry.file_id.as_ref().cmp(file_id))
+        .ok()
+}
+
+/// The file ids of a run of entries in one buffer, so that each id a request carries is a slice of
+/// it, which allocates nothing, rather than an allocation of its own.
+pub struct FileIds(Bytes);
+
+impl FileIds {
+    /// The file ids of `entries`, in their order, at one allocation.
+    pub fn of<'a>(entries: impl ExactSizeIterator<Item = &'a route::LockEntry>) -> Self {
+        let mut ids = Vec::with_capacity(entries.len() * size_of::<Context>());
+        for entry in entries {
+            ids.extend_from_slice(entry.file_id.as_ref());
+        }
+        Self(Bytes::from(ids))
+    }
+
+    /// The id at position `at`.
+    pub fn get(&self, at: usize) -> Bytes {
+        let start = at * size_of::<Context>();
+        self.0.slice(start..start + size_of::<Context>())
+    }
+
+    /// Each id, in order.
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = Bytes> + '_ {
+        (0..self.0.len() / size_of::<Context>()).map(|at| self.get(at))
+    }
+}
+
+/// Acquires the locks of `routes` for their branches under `policy`, on the lock service
+/// `lock_for` connects for each repository ([`acquire_routed`]), and reports every file through
+/// one event: acquired and already held through `LockFileAcquireBegin` and `LockFileAcquire`, in
+/// path order, and each file not acquired, or whose lock is unknown, through `LockFileNotAcquired`,
+/// in the order the acquisition takes them. Logs the message of each denial but the one it fails
+/// with, and warns of each grant strict policy would deny and each off-protocol edit a grant
+/// carries.
+///
+/// A path the client found no entry for, in `routes.no_entry`, is a denial the client decides
+/// first: under the default policy, it stops the acquisition before any request. The acquisition
+/// fails with the failure that stopped it, if one did, and otherwise with its first denial in the
+/// order it takes files, where a grant whose lock the confirm didn't take counts as contention.
+pub async fn acquire<L, F>(
+    routes: &Routes,
+    policy: &AcquirePolicy,
+    lock_for: L,
+) -> Result<(), AcquireError>
+where
+    L: Fn(crate::lore::RepositoryId) -> F,
+    F: Future<Output = Result<Arc<dyn lore_transport::Lock>, lore_transport::ProtocolError>>,
+{
+    let acquisition = if routes.no_entry.is_empty() || policy.partial {
+        acquire_routed(&routes.repositories, policy, lock_for).await
+    } else {
+        Acquisition::not_opened(&routes.repositories)
+    };
+    let mut denials: Vec<(LoreLockFileNotAcquiredReason, String)> = routes
+        .no_entry
+        .iter()
+        .map(|(path, why)| {
+            (
+                LoreLockFileNotAcquiredReason::NotInBranch,
+                denial::no_entry_message(path, why),
+            )
+        })
+        .collect();
+    let mut reads = DenialReads::default();
+    for (route, outcome) in routes.repositories.iter().zip(&acquisition.repositories) {
+        report_noted(&mut reads, route, outcome, &mut denials).await;
+    }
+    let result = acquisition_result(acquisition.failure, denials);
+    let stopped = match &result {
+        Ok(()) => LoreErrorCode::None,
+        Err(err) => LoreErrorCode::from_ffi_code(err.ffi_code()),
+    };
+    emit_acquisition(routes, &acquisition.repositories, stopped);
+    result
+}
+
+/// What an acquisition that `failure` stopped, if one did, and whose denials are `denials`, in the
+/// order it took their files, fails with: the failure, or else the first denial, carrying its
+/// message. Logs the message of every other denial.
+fn acquisition_result(
+    failure: Option<lore_transport::CausalLockError>,
+    denials: Vec<(LoreLockFileNotAcquiredReason, String)>,
+) -> Result<(), AcquireError> {
+    let mut denials = denials.into_iter();
+    let first = if failure.is_some() {
+        None
+    } else {
+        denials.next()
+    };
+    for (_, message) in denials {
+        lore_error!("{message}");
+    }
+    if let Some(err) = failure {
+        return Err(err.forward::<AcquireError>("acquiring the locks"));
+    }
+    match first {
+        None => Ok(()),
+        Some((reason, message)) => Err(denial_error(reason, message)),
+    }
+}
+
+/// Adds the denial of each file of `route` that `outcome` didn't acquire for a denial to
+/// `denials`, in the route's order, with its message, and warns of each grant strict policy would
+/// deny and each off-protocol edit a grant carries. Reads what the messages and warnings name
+/// first, together ([`DenialReads::read_all`]).
+async fn report_noted(
+    reads: &mut DenialReads,
+    route: &route::OwningRepository,
+    outcome: &RepositoryOutcome,
+    denials: &mut Vec<(LoreLockFileNotAcquiredReason, String)>,
+) {
+    reads
+        .read_all(&route.repository, noted_reads(route, outcome))
+        .await;
+    for (entry, noted) in noted(route, outcome) {
+        match noted {
+            Noted::Lost(reason) => {
+                denials.push((reason, denial::not_confirmed_message(&entry.path, reason)));
+            }
+            Noted::Denied(reason, result) => {
+                let message = denial::denial_message(
+                    reads,
+                    &route.repository,
+                    route.scope,
+                    &entry.path,
+                    reason,
+                    result,
+                )
+                .await;
+                denials.push((reason, message));
+            }
+            Noted::Granted(result) => warn_of_grant(reads, route, &entry.path, result).await,
+        }
+    }
+}
+
+/// What [`report_noted`] reports of one entry.
+enum Noted<'a> {
+    /// A grant whose lock the confirm didn't take, for its reason.
+    Lost(LoreLockFileNotAcquiredReason),
+    /// A denial for its reason, as its result reports it.
+    Denied(LoreLockFileNotAcquiredReason, &'a v1::EntryResult),
+    /// A grant whose result [`warn_of_grant`] reads.
+    Granted(&'a v1::EntryResult),
+}
+
+/// Each entry of `route` that [`report_noted`] reports, with what it reports of it, in the
+/// route's order.
+fn noted<'a>(
+    route: &'a route::OwningRepository,
+    outcome: &'a RepositoryOutcome,
+) -> impl Iterator<Item = (&'a route::LockEntry, Noted<'a>)> {
+    reported(route, outcome).filter_map(|(entry, state, result)| {
+        let noted = match (state, result) {
+            (FileState::NotAcquired(reason), _) if reason.is_reservation_lost() => {
+                Noted::Lost(*reason)
+            }
+            (FileState::NotAcquired(reason), Some(result)) if !granted(result) => {
+                Noted::Denied(*reason, result)
+            }
+            (FileState::Acquired | FileState::AlreadyHeld, Some(result)) => Noted::Granted(result),
+            _ => return None,
+        };
+        Some((entry, noted))
+    })
+}
+
+/// The reads that [`report_noted`]'s messages and warnings for `route` in `outcome` make, as
+/// [`denial::reads_for`] gives them: one list a route, allocated only where an entry needs a read.
+fn noted_reads(route: &route::OwningRepository, outcome: &RepositoryOutcome) -> Vec<denial::Read> {
+    let mut wanted = Vec::new();
+    for (_, noted) in noted(route, outcome) {
+        match noted {
+            Noted::Lost(_) => {}
+            Noted::Denied(reason, result) => {
+                wanted.extend(
+                    denial::reads_for(reason, result, route.scope)
+                        .into_iter()
+                        .flatten(),
+                );
+            }
+            Noted::Granted(result) => {
+                if result.strict_outcome != v1::Outcome::Granted as i32 {
+                    let reason = acquisition::outcome_reason(result.strict_outcome);
+                    wanted.extend(
+                        denial::reads_for(reason, result, route.scope)
+                            .into_iter()
+                            .flatten(),
+                    );
+                }
+                if let Some(off_protocol) = &result.off_protocol {
+                    wanted.push(denial::Read::Branch(BranchId::from(
+                        off_protocol.branch.as_ref(),
+                    )));
+                }
+            }
+        }
+    }
+    wanted
+}
+
+/// Each entry of `route`, with its state in `outcome` and the result `outcome` keeps whole for it,
+/// where it keeps one, in the route's order.
+fn reported<'a>(
+    route: &'a route::OwningRepository,
+    outcome: &'a RepositoryOutcome,
+) -> impl Iterator<
+    Item = (
+        &'a route::LockEntry,
+        &'a FileState,
+        Option<&'a v1::EntryResult>,
+    ),
+> {
+    let mut noted = outcome.noted.iter().peekable();
+    route
+        .entries
+        .iter()
+        .zip(&outcome.states)
+        .enumerate()
+        .map(move |(at, (entry, state))| {
+            let result = noted
+                .next_if(|(noted_at, _)| *noted_at == at)
+                .map(|(_, result)| result);
+            (entry, state, result)
+        })
+}
+
+/// Warns of what the grant `result` of `path` in `route` carries: the denial strict policy would
+/// have given, and an off-protocol edit.
+async fn warn_of_grant(
+    reads: &mut DenialReads,
+    route: &route::OwningRepository,
+    path: &str,
+    result: &v1::EntryResult,
+) {
+    if result.strict_outcome != v1::Outcome::Granted as i32 {
+        let reason = acquisition::outcome_reason(result.strict_outcome);
+        let denied =
+            denial::why_denied(reads, &route.repository, route.scope, path, reason, result).await;
+        lore_warn!(
+            "Lock on {path} acquired under advisory chain enforcement; strict enforcement would \
+             deny it: {denied}"
+        );
+    }
+    if let Some(off_protocol) = &result.off_protocol {
+        let branch = reads
+            .branch_name(
+                &route.repository,
+                BranchId::from(off_protocol.branch.as_ref()),
+            )
+            .await;
+        lore_warn!(
+            "The chain latest of {path} records an edit pushed without its lock, in revision {} on \
+             branch {branch}",
+            crate::lore::Hash::from(off_protocol.revision.as_ref()),
+        );
+    }
+}
+
+/// Sends the event of each file of `routes`, whose states `outcomes` holds: the acquired, then the
+/// already held, each group in path order, then each file not acquired or unknown, the files the
+/// client found no entry for first. `stopped` is the code the acquisition fails with, which a file
+/// cancelled with its part, one never opened and one whose lock is unknown report.
+fn emit_acquisition(routes: &Routes, outcomes: &[RepositoryOutcome], stopped: LoreErrorCode) {
+    for already_held in [false, true] {
+        let wanted = if already_held {
+            FileState::AlreadyHeld
+        } else {
+            FileState::Acquired
+        };
+        let mut paths: Vec<&str> = routes
+            .repositories
+            .iter()
+            .zip(outcomes)
+            .flat_map(|(route, outcome)| route.entries.iter().zip(&outcome.states))
+            .filter(|(_, state)| **state == wanted)
+            .map(|(entry, _)| entry.path.as_str())
+            .collect();
+        if paths.is_empty() {
+            continue;
+        }
+        paths.sort_unstable();
+        event::LoreEvent::LockFileAcquireBegin(LoreLockFileAcquireBeginEventData {
+            count: paths.len() as u64,
+            ignored: u8::from(already_held),
+        })
+        .send();
+        for path in paths {
+            event::LoreEvent::LockFileAcquire(LoreLockFileAcquireEventData { path: path.into() })
+                .send();
+        }
+    }
+    for (path, _) in &routes.no_entry {
+        not_acquired_event(
+            path,
+            LoreLockFileNotAcquiredReason::NotInBranch,
+            None,
+            stopped,
+        )
+        .send();
+    }
+    for (route, outcome) in routes.repositories.iter().zip(outcomes) {
+        for (entry, state, result) in reported(route, outcome) {
+            let reason = match state {
+                FileState::Acquired | FileState::AlreadyHeld => continue,
+                FileState::NotOpened => LoreLockFileNotAcquiredReason::NotOpened,
+                FileState::NotAcquired(reason) => *reason,
+            };
+            not_acquired_event(&entry.path, reason, result, stopped).send();
+        }
+    }
+}
+
+/// The event of `path`, not acquired for `reason`, with the payload of `result`, the server's
+/// denial, where it has one. `stopped` is the code a reason that names no denial reports.
+pub(crate) fn not_acquired_event(
+    path: &str,
+    reason: LoreLockFileNotAcquiredReason,
+    result: Option<&v1::EntryResult>,
+    stopped: LoreErrorCode,
+) -> event::LoreEvent {
+    let mut data = LoreLockFileNotAcquiredEventData {
+        path: path.into(),
+        error_code: reason.error_code().unwrap_or(stopped),
+        reason: reason as u8,
+        holder_branch: BranchId::default(),
+        holder: LoreString::default(),
+        latest: crate::lore::Hash::default(),
+        scope: ScopeId::default(),
+    };
+    if let Some(result) = result.filter(|result| !granted(result)) {
+        match reason {
+            LoreLockFileNotAcquiredReason::Contention => {
+                data.holder_branch = BranchId::from(result.holder.as_ref());
+                data.holder = LoreString::from(&result.holder_owner);
+            }
+            LoreLockFileNotAcquiredReason::ChainBehind
+            | LoreLockFileNotAcquiredReason::Indeterminate => {
+                data.latest = crate::lore::Hash::from(result.latest.as_ref());
+                data.scope = ScopeId::from(result.scope_id.as_ref());
+            }
+            _ => {}
+        }
+    }
+    event::LoreEvent::LockFileNotAcquired(data)
+}
+
+/// Releases the locks each route of `routes` names that its branch holds for the caller, through
+/// `Release` on `remote`, as [`release_each`] does.
+pub async fn release(
+    remote: &Arc<Connection>,
+    routes: &Routes,
+) -> Result<(), lore_transport::CausalLockError> {
+    release_each(remote, routes, |lock, route| async move {
+        let ids = FileIds::of(route.entries.iter());
+        let entries: Vec<v1::Entry> = route
+            .entries
+            .iter()
+            .enumerate()
+            .map(|(at, entry)| v1::Entry {
+                file_id: ids.get(at),
+                node_id: entry.node_id,
+            })
+            .collect();
+        let mut paths = Vec::new();
+        let result = release_held(
+            lock.as_ref(),
+            vec![(route.branch, entries)],
+            &mut |file_id| {
+                paths.extend(path_of(route, file_id));
+            },
+        )
+        .await;
+        (paths, result)
+    })
+    .await
+}
+
+/// The caller's user id, the identity the execution context carries, by which a lock counts as the
+/// caller's own, read with no call: none on a connection to `remote` without an authentication
+/// address, whose server records every caller as one user, so that every lock counts as the
+/// caller's own.
+pub async fn caller_user(remote: &Connection) -> Option<String> {
+    if remote.auth_url().is_empty() {
+        return None;
+    }
+    Some(execution_context().user_id().await)
+}
+
+/// Releases the locks on the files each route of `routes` names, whoever holds them, as one
+/// `Status` stream on `remote` reads them for the route: those held for `caller` through `Release`
+/// on their holder branch, which needs only that the caller holds them, and the others through
+/// `ForceRelease` in the route's scope, which needs `Owner` or `Admin`. With no `caller`, every
+/// lock goes through `Release` ([`caller_user`]). A file with no lock is left alone. A lock of
+/// `caller` that changes hands between the read and its `Release` is answered not released and
+/// stays held, and the release report leaves it out. Releases as [`release_each`] does.
+pub async fn force_release(
+    remote: &Arc<Connection>,
+    routes: &Routes,
+    caller: Option<&str>,
+) -> Result<(), lore_transport::CausalLockError> {
+    release_each(remote, routes, |lock, route| async move {
+        let files = status_requests(route.scope, FileIds::of(route.entries.iter()).iter());
+        let statuses = match lock.causal_status(&files).await {
+            Ok(statuses) => statuses,
+            Err(err) => return (Vec::new(), Err(err)),
+        };
+        let mut own: Vec<(BranchId, Vec<v1::Entry>)> = Vec::new();
+        let mut others = Vec::new();
+        for status in statuses {
+            if status.holder.is_empty() {
+                continue;
+            }
+            let Some(at) = entry_of(&route.entries, &status.file_id) else {
+                continue;
+            };
+            if caller.is_some_and(|caller| status.holder_owner != caller) {
+                others.push(status.file_id);
+                continue;
+            }
+            let branch = BranchId::from(status.holder.as_ref());
+            let entry = v1::Entry {
+                file_id: status.file_id,
+                node_id: route.entries[at].node_id,
+            };
+            match own.iter_mut().find(|(held_by, _)| *held_by == branch) {
+                Some((_, entries)) => entries.push(entry),
+                None => own.push((branch, vec![entry])),
+            }
+        }
+        let others = (!others.is_empty()).then(|| v1::ForceReleaseRequest {
+            scope_id: route.scope.into(),
+            file_ids: others,
+            owner: String::new(),
+            branch: Bytes::new(),
+        });
+        let mut paths = Vec::new();
+        let result = release_own_then_others(lock.as_ref(), own, others, &mut |file_id| {
+            paths.extend(path_of(route, file_id));
+        })
+        .await;
+        (paths, result)
+    })
+    .await
+}
+
+/// Releases through `Release` on `lock` the entries of each branch of `held`, one stream a branch,
+/// in turn, passing `released` the file id of each lock released, those before a failure
+/// included. A failure stops the release at its branch.
+pub(crate) async fn release_held(
+    lock: &dyn lore_transport::Lock,
+    held: Vec<(BranchId, Vec<v1::Entry>)>,
+    released: &mut (dyn FnMut(&Bytes) + Send),
+) -> Result<(), lore_transport::CausalLockError> {
+    for (branch, entries) in held {
+        if entries.is_empty() {
+            continue;
+        }
+        let answers = std::sync::Mutex::new(Vec::with_capacity(entries.len()));
+        let result = lock.release(branch, &entries, &answers).await;
+        answers
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter(|answer| answer.released)
+            .for_each(|answer| released(&answer.file_id));
+        result?;
+    }
+    Ok(())
+}
+
+/// Releases the caller's locks `own` through `Release` on their holder branches, as
+/// [`release_held`] does, then, where that succeeds, the locks `others` names through
+/// `ForceRelease`, passing `released` the file id of each lock released, those before a failure
+/// included.
+pub(crate) async fn release_own_then_others(
+    lock: &dyn lore_transport::Lock,
+    own: Vec<(BranchId, Vec<v1::Entry>)>,
+    others: Option<v1::ForceReleaseRequest>,
+    released: &mut (dyn FnMut(&Bytes) + Send),
+) -> Result<(), lore_transport::CausalLockError> {
+    release_held(lock, own, released).await?;
+    let Some(request) = others else {
+        return Ok(());
+    };
+    let file_ids = std::sync::Mutex::new(Vec::with_capacity(request.file_ids.len()));
+    let result = lock.force_release(&request, &file_ids).await;
+    for file_id in &file_ids
+        .into_inner()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    {
+        released(file_id);
+    }
+    result
+}
+
+/// Releases with `release` the locks of each route of `routes`, one repository after another, on
+/// the lock service `remote` connects for it, `release` answering the paths it released, those
+/// before a failure included, and how it ended. Emits each path released, or that none was. A
+/// failure stops the release at its repository, and still emits the paths released before it.
+async fn release_each<'a, F, Fut>(
+    remote: &Arc<Connection>,
+    routes: &'a Routes,
+    release: F,
+) -> Result<(), lore_transport::CausalLockError>
+where
+    F: Fn(Arc<dyn lore_transport::Lock>, &'a route::OwningRepository) -> Fut,
+    Fut: Future<Output = (Vec<String>, Result<(), lore_transport::CausalLockError>)>,
+{
+    let mut released = Vec::new();
+    let mut failure = None;
+    for route in &routes.repositories {
+        let (paths, result) = match check_cancelled() {
+            Ok(()) => match connect(remote, route).await {
+                Ok(lock) => release(lock, route).await,
+                Err(err) => (Vec::new(), Err(err)),
+            },
+            Err(cancelled) => (Vec::new(), Err(cancelled.into())),
+        };
+        released.extend(paths);
+        if let Err(err) = result {
+            failure = Some(err);
+            break;
+        }
+    }
+    if failure.is_none() || !released.is_empty() {
+        emit_released(&mut released);
+    }
+    failure.map_or(Ok(()), Err)
+}
+
+/// The lock service of the repository of `route` on `remote`.
+async fn connect(
+    remote: &Arc<Connection>,
+    route: &route::OwningRepository,
+) -> Result<Arc<dyn lore_transport::Lock>, lore_transport::CausalLockError> {
+    remote
+        .lock(route.repository.id)
+        .await
+        .forward::<lore_transport::CausalLockError>("connecting to the lock service")
+}
+
+/// The path `route` names the file of `file_id` by.
+fn path_of(route: &route::OwningRepository, file_id: &[u8]) -> Option<String> {
+    entry_of(&route.entries, file_id).map(|at| route.entries[at].path.clone())
+}
+
+/// Sorts `paths` and emits them as the locks a release released, or that it released none.
+pub fn emit_released(paths: &mut [String]) {
+    let none = paths.is_empty();
+    emit_releases(paths, u8::from(none));
+}
+
+/// Emits `paths`, sorted, as the locks a dry run of a release would release.
+pub fn emit_planned(mut paths: Vec<String>) {
+    emit_releases(&mut paths, 0);
+}
+
+/// Sorts `paths` and emits them after a release report that carries `not_found`.
+fn emit_releases(paths: &mut [String], not_found: u8) {
+    paths.sort_unstable();
+    event::LoreEvent::LockFileReleaseBegin(LoreLockFileReleaseBeginEventData {
+        count: paths.len() as u64,
+        not_found,
+    })
+    .send();
+    for path in paths.iter() {
+        event::LoreEvent::LockFileRelease(LoreLockFileReleaseEventData { path: path.into() })
+            .send();
+    }
+}
+
+/// The lock on each file of `routes`, by the causal lock service on `remote`: each held lock, in
+/// path order. A path with no entry is reported as ignored.
+pub async fn status(
+    remote: &Arc<Connection>,
+    routes: &Routes,
+) -> Result<(), lore_transport::CausalLockError> {
+    for (path, _) in &routes.no_entry {
+        emit_path_ignore(path).await;
+    }
+    let mut held = Vec::new();
+    for route in &routes.repositories {
+        check_cancelled()?;
+        held.extend(
+            held_locks(remote, route)
+                .await?
+                .into_iter()
+                .map(|lock| (lock.path, lock.owner, lock.acquired_at)),
+        );
+    }
+    held.sort();
+    event::LoreEvent::LockFileStatusBegin(LoreLockFileStatusBeginEventData {
+        count: held.len() as u64,
+    })
+    .send();
+    for (path, owner, locked_at) in held {
+        event::LoreEvent::LockFileStatus(LoreLockFileStatusEventData {
+            path: path.into(),
+            owner: LoreString::from(&owner),
+            locked_at,
+        })
+        .send();
+    }
+    Ok(())
+}
+
+/// A lock a listing found: the path its file goes by, its holder branch, its holder and when the
+/// lock came to its branch. Locks sort by path, then branch, holder and time.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ListedLock {
+    pub path: String,
+    pub branch: BranchId,
+    pub owner: String,
+    pub acquired_at: u64,
+}
+
+/// Each lock held, confirmed, on a file of `route`, as one `Status` stream on `remote` reads it,
+/// named by the path `route` names its file by.
+pub async fn held_locks(
+    remote: &Arc<Connection>,
+    route: &route::OwningRepository,
+) -> Result<Vec<ListedLock>, lore_transport::CausalLockError> {
+    let lock = connect(remote, route).await?;
+    let files = status_requests(route.scope, FileIds::of(route.entries.iter()).iter());
+    Ok(lock
+        .causal_status(&files)
+        .await?
+        .into_iter()
+        .filter(|status| !status.holder.is_empty() && status.confirmed)
+        .filter_map(|status| {
+            path_of(route, &status.file_id).map(|path| ListedLock {
+                path,
+                branch: BranchId::from(status.holder.as_ref()),
+                owner: status.holder_owner,
+                acquired_at: status.acquired_at,
+            })
+        })
+        .collect())
+}
+
+/// The locks of `repository` that `request` selects, listed by the causal lock service on
+/// `remote` and emitted in path order. A lock's path is the path `tree` holds its file at, found
+/// with one pass over the nodes of `tree` for the whole listing; a lock on a file `tree` doesn't
+/// hold is named by its file id.
+pub async fn query(
+    repository: &Arc<RepositoryContext>,
+    remote: &Arc<Connection>,
+    tree: &Arc<State>,
+    request: &v1::QueryRequest,
+) -> Result<(), QueryLocksError> {
+    let lock = remote
+        .lock(repository.id)
+        .await
+        .forward::<QueryLocksError>("connecting to the lock service")?;
+    let locks = lock
+        .causal_query(request)
+        .await
+        .forward::<QueryLocksError>("listing the locks")?;
+    let file_ids: Vec<Bytes> = locks.iter().map(|lock| lock.file_id.clone()).collect();
+    let paths = paths_named(repository, tree, &file_ids).await?;
+    let mut listed: Vec<ListedLock> = locks
+        .into_iter()
+        .zip(paths)
+        .map(|(lock, path)| ListedLock {
+            path,
+            branch: BranchId::from(lock.holder.as_ref()),
+            owner: lock.holder_owner,
+            acquired_at: lock.acquired_at,
+        })
+        .collect();
+    listed.sort();
+    emit_query(listed);
+    Ok(())
+}
+
+/// Emits `listed`, each lock a query found.
+pub fn emit_query(listed: Vec<ListedLock>) {
+    event::LoreEvent::LockFileQueryBegin(LoreLockFileQueryBeginEventData {
+        count: listed.len() as u64,
+    })
+    .send();
+    lore_debug!("Received {} path(s)", listed.len());
+    for lock in listed {
+        event::LoreEvent::LockFileQuery(LoreLockFileQueryEventData {
+            path: lock.path.into(),
+            owner: LoreString::from(&lock.owner),
+            branch: lock.branch,
+            locked_at: lock.acquired_at,
+        })
+        .send();
+    }
+}
+
+/// What listing the locks of a repository can fail with.
+#[error_set]
+pub enum QueryLocksError {
+    Cancelled,
+    Disconnected,
+    SlowDown,
+    NotAuthorized,
+    NotAuthenticated,
+    Maintenance,
+    NotFound,
+    AddressNotFound,
+    NoRemote,
+    NotSupported,
+    Oversized,
+    InvalidArguments,
+    BranchAdvanced,
+    PayloadNotFound,
+    NodeNotFound,
+}
+
+/// The path `tree` holds each of the files `file_ids` at, in their order, by one pass over the
+/// nodes of `tree`: a file it doesn't hold is named by its id.
+pub async fn paths_named(
+    repository: &Arc<RepositoryContext>,
+    tree: &Arc<State>,
+    file_ids: &[Bytes],
+) -> Result<Vec<String>, QueryLocksError> {
+    let paths = paths_of_files(
+        repository,
+        tree,
+        file_ids
+            .iter()
+            .filter_map(|file_id| <[u8; 16]>::try_from(file_id.as_ref()).ok())
+            .collect(),
+    )
+    .await?;
+    Ok(file_ids
+        .iter()
+        .map(|file_id| {
+            <[u8; 16]>::try_from(file_id.as_ref())
+                .ok()
+                .and_then(|file_id| paths.get(&file_id).cloned())
+                .unwrap_or_else(|| name_by_id(file_id))
+        })
+        .collect())
+}
+
+/// The name of the file of `file_id` where no path names it.
+pub(crate) fn name_by_id(file_id: &[u8]) -> String {
+    format!("file {}", Context::from(file_id))
+}
+
+/// The path `tree` holds each file of `files` at, by one pass over its nodes. A file it doesn't
+/// hold has no path.
+async fn paths_of_files(
+    repository: &Arc<RepositoryContext>,
+    tree: &Arc<State>,
+    mut files: std::collections::HashSet<[u8; 16]>,
+) -> Result<HashMap<[u8; 16], String>, QueryLocksError> {
+    let mut paths = HashMap::with_capacity(files.len());
+    if files.is_empty() {
+        return Ok(paths);
+    }
+    let blocks = tree
+        .tree(repository.clone())
+        .await
+        .forward_any::<QueryLocksError>("reading the tree of the instance's revision")?
+        .block_count as usize;
+    for node_id in 1..blocks * BLOCK_NODE_COUNT {
+        if node_id % BLOCK_NODE_COUNT == 0 {
+            check_cancelled()?;
+        }
+        let Ok(node_id) = u32::try_from(node_id) else {
+            break;
+        };
+        let Ok(node) = tree.node(repository.clone(), node_id).await else {
+            continue;
+        };
+        if !node.is_file() || !files.remove(&<[u8; 16]>::from(node.address.context)) {
+            continue;
+        }
+        if let Ok(path) = tree.node_path(repository.clone(), node_id).await {
+            paths.insert(node.address.context.into(), path);
+        }
+        if files.is_empty() {
+            break;
+        }
+    }
+    Ok(paths)
+}

@@ -578,6 +578,41 @@ typedef enum lore_compression_mode_t {
   LORE_COMPRESSION_MODE_ZSTD = 4,
 } lore_compression_mode_t;
 
+// Why a lock acquisition didn't take a file's lock, or that it can't tell whether it did, as
+// `LORE_EVENT_LOCK_FILE_NOT_ACQUIRED` reports it in a `uint8_t`. The values are stable. `0` is
+// never sent.
+typedef enum lore_lock_file_not_acquired_reason_t {
+  // Another branch of the scope, or another user on the branch, holds the lock.
+  LORE_LOCK_FILE_NOT_ACQUIRED_REASON_CONTENTION = 1,
+  // The branch is behind the file's chain latest.
+  LORE_LOCK_FILE_NOT_ACQUIRED_REASON_CHAIN_BEHIND = 2,
+  // The branch, or the instance's revision, doesn't have the file, or the file is behind a link
+  // that doesn't follow the branch.
+  LORE_LOCK_FILE_NOT_ACQUIRED_REASON_NOT_IN_BRANCH = 3,
+  // The file isn't unmergeable.
+  LORE_LOCK_FILE_NOT_ACQUIRED_REASON_NOT_UNMERGEABLE = 4,
+  // The branch couldn't be placed ahead of or behind the file's chain latest.
+  LORE_LOCK_FILE_NOT_ACQUIRED_REASON_INDETERMINATE = 5,
+  // The file's reservation lapsed before the acquisition confirmed it.
+  LORE_LOCK_FILE_NOT_ACQUIRED_REASON_NOT_CONFIRMED = 6,
+  // The lock didn't move from the branch it was asked to move from.
+  LORE_LOCK_FILE_NOT_ACQUIRED_REASON_NOT_MOVED = 7,
+  // The transaction the file was part of didn't take its lock: it was cancelled for another
+  // file's denial; it failed, was cancelled, or was refused at its confirm before taking the
+  // lock; it was refused at the server's cap where the cap couldn't cut it; or its confirm
+  // failed and the file's lock reads back as not held.
+  LORE_LOCK_FILE_NOT_ACQUIRED_REASON_CANCELLED = 8,
+  // The transaction the file would have been part of never opened, as the acquisition stopped
+  // before it.
+  LORE_LOCK_FILE_NOT_ACQUIRED_REASON_NOT_OPENED = 9,
+  // The transaction's confirm failed, and the file's lock couldn't be read afterwards, or read
+  // back as a reservation the confirm hadn't yet taken, or as held by the branch where the
+  // caller's user id is empty, so whether the branch holds it is unknown; or, through the
+  // original lock service, the release of the locks the call took didn't release it, so the
+  // lock may remain held.
+  LORE_LOCK_FILE_NOT_ACQUIRED_REASON_UNKNOWN = 10,
+} lore_lock_file_not_acquired_reason_t;
+
 // Data for a generic progress event.
 typedef struct lore_progress_event_data_t {
   // Placeholder field; carries no meaningful value.
@@ -4240,6 +4275,32 @@ typedef struct lore_revision_tree_link_event_data_t {
   enum lore_error_code_t error_code;
 } lore_revision_tree_link_event_data_t;
 
+// Data for an event reporting a file whose lock an acquisition didn't take, whose lock it
+// couldn't read after a confirm that failed, or whose lock it took and its release didn't
+// release.
+typedef struct lore_lock_file_not_acquired_event_data_t {
+  // The path the call named the file by.
+  struct lore_string_t path;
+  // The error code of the reason: `LORE_ERROR_CODE_LOCK_CONTENTION` for contention, a
+  // reservation that lapsed and a lock that didn't move, `LORE_ERROR_CODE_LOCK_CHAIN_BEHIND`,
+  // `LORE_ERROR_CODE_FILE_NOT_FOUND` for a file not in the branch,
+  // `LORE_ERROR_CODE_INVALID_ARGUMENTS` for a file that isn't unmergeable,
+  // `LORE_ERROR_CODE_LOCK_INDETERMINATE`, and the code the call fails with for a cancelled
+  // transaction, one never opened and an unknown lock.
+  enum lore_error_code_t error_code;
+  // Why, as a `lore_lock_file_not_acquired_reason_t`.
+  uint8_t reason;
+  // For contention, the branch holding the lock; zero otherwise.
+  lore_branch_id_t holder_branch;
+  // For contention, the user holding the lock; empty otherwise.
+  struct lore_string_t holder;
+  // For a branch behind or indeterminate, the revision of the file's chain latest; zero
+  // otherwise.
+  struct lore_hash_t latest;
+  // For a branch behind or indeterminate, the scope of the chain latest; zero otherwise.
+  lore_scope_id_t scope;
+} lore_lock_file_not_acquired_event_data_t;
+
 // An event delivered to a callback. Each variant names a kind of event and
 // carries the data for that event.
 //
@@ -4796,6 +4857,9 @@ enum lore_event_id_t {
   LORE_EVENT_REPOSITORY_PREFETCH_MANY_FAILED,
   // One link of a revision tree.
   LORE_EVENT_REVISION_TREE_LINK,
+  // A file whose lock an acquisition didn't take, or couldn't read after a confirm that failed,
+  // or a lock it took that its release didn't release.
+  LORE_EVENT_LOCK_FILE_NOT_ACQUIRED,
 };
 typedef uint32_t lore_event_tag_t;
 
@@ -5072,6 +5136,7 @@ typedef struct lore_event_t {
     struct lore_repository_prefetch_end_event_data_t repository_prefetch_end;
     struct lore_repository_prefetch_many_failed_event_data_t repository_prefetch_many_failed;
     struct lore_revision_tree_link_event_data_t revision_tree_link;
+    struct lore_lock_file_not_acquired_event_data_t lock_file_not_acquired;
   };
 } lore_event_t;
 
@@ -5861,6 +5926,17 @@ typedef struct lore_lock_file_acquire_args_t {
   struct lore_string_array_t paths;
   // Branch the locks are acquired on
   struct lore_string_t branch;
+  // `1` to confirm the locks the causal lock service grants in each part when it denies others,
+  // and run every part, rather than take none of a part with a denial and stop; `0` otherwise.
+  // The original lock service ignores it
+  uint8_t partial;
+  // `1` to ask the causal lock service for a lock the caught-up check can't place, which only a
+  // repository `Owner` or `Admin` is granted; `0` otherwise. The original lock service ignores
+  // it
+  uint8_t override_indeterminate;
+  // User, by name or ID, the locks are held for; empty for the caller. Needs a repository
+  // `Owner` or `Admin`
+  struct lore_string_t owner;
 } lore_lock_file_acquire_args_t;
 
 // Arguments for returning the lock status of the given files on a branch.
@@ -5873,8 +5949,10 @@ typedef struct lore_lock_file_status_args_t {
 
 // Arguments for querying file locks on a branch, optionally filtered by owner and path.
 typedef struct lore_lock_file_query_args_t {
-  // Branch to query locks on; empty queries every branch, or the current branch where `path`
-  // is given
+  // Branch to query locks on; empty queries every branch through the original lock service and
+  // every branch of the current branch's scope through the causal one, or, with `path`, the
+  // current branch through the original lock service and any branch of the file's scope through
+  // the causal one
   struct lore_string_t branch;
   // Owner filter; empty matches any owner. Can't be combined with `path`
   struct lore_string_t owner;
@@ -5892,6 +5970,11 @@ typedef struct lore_lock_file_release_args_t {
   struct lore_string_t owner;
   // Owner id of the lock
   struct lore_string_t owner_id;
+  // User, by name or ID, whose every lock in the repository a forced release releases through
+  // the causal lock service, on whichever branch holds it; empty for none. Needs a repository
+  // `Owner` or `Admin`, a forced release and no paths. It also releases the user's reservations;
+  // a dry run reports the user's held locks only
+  struct lore_string_t holder;
 } lore_lock_file_release_args_t;
 
 // Arguments for creating a scope in the repository.
@@ -11592,7 +11675,42 @@ void lore_file_dependency_list_async(const struct lore_global_args_t *globals,
 
 // Acquire exclusive locks on one or more files in the repository.
 //
-// This call does not take a cancel yet.
+// Where the server serves causal locks, each path is followed through its links to the repository
+// that owns its file, and the repositories are taken one after another, each in its own
+// transactions. A repository's files go in one transaction, or, past the server's cap on the files
+// of one transaction, in consecutive parts of that cap, each confirmed before the next opens. By
+// default a file the server denies cancels its part, which takes no lock, and a part that leaves
+// any file not acquired stops the call; with `partial` set to `1`, each part takes the locks the
+// server grants, and every part runs. A part that fails without deciding its files stops the call
+// either way. Nothing a confirmed part took is released. A file behind a link that doesn't follow
+// the branch, and a path the instance's revision doesn't hold, are denied by the call itself:
+// without `partial`, before any request, every other file being reported as never opened. The call
+// fails with the code of the failure that stopped it, or else with the code of its first denial in
+// the order it takes files: `LORE_ERROR_CODE_LOCK_CHAIN_BEHIND`,
+// `LORE_ERROR_CODE_LOCK_CONTENTION`, also for a grant whose lock the confirm didn't take,
+// `LORE_ERROR_CODE_LOCK_INDETERMINATE`, `LORE_ERROR_CODE_FILE_NOT_FOUND` for a file not in the
+// branch, or `LORE_ERROR_CODE_INVALID_ARGUMENTS` for a file that isn't unmergeable. Each other
+// denial is logged. A lock granted under advisory chain enforcement that strict enforcement would
+// deny is logged as a warning. Where the server doesn't serve causal locks, the call uses the
+// original lock service and logs a warning that the locks it takes have no causal protection.
+//
+// A cancel stops the call, as `lore_cancel` describes, and the call completes with
+// `LORE_ERROR_CODE_CANCELLED`. The call stops while it waits for the connection to the remote to
+// be established, and, through the causal lock service, while it resolves the paths, while it
+// connects to the lock service of a repository, while it waits to open a part again after the
+// remote asked it to slow down, and while it opens a part, sends its files to the server and reads
+// their results: it then ends that part without confirming it, which takes no lock, and keeps what
+// earlier parts took. Once it confirms a part, it runs until that part's outcome is known, reading
+// what the confirm took from the server's lock status where the confirm fails or its answer
+// doesn't arrive; where that part was the last, no work is left to stop, and the call completes
+// with its own status. Through the original lock service, it stops while a request waits to be sent
+// again after the remote asked it to slow down, or to reconnect after its connection dropped, and,
+// where a request fails, asks the remote to release the locks its other requests took, keeping
+// those held before the call, and a lock whose request's answer didn't arrive, to the end of that
+// release, up to the reconnects and the retries of a throttled request the client makes. Where
+// that release fails in part or whole, the call still fails with the failure that stopped it,
+// `LORE_ERROR_CODE_CANCELLED` after a cancel, and reports each lock that release didn't release
+// not acquired, as unknown, since it may remain held. The call changes nothing on the instance.
 //
 // # Events
 //
@@ -11614,16 +11732,40 @@ void lore_file_dependency_list_async(const struct lore_global_args_t *globals,
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOCK_FILE_ACQUIRE_BEGIN` | `lore_lock_file_acquire_begin_event_data_t` | Starts a group of `count` acquire entries. `ignored` is `1` for locks already owned |
 // | `LORE_EVENT_LOCK_FILE_ACQUIRE` | `lore_lock_file_acquire_event_data_t` | Reports a newly locked or already-owned path, or a planned acquisition in a dry run |
+// | `LORE_EVENT_LOCK_FILE_NOT_ACQUIRED` | `lore_lock_file_not_acquired_event_data_t` | Reports a file whose lock the causal lock service didn't take, or whose lock is unknown after a confirm that failed, or, through the original lock service, a lock the call took that its release didn't release, with its reason and error code |
 //
-// If some batches succeed and others fail, Lore can emit `LORE_EVENT_LOCK_FILE_RELEASE_BEGIN`
-// and `LORE_EVENT_LOCK_FILE_RELEASE` while attempting to release locks.
+// Through the causal lock service, once the paths are resolved, each file named, but one the view
+// filter leaves out, gets one event: `LORE_EVENT_LOCK_FILE_ACQUIRE`, in a group whose `ignored` is
+// `0` for an acquired lock and `1` for one the branch already held, or
+// `LORE_EVENT_LOCK_FILE_NOT_ACQUIRED`.
+//
+// Through the original lock service, if some batches succeed and others fail, Lore can emit
+// `LORE_EVENT_LOCK_FILE_RELEASE_BEGIN` and `LORE_EVENT_LOCK_FILE_RELEASE` while attempting to
+// release locks, and `LORE_EVENT_LOCK_FILE_NOT_ACQUIRED`, with reason unknown, for each lock that
+// release didn't release.
 int32_t lore_lock_file_acquire(const struct lore_global_args_t *globals,
                                const struct lore_lock_file_acquire_args_t *args,
                                struct lore_event_callback_config_t callback);
 
 // Asynchronous version of `lore_lock_file_acquire`.
 //
-// This call does not take a cancel yet.
+// A cancel stops the call, as `lore_cancel` describes, and the call completes with
+// `LORE_ERROR_CODE_CANCELLED`. The call stops while it waits for the connection to the remote to
+// be established, and, through the causal lock service, while it resolves the paths, while it
+// connects to the lock service of a repository, while it waits to open a part again after the
+// remote asked it to slow down, and while it opens a part, sends its files to the server and reads
+// their results: it then ends that part without confirming it, which takes no lock, and keeps what
+// earlier parts took. Once it confirms a part, it runs until that part's outcome is known, reading
+// what the confirm took from the server's lock status where the confirm fails or its answer
+// doesn't arrive; where that part was the last, no work is left to stop, and the call completes
+// with its own status. Through the original lock service, it stops while a request waits to be sent
+// again after the remote asked it to slow down, or to reconnect after its connection dropped, and,
+// where a request fails, asks the remote to release the locks its other requests took, keeping
+// those held before the call, and a lock whose request's answer didn't arrive, to the end of that
+// release, up to the reconnects and the retries of a throttled request the client makes. Where
+// that release fails in part or whole, the call still fails with the failure that stopped it,
+// `LORE_ERROR_CODE_CANCELLED` after a cancel, and reports each lock that release didn't release
+// not acquired, as unknown, since it may remain held. The call changes nothing on the instance.
 //
 // # Events
 //
@@ -11645,14 +11787,28 @@ int32_t lore_lock_file_acquire(const struct lore_global_args_t *globals,
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOCK_FILE_ACQUIRE_BEGIN` | `lore_lock_file_acquire_begin_event_data_t` | Starts a group of `count` acquire entries. `ignored` is `1` for locks already owned |
 // | `LORE_EVENT_LOCK_FILE_ACQUIRE` | `lore_lock_file_acquire_event_data_t` | Reports a newly locked or already-owned path, or a planned acquisition in a dry run |
+// | `LORE_EVENT_LOCK_FILE_NOT_ACQUIRED` | `lore_lock_file_not_acquired_event_data_t` | Reports a file whose lock the causal lock service didn't take, or whose lock is unknown after a confirm that failed, or, through the original lock service, a lock the call took that its release didn't release, with its reason and error code |
 //
-// If some batches succeed and others fail, Lore can emit `LORE_EVENT_LOCK_FILE_RELEASE_BEGIN`
-// and `LORE_EVENT_LOCK_FILE_RELEASE` while attempting to release locks.
+// Through the causal lock service, once the paths are resolved, each file named, but one the view
+// filter leaves out, gets one event: `LORE_EVENT_LOCK_FILE_ACQUIRE`, in a group whose `ignored` is
+// `0` for an acquired lock and `1` for one the branch already held, or
+// `LORE_EVENT_LOCK_FILE_NOT_ACQUIRED`.
+//
+// Through the original lock service, if some batches succeed and others fail, Lore can emit
+// `LORE_EVENT_LOCK_FILE_RELEASE_BEGIN` and `LORE_EVENT_LOCK_FILE_RELEASE` while attempting to
+// release locks, and `LORE_EVENT_LOCK_FILE_NOT_ACQUIRED`, with reason unknown, for each lock that
+// release didn't release.
 void lore_lock_file_acquire_async(const struct lore_global_args_t *globals,
                                   const struct lore_lock_file_acquire_args_t *args,
                                   struct lore_event_callback_config_t callback);
 
 // Get the lock status of files in the repository.
+//
+// Where the server serves causal locks, each path is followed through its links to the repository
+// that owns its file, and the lock on the file is reported whichever branch of the file's scope
+// holds it. A path that names a directory fails the call with `LORE_ERROR_CODE_INVALID_PATH`, and
+// a path the instance's revision doesn't hold, or one behind a link that doesn't follow the
+// branch, is reported as ignored.
 //
 // This call does not take a cancel yet.
 //
@@ -11712,9 +11868,13 @@ void lore_lock_file_status_async(const struct lore_global_args_t *globals,
 //
 // This call does not take a cancel yet.
 //
-// A `path` without a `branch` in `lore_lock_file_query_args_t` queries the current branch. A
-// query giving both `owner` and `path` fails with `LORE_ERROR_CODE_INVALID_ARGUMENTS` before the
-// remote is asked.
+// A query giving both `owner` and `path` fails with `LORE_ERROR_CODE_INVALID_ARGUMENTS` before
+// the remote is asked. Where the server doesn't serve causal locks, a `path` without a `branch`
+// in `lore_lock_file_query_args_t` queries the current branch. Where it serves them, a query
+// without a `branch` lists the locks in the current branch's scope, a `path` without a `branch`
+// reports the lock on the path's file whichever branch of the file's scope holds it, a lock on a
+// file the current revision doesn't hold is named by its file ID, and a `path` that names a
+// directory fails the call with `LORE_ERROR_CODE_INVALID_PATH`.
 //
 // # Events
 //
@@ -11769,6 +11929,20 @@ void lore_lock_file_query_async(const struct lore_global_args_t *globals,
                                 struct lore_event_callback_config_t callback);
 
 // Release file locks previously acquired by this client.
+//
+// Where the server serves causal locks, each path is followed through its links to the repository
+// that owns its file, and released there. A forced release with paths releases their locks whoever
+// holds them, one with `holder` and no paths every lock that user holds in the repository, and a
+// forced release with neither releases every lock the branch holds, only those held for the user
+// `owner_id` or `owner` names where one is given; without paths, only the current repository's
+// locks. A forced release releases the caller's own locks through `Release`, which needs only that
+// the caller holds them, and another user's, or every lock `holder` holds, through `ForceRelease`,
+// which needs a repository `Owner` or `Admin`. Against a server without authentication, which
+// records every caller as one user, a forced release without `holder` releases every lock through
+// `Release`. A path that names a directory fails the call with
+// `LORE_ERROR_CODE_INVALID_PATH`, and one the instance's revision doesn't hold, or one behind a
+// link that doesn't follow the branch, with `LORE_ERROR_CODE_FILE_NOT_FOUND`. Where the server
+// doesn't serve causal locks, `holder` fails the call with `LORE_ERROR_CODE_INVALID_ARGUMENTS`.
 //
 // This call does not take a cancel yet.
 //

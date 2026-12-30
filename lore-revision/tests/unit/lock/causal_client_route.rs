@@ -8,6 +8,7 @@ use lore_base::types::BranchId;
 use lore_base::types::Context;
 use lore_base::types::Hash;
 use lore_revision::branch;
+use lore_revision::instance;
 use lore_revision::link::LinkFlags;
 use lore_revision::lock::causal_client::route::LockEntry;
 use lore_revision::lock::causal_client::route::NoEntry;
@@ -16,6 +17,8 @@ use lore_revision::lock::causal_client::route::SCOPE_LOOKUPS;
 use lore_revision::lock::causal_client::route::in_file_order;
 use lore_revision::lock::causal_client::route::in_order_bounded;
 use lore_revision::lock::causal_client::route::route;
+use lore_revision::lock::file::query::QueryOptions;
+use lore_revision::lock::file::query::query_causal;
 use lore_revision::lore::RepositoryId;
 use lore_revision::metadata::Metadata;
 use lore_revision::node::ROOT_NODE;
@@ -28,6 +31,7 @@ use lore_revision::state::read_counting;
 use lore_revision::state::read_counting::CountedRead;
 use lore_revision::util::path::RelativePath;
 use lore_transport::Connection;
+use lore_transport::test_util::lock_server::ScriptedLockServer;
 
 use crate::fs::filesystem_provider::test_store_create;
 use crate::helper::in_execution;
@@ -655,6 +659,18 @@ async fn routed_over(
 ) -> (Arc<RepositoryContext>, Arc<State>) {
     let id = RepositoryId::from(uuid::Uuid::now_v7());
     let remote = Connection::detached_revision(Vec::new(), Ok(()), id, Arc::new(revision));
+    let (repository, _, tree) = holding_top(id, remote, branch).await;
+    (repository, tree)
+}
+
+/// The repository `id` over in-memory stores whose remote is `remote`, holding `top.txt` on
+/// `branch` in a revision of its own, with no metadata of the branch in its local store: the
+/// repository, that revision and its tree.
+async fn holding_top(
+    id: RepositoryId,
+    remote: Arc<Connection>,
+    branch: BranchId,
+) -> (Arc<RepositoryContext>, Hash, Arc<State>) {
     let repository = context_with_remote(id, RemoteState::Connected(remote)).await;
     let state = Arc::new(State::new());
     in_memory::add(
@@ -667,7 +683,7 @@ async fn routed_over(
     .await;
     let revision = in_memory::commit(&repository, &state, Hash::default(), branch).await;
     let tree = in_memory::revision_state(&repository, revision).await;
-    (repository, tree)
+    (repository, revision, tree)
 }
 
 /// A branch whose metadata only the remote holds routes to the scope that metadata records, not
@@ -764,6 +780,61 @@ async fn a_branch_routed_while_the_remote_metadata_read_fails_fails_as_that_read
             "{:?}",
             routed.err()
         );
+    })
+    .await;
+}
+
+/// `lore lock query` without a branch, on an instance whose local store holds no metadata of the
+/// branch it is on, asks in the scope the remote's metadata of that branch records, not the
+/// repository's default scope.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_query_without_a_branch_asks_in_the_scope_the_remote_records() {
+    in_execution(async {
+        let branch = in_memory::branch_id();
+        let scope = ScopeId::from(uuid::Uuid::now_v7());
+        let metadata = branch_metadata(&repository().await, branch, Some(scope)).await;
+        let id = RepositoryId::from(uuid::Uuid::now_v7());
+        let server = ScriptedLockServer::new();
+        let remote = Connection::detached_revision(
+            Vec::new(),
+            Ok(()),
+            id,
+            Arc::new(RefusingRevision {
+                metadata: Some(metadata),
+                ..RefusingRevision::holding_none()
+            }),
+        )
+        .with_lock(id, server.lock(id).await);
+        let (repository, revision, _) = holding_top(id, remote.clone(), branch).await;
+        instance::store_current_anchor(&repository, revision)
+            .await
+            .expect("the current revision recorded");
+        instance::store_current_anchor_branch(&repository, branch)
+            .await
+            .expect("the current branch recorded");
+        assert_eq!(
+            branch::scope_of(repository.clone(), branch).await.unwrap(),
+            None
+        );
+        assert_eq!(
+            branch_metadata(&repository, branch, Some(scope)).await,
+            metadata
+        );
+        query_causal(
+            repository,
+            remote,
+            QueryOptions {
+                branch: String::new(),
+                owner: String::new(),
+                path: String::new(),
+            },
+        )
+        .await
+        .expect("the query");
+        let queries = server.queries();
+        assert_eq!(queries.len(), 1);
+        assert!(queries[0].branch.is_empty());
+        assert_eq!(queries[0].scope_id, bytes::Bytes::from(scope));
     })
     .await;
 }

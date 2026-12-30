@@ -79,6 +79,15 @@ INVALID_ARGUMENTS = 3
 #: The exit status of a command naming a path that holds nothing it can use.
 INVALID_PATH = 4
 
+#: The exit status of a lock acquisition denied as the branch is behind a file's chain latest.
+LOCK_CHAIN_BEHIND = 201
+
+#: The exit status of a lock acquisition denied as another holder holds a file's lock.
+LOCK_CONTENTION = 202
+
+#: The exit status of a lock acquisition denied as a file's history can't be placed.
+LOCK_INDETERMINATE = 203
+
 #: The exit status of a command line the argument parser rejects.
 USAGE_ERROR = 2
 

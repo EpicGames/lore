@@ -1439,6 +1439,9 @@ pub enum LoreEvent {
     RepositoryPrefetchManyFailed(LoreRepositoryPrefetchManyFailedEventData),
     /// One link of a revision tree.
     RevisionTreeLink(LoreRevisionTreeLinkEventData),
+    /// A file whose lock an acquisition didn't take, or couldn't read after a confirm that failed,
+    /// or a lock it took that its release didn't release.
+    LockFileNotAcquired(crate::lock::file::acquire::LoreLockFileNotAcquiredEventData),
 }
 
 /// Encodes as the event it refers to, so that a sender can encode an event it only borrows.

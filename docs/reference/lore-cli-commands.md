@@ -332,10 +332,7 @@ Reports the staged revision (if any) and the files currently marked dirty. No fi
 
 Get info about a repository
 
-Shows the repository's name, ID, description, remote URL, default branch, creator and creation time, and, inside an
-instance, the instance's ID. It also shows the enforcement the repository sets for each axis of its lock policy,
-`strict` or `advisory`: the lock axis (repository metadata key `lock-enforcement`) and the chain axis
-(`chain-enforcement`). A repository that sets neither key is strict on both.
+Shows the repository's name, ID, description, remote URL, default branch, creator and creation time, and, inside an instance, the instance's ID. It also shows the enforcement the repository sets for each axis of its lock policy, `strict` or `advisory`: the lock axis (repository metadata key `lock-enforcement`) and the chain axis (`chain-enforcement`). A repository that sets neither key is strict on both.
 
 **Usage:** `lore repository info [url]`
 
@@ -2920,7 +2917,7 @@ Lock file
 
 Acquire lock on file(s)
 
-**Usage:** `lore lock acquire <paths|--branch <branch>>`
+**Usage:** `lore lock acquire <paths|--branch <branch>|--partial|--override-indeterminate|--owner <user>>`
 
 ###### **Arguments:**
 
@@ -2929,6 +2926,9 @@ Acquire lock on file(s)
 ###### **Options:**
 
 * `--branch <branch>` — Branch where lock is to be acquired
+* `--partial` — Keep the locks the server grants even where it denies others, and go on through every group of files the server takes at once, rather than stop at the first denial. A server that doesn't serve causal locks ignores it
+* `--override-indeterminate` — Lock a file whose history on the branch can't be placed ahead of or behind its chain latest. Needs a repository Owner or Admin; a server that doesn't serve causal locks ignores it
+* `--owner <user>` — User, by name or ID, the locks are held for, rather than the caller. Needs a repository Owner or Admin
 
 
 
@@ -2952,11 +2952,13 @@ Get lock status on file(s)
 
 Query the lock status given a branch, owner or path
 
+Against a server that serves causal locks, a query without --path asks only the current repository, and leaves out the locks in repositories it links
+
 **Usage:** `lore lock query [OPTIONS]`
 
 ###### **Options:**
 
-* `--branch <branch-name>` — Branch to query locks on: every branch by default, or the current branch with `--path`
+* `--branch <branch-name>` — Branch to query locks on. By default every branch, or the current branch with `--path`; with a server that serves causal locks, every branch in the current branch's scope, or with `--path` every branch of the file's scope
 * `--owner <owner-id>` — Owner to query locks belonging to them. Can't be combined with `--path`
 * `--path <path>` — Path to query lock information on. Can't be combined with `--owner`
 
@@ -2965,6 +2967,8 @@ Query the lock status given a branch, owner or path
 ## `lore lock release`
 
 Release lock on file(s)
+
+With --force, release the locks on the paths, or with no paths every lock the branch holds, whoever holds them. Against a server that serves causal locks, releasing the caller's own locks needs only that the caller holds them; releasing another user's needs a repository Owner or Admin. On a server without authentication, which records every caller as one user, every lock counts as the caller's own. With paths, it reads each file's lock first, and a lock of the caller's that changes hands before its release stays held, left out of "Lock released on files:" and of the count of locks released. With no paths, a listed lock that moves to another branch, or to a user other than the one --owner names, before its release stays held and is left out likewise. With no paths, or with --holder, it releases only the current repository's locks, not those in repositories it links
 
 **Usage:** `lore lock release [OPTIONS] [paths]...`
 
@@ -2976,6 +2980,7 @@ Release lock on file(s)
 
 * `--branch <branch>` — Branch where lock was acquired
 * `--owner <owner>` — Owner of the lock
+* `--holder <user>` — With --force and no paths, release every lock this user, by name or ID, holds in the repository, on whichever branch holds it, and the user's reservations. With --dry-run, lists the user's held locks only. Needs a repository Owner or Admin, and a server that serves causal locks
 
 
 

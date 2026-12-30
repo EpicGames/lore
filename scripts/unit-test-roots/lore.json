@@ -13,6 +13,7 @@
         "file",
         "file_write",
         "in_memory",
+        "lock",
         "log",
         "metadata",
         "remote",
@@ -40,6 +41,7 @@
     }
   ],
   "helpers": [
+    "check_sweep/fixture",
     "call/fixture",
     "call/test_support",
     "storage/fixture",

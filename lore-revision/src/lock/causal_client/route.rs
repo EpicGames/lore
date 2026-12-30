@@ -241,7 +241,7 @@ where
 /// The scope of `branch` in `repository`, as its metadata in the local store records it, or, where
 /// the local store holds no metadata for the branch, as the remote's metadata records it
 /// ([`remote_scope`]).
-async fn routed_scope(
+pub(crate) async fn routed_scope(
     repository: Arc<RepositoryContext>,
     branch: BranchId,
 ) -> Result<ScopeId, branch::BranchError> {

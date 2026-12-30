@@ -15,6 +15,10 @@ use crate::event;
 use crate::interface::LoreArray;
 use crate::interface::LoreString;
 use crate::lock;
+use crate::lock::causal_client;
+use crate::lock::causal_client::LockSurface;
+use crate::lock::causal_client::lock_surface;
+use crate::lock::causal_client::route;
 use crate::lock::util::assemble_resource_for_path;
 use crate::lock::util::fold_batch_results;
 use crate::lock::util::lock_batch_size;
@@ -108,6 +112,13 @@ pub struct LoreLockFileStatusEventData {
     pub locked_at: u64,
 }
 
+/// Reports the lock on each of `options.paths`, through the lock service the remote serves
+/// ([`lock_surface`]). Through the causal lock service, each path is resolved through its links
+/// to the repository that owns its file, and the held lock on the file in the scope of
+/// `options.branch`, the branch the instance is on where empty, is reported whichever branch of
+/// the scope holds it ([`causal_client::status`]). A path the instance's revision doesn't hold, or
+/// one behind a link that doesn't follow the branch, is reported as ignored, and a path that names
+/// a directory fails as [`InvalidPath`].
 pub async fn status(
     repository: Arc<RepositoryContext>,
     options: StatusOptions,
@@ -116,7 +127,46 @@ pub async fn status(
         .remote()
         .await
         .forward::<StatusError>("Unable to check lock status while offline")?;
+    match lock_surface(&remote.environment) {
+        LockSurface::Causal => status_causal(repository, remote, options).await,
+        LockSurface::Original => status_original(repository, remote, options).await,
+    }
+}
 
+/// [`status`] through the causal lock service on `remote`.
+async fn status_causal(
+    repository: Arc<RepositoryContext>,
+    remote: Arc<lore_transport::Connection>,
+    options: StatusOptions,
+) -> Result<(), StatusError> {
+    let (tree, current_branch) = causal_client::committed_tree(&repository)
+        .await
+        .forward::<StatusError>("Failed to deserialize state")?;
+    let branch = if options.branch.is_empty() {
+        current_branch
+    } else {
+        branch::resolve(repository.clone(), options.branch.as_str())
+            .await
+            .forward::<StatusError>("Invalid branch")?
+            .id
+    };
+    let paths = causal_client::relative_paths(&repository, options.paths.as_slice())
+        .forward::<StatusError>("Invalid path")?;
+    let force = execution_context().globals().force();
+    let routes = route::route(&repository, &tree, branch, &paths, force)
+        .await
+        .forward::<StatusError>("resolving the files to report")?;
+    causal_client::status(&remote, &routes)
+        .await
+        .forward_any::<StatusError>("Failed to fetch lock status")
+}
+
+/// [`status`] through the original lock service on `remote`.
+async fn status_original(
+    repository: Arc<RepositoryContext>,
+    remote: Arc<lore_transport::Connection>,
+    options: StatusOptions,
+) -> Result<(), StatusError> {
     let (state, current_branch) = lock_tree(&repository)
         .await
         .forward::<StatusError>("Failed to deserialize state")?;

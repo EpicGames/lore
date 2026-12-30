@@ -2,4 +2,5 @@
 // SPDX-License-Identifier: MIT
 mod auth;
 mod file;
+mod lock;
 mod repository;

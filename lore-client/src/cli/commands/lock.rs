@@ -12,6 +12,8 @@ use lore::interface::LoreLockFileAcquireArgs;
 use lore::interface::LoreLockFileReleaseArgs;
 use lore::interface::LoreLockFileStatusArgs;
 use lore::interface::LoreString;
+use lore::lock::LoreLockFileNotAcquiredEventData;
+use lore::lock::LoreLockFileNotAcquiredReason;
 use lore::lock::LoreLockFileQueryArgs;
 use parking_lot::Mutex;
 
@@ -40,9 +42,23 @@ pub enum LockFileCommands {
     Status(FileLockStatusArgs),
 
     /// Query the lock status given a branch, owner or path
+    ///
+    /// Against a server that serves causal locks, a query without --path asks only the current
+    /// repository, and leaves out the locks in repositories it links
     Query(FileLockQueryArgs),
 
     /// Release lock on file(s)
+    ///
+    /// With --force, release the locks on the paths, or with no paths every lock the branch holds,
+    /// whoever holds them. Against a server that serves causal locks, releasing the caller's own
+    /// locks needs only that the caller holds them; releasing another user's needs a repository
+    /// Owner or Admin. On a server without authentication, which records every caller as one user,
+    /// every lock counts as the caller's own. With paths, it reads each file's lock first, and a
+    /// lock of the caller's that changes hands before its release stays held, left out of "Lock
+    /// released on files:" and of the count of locks released. With no paths, a listed lock that
+    /// moves to another branch, or to a user other than the one --owner names, before its release
+    /// stays held and is left out likewise. With no paths, or with --holder, it releases only the
+    /// current repository's locks, not those in repositories it links
     Release(FileLockReleaseArgs),
 }
 
@@ -55,6 +71,20 @@ pub struct FileLockAcquireArgs {
     /// Branch where lock is to be acquired
     #[clap(long, value_name = "branch")]
     branch: Option<String>,
+    /// Keep the locks the server grants even where it denies others, and go on through every group
+    /// of files the server takes at once, rather than stop at the first denial. A server that
+    /// doesn't serve causal locks ignores it
+    #[clap(long)]
+    partial: bool,
+    /// Lock a file whose history on the branch can't be placed ahead of or behind its chain
+    /// latest. Needs a repository Owner or Admin; a server that doesn't serve causal locks ignores
+    /// it
+    #[clap(long)]
+    override_indeterminate: bool,
+    /// User, by name or ID, the locks are held for, rather than the caller. Needs a repository
+    /// Owner or Admin
+    #[clap(long, value_name = "user")]
+    owner: Option<String>,
 }
 
 #[derive(Args)]
@@ -69,7 +99,9 @@ pub struct FileLockStatusArgs {
 
 #[derive(Args)]
 pub struct FileLockQueryArgs {
-    /// Branch to query locks on: every branch by default, or the current branch with `--path`
+    /// Branch to query locks on. By default every branch, or the current branch with `--path`;
+    /// with a server that serves causal locks, every branch in the current branch's scope, or with
+    /// `--path` every branch of the file's scope
     #[arg(long, value_name = "branch-name")]
     branch: Option<String>,
     /// Owner to query locks belonging to them. Can't be combined with `--path`
@@ -91,6 +123,16 @@ pub struct FileLockReleaseArgs {
     /// Owner of the lock
     #[clap(long, value_name = "owner")]
     owner: Option<String>,
+    /// With --force and no paths, release every lock this user, by name or ID, holds in the
+    /// repository, on whichever branch holds it, and the user's reservations. With --dry-run, lists
+    /// the user's held locks only. Needs a repository Owner or Admin, and a server that serves
+    /// causal locks
+    #[clap(
+        long,
+        value_name = "user",
+        value_parser = clap::builder::NonEmptyStringValueParser::new()
+    )]
+    holder: Option<String>,
 }
 
 fn handle_lock_acquire(globals: LoreGlobalArgs, args: &FileLockAcquireArgs) -> u8 {
@@ -99,10 +141,15 @@ fn handle_lock_acquire(globals: LoreGlobalArgs, args: &FileLockAcquireArgs) -> u
     let acquire_args = LoreLockFileAcquireArgs {
         paths: LoreArray::from_vec(paths),
         branch: LoreString::from(&args.branch),
+        partial: u8::from(args.partial),
+        override_indeterminate: u8::from(args.override_indeterminate),
+        owner: LoreString::from(&args.owner),
     };
 
     let display_path = util::cwd_relativizer(&globals);
+    let unsettled: Arc<Mutex<Unsettled>> = Arc::default();
 
+    let unsettled_events = unsettled.clone();
     let callback = output_formatter().unwrap_or(Some(
         (Box::new(move |event: &LoreEvent| match event {
             LoreEvent::LockFileAcquireBegin(data) if data.count > 0 => {
@@ -118,12 +165,62 @@ fn handle_lock_acquire(globals: LoreGlobalArgs, args: &FileLockAcquireArgs) -> u
             LoreEvent::LockFileAcquire(data) => {
                 println!("{}", display_path(data.path.as_str()));
             }
+            LoreEvent::LockFileNotAcquired(data) => {
+                unsettled_events.lock().add(data);
+            }
             _ => {}
         }) as EventCallbackFn)
             .with_defaults(),
     ));
 
-    return run_command(globals, acquire_args.into(), callback) as u8;
+    let status = run_command(globals.clone(), acquire_args.into(), callback) as u8;
+    unsettled.lock().print(&util::cwd_relativizer(&globals));
+    status
+}
+
+/// The files of a lock acquisition that no denial names: those the acquisition didn't ask for, as
+/// it stopped first, or took nothing for, as their transaction was cancelled or failed, and those
+/// whose lock is unknown. Each denial prints its own message.
+#[derive(Default)]
+struct Unsettled {
+    not_acquired: Vec<String>,
+    unknown: Vec<String>,
+}
+
+impl Unsettled {
+    /// Keeps the file of `data` where its reason names no denial.
+    fn add(&mut self, data: &LoreLockFileNotAcquiredEventData) {
+        let reason = data.reason;
+        if reason == LoreLockFileNotAcquiredReason::Unknown as u8 {
+            self.unknown.push(data.path.to_string());
+        } else if reason == LoreLockFileNotAcquiredReason::Cancelled as u8
+            || reason == LoreLockFileNotAcquiredReason::NotOpened as u8
+        {
+            self.not_acquired.push(data.path.to_string());
+        }
+    }
+
+    /// Prints each group of files, with paths as `display_path` shows them.
+    fn print(&self, display_path: &dyn Fn(&str) -> String) {
+        for (header, paths) in [
+            (
+                "Lock not acquired, as its group was cancelled or not reached, on files:",
+                &self.not_acquired,
+            ),
+            (
+                "Lock state unknown, as a failed confirm or release may have left it held, on files:",
+                &self.unknown,
+            ),
+        ] {
+            if paths.is_empty() {
+                continue;
+            }
+            println!("{}{}{}", LogStyles::WARNING, header, anstyle::Reset);
+            for path in paths {
+                println!("{}", display_path(path));
+            }
+        }
+    }
 }
 
 struct LockEventData {
@@ -248,15 +345,19 @@ fn handle_lock_release(globals: LoreGlobalArgs, args: &FileLockReleaseArgs) -> u
         branch: LoreString::from(&args.branch),
         owner: LoreString::from(&args.owner),
         owner_id: LoreString::default(),
+        holder: LoreString::from(&args.holder),
     };
 
-    let globals = globals.clone();
-
     let display_path = util::cwd_relativizer(&globals);
+    let released = Arc::new(std::sync::atomic::AtomicU64::new(0));
 
+    let released_events = released.clone();
+    let release_globals = globals.clone();
     let callback = output_formatter().unwrap_or(Some(
         (Box::new(move |event: &LoreEvent| match event {
             LoreEvent::LockFileReleaseBegin(data) => {
+                released_events.store(data.count, std::sync::atomic::Ordering::Relaxed);
+                let globals = &release_globals;
                 if data.not_found != 0 {
                     println!(
                         "{}Lock does not exist for requested files{}",
@@ -280,7 +381,13 @@ fn handle_lock_release(globals: LoreGlobalArgs, args: &FileLockReleaseArgs) -> u
             .with_defaults(),
     ));
 
-    return run_command(globals, release_args.into(), callback) as u8;
+    let forced = globals.force != 0 && globals.dry_run == 0;
+    let status = run_command(globals, release_args.into(), callback) as u8;
+    let released = released.load(std::sync::atomic::Ordering::Relaxed);
+    if forced && released > 0 {
+        println!("Released {released} lock(s)");
+    }
+    status
 }
 
 pub fn handle_lock_file_commands(globals: LoreGlobalArgs, cmd: &LockFileCommands) -> u8 {

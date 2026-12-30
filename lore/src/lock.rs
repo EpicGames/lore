@@ -4,10 +4,13 @@ use lore_macro::LoreArgs;
 use lore_revision::interface::LoreArray;
 use lore_revision::interface::LoreGlobalArgs;
 use lore_revision::lock::file::acquire::AcquireOptions;
+pub use lore_revision::lock::file::acquire::LoreLockFileNotAcquiredEventData;
+pub use lore_revision::lock::file::acquire::LoreLockFileNotAcquiredReason;
 use lore_revision::lock::file::query::QueryOptions;
 use lore_revision::lock::file::release::ReleaseOptions;
 use lore_revision::lock::file::status::StatusOptions;
 
+use crate::call::armed;
 use crate::call::repository_call_read;
 use crate::call_delegation::dispatch_call;
 use crate::interface::LoreEventCallback;
@@ -24,6 +27,17 @@ pub struct LoreLockFileAcquireArgs {
     pub paths: LoreArray<LoreString>,
     /// Branch the locks are acquired on
     pub branch: LoreString,
+    /// `1` to confirm the locks the causal lock service grants in each part when it denies others,
+    /// and run every part, rather than take none of a part with a denial and stop; `0` otherwise.
+    /// The original lock service ignores it
+    pub partial: u8,
+    /// `1` to ask the causal lock service for a lock the caught-up check can't place, which only a
+    /// repository `Owner` or `Admin` is granted; `0` otherwise. The original lock service ignores
+    /// it
+    pub override_indeterminate: u8,
+    /// User, by name or ID, the locks are held for; empty for the caller. Needs a repository
+    /// `Owner` or `Admin`
+    pub owner: LoreString,
 }
 
 /// Acquires file locks on the specified paths for a given branch.
@@ -46,6 +60,7 @@ pub struct LoreLockFileAcquireArgs {
 /// |-------|-------------|
 /// | [`LoreEvent::LockFileAcquireBegin`](crate::interface::LoreEvent::LockFileAcquireBegin) | Emitted before each group of lock-acquire results |
 /// | [`LoreEvent::LockFileAcquire`](crate::interface::LoreEvent::LockFileAcquire) | Emitted for each file related to the lock-acquired report |
+/// | [`LoreEvent::LockFileNotAcquired`](crate::interface::LoreEvent::LockFileNotAcquired) | Emitted for each file whose lock the causal lock service didn't take, or whose lock is unknown |
 pub fn file_acquire(
     globals: LoreGlobalArgs,
     args: LoreLockFileAcquireArgs,
@@ -59,7 +74,7 @@ fn file_acquire_local(
     args: LoreLockFileAcquireArgs,
     callback: LoreEventCallback,
 ) -> impl Future<Output = i32> {
-    repository_call_read(
+    armed(repository_call_read(
         globals,
         callback,
         args,
@@ -68,36 +83,14 @@ fn file_acquire_local(
             let options: AcquireOptions = AcquireOptions {
                 paths: args.paths,
                 branch: args.branch.to_string(),
-                owner: String::default(),
+                owner: args.owner.to_string(),
+                partial: args.partial != 0,
+                override_indeterminate: args.override_indeterminate != 0,
             };
 
             lore_revision::lock::file::acquire::acquire_stacked_in_debug(repository, options)
         },
-    )
-}
-
-pub async fn file_acquire_as_owner(
-    globals: LoreGlobalArgs,
-    args: LoreLockFileAcquireArgs,
-    callback: LoreEventCallback,
-    owner: LoreString,
-) -> i32 {
-    repository_call_read(
-        globals,
-        callback,
-        args,
-        file_acquire,
-        move |repository, args| {
-            let options: AcquireOptions = AcquireOptions {
-                paths: args.paths,
-                branch: args.branch.to_string(),
-                owner: owner.to_string(),
-            };
-
-            lore_revision::lock::file::acquire::acquire_stacked_in_debug(repository, options)
-        },
-    )
-    .await
+    ))
 }
 
 /// Arguments for returning the lock status of the given files on a branch.
@@ -169,8 +162,10 @@ fn file_status_local(
 )]
 #[handler(file_query_local)]
 pub struct LoreLockFileQueryArgs {
-    /// Branch to query locks on; empty queries every branch, or the current branch where `path`
-    /// is given
+    /// Branch to query locks on; empty queries every branch through the original lock service and
+    /// every branch of the current branch's scope through the causal one, or, with `path`, the
+    /// current branch through the original lock service and any branch of the file's scope through
+    /// the causal one
     pub branch: LoreString,
     /// Owner filter; empty matches any owner. Can't be combined with `path`
     pub owner: LoreString,
@@ -244,6 +239,11 @@ pub struct LoreLockFileReleaseArgs {
     pub owner: LoreString,
     /// Owner id of the lock
     pub owner_id: LoreString,
+    /// User, by name or ID, whose every lock in the repository a forced release releases through
+    /// the causal lock service, on whichever branch holds it; empty for none. Needs a repository
+    /// `Owner` or `Admin`, a forced release and no paths. It also releases the user's reservations;
+    /// a dry run reports the user's held locks only
+    pub holder: LoreString,
 }
 
 /// Releases file locks on the specified paths for a given branch and owner.
@@ -290,6 +290,7 @@ fn file_release_local(
                 branch: args.branch.to_string(),
                 owner: args.owner.to_string(),
                 owner_id: args.owner_id.to_string(),
+                holder: args.holder.to_string(),
             };
 
             lore_revision::lock::file::release::release_stacked_in_debug(repository, options)

@@ -1367,6 +1367,15 @@ impl Connection {
         self
     }
 
+    /// The connection, whose lock service for `repository` is `lock`. For a detached connection
+    /// whose lock service is still pending.
+    #[cfg(feature = "test-util")]
+    pub fn with_lock(self: Arc<Self>, repository: RepositoryId, lock: Arc<dyn Lock>) -> Arc<Self> {
+        self.lock.insert(repository, lock);
+        self.lock_ready.complete(Ok(()));
+        self
+    }
+
     pub fn remote_url(&self) -> &str {
         self.remote_url.as_str()
     }

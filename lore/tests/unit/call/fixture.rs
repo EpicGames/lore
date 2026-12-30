@@ -7,13 +7,25 @@ use lore_revision::interface::LoreGlobalArgs;
 
 /// A new local repository at `root`, as `lore repository create` leaves it.
 pub(crate) async fn new_local_repository(root: &std::path::Path) {
+    new_local_repository_of(
+        root,
+        lore_revision::lore::RepositoryId::from(uuid::Uuid::now_v7()),
+    )
+    .await;
+}
+
+/// [`new_local_repository`] of the repository `id`.
+pub(crate) async fn new_local_repository_of(
+    root: &std::path::Path,
+    id: lore_revision::lore::RepositoryId,
+) {
     lore_base::runtime::LORE_CONTEXT
         .scope(setup_execution(LoreGlobalArgs::default(), None), async {
             let token = lore_revision::repository::RepositoryWriteToken::acquire(root).await;
             lore_revision::repository::create_local(
                 root,
                 &token,
-                lore_revision::lore::RepositoryId::from(uuid::Uuid::now_v7()),
+                id,
                 lore_base::types::Context::from(uuid::Uuid::now_v7()),
                 lore_revision::branch::DEFAULT_DEFAULT_NAME.to_string(),
                 lore_revision::repository::RepositoryConfig::default(),

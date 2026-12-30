@@ -145,6 +145,14 @@ The policy for staging a path whose name changed only in letter case (`lore stag
 
 Also see: stage.
 
+### Causal lock service
+
+The lock service, `lore.lock.v1`, that locks a file for a branch and a user in the branch's scope, checks at each acquisition that the branch is caught up on the file's chain latest, and keys each lock in the repository that owns the file. A client uses it where the server says it serves it, and the original lock service otherwise.
+
+Compare to: original lock service.
+
+Also see: lock (n), lock transaction, chain latest, scope.
+
 ### Caught up
 
 A branch's relation to an unmergeable file's chain latest when the file's content at the branch's latest revision equals the chain latest's content. The caught-up check grants the branch a lock.
@@ -657,6 +665,12 @@ A repository instance whose working tree is a plain directory on disk, with the 
 Compare to: virtual instance.
 
 Also see: repository instance, working tree.
+
+### Original lock service
+
+The lock service, `urc.lock`, that locks a file by its path for a branch, with no scope and no check of the file's chain latest. A client uses it where the server doesn't serve the causal lock service, and warns once for each lock command that its locks have no causal protection.
+
+Compare to: causal lock service.
 
 ## P
 

@@ -31,6 +31,16 @@ use crate::types::EnvironmentConfig;
 /// A server environment that advertises no authentication and no endpoint of its own.
 pub struct Unauthenticated;
 
+/// A server environment that advertises no authentication, and the configuration it holds.
+pub struct Advertising(pub EnvironmentConfig);
+
+#[async_trait]
+impl Environment for Advertising {
+    async fn get(&self) -> Result<EnvironmentConfig, ProtocolError> {
+        Ok(self.0.clone())
+    }
+}
+
 #[async_trait]
 impl Environment for Unauthenticated {
     async fn get(&self) -> Result<EnvironmentConfig, ProtocolError> {
@@ -56,11 +66,15 @@ pub fn register_scheme(protocol: Arc<dyn Protocol>) -> String {
 /// makes first, or the connect of the revision service. It answers each connect of the revision
 /// service with a service the function it is given builds for that connect, and fails the connect
 /// of every other service, and of the revision service where it is given no function, as
-/// disconnected. It counts the environment requests it answers or holds.
+/// disconnected, except the lock service of a repository it is given one for. It answers the
+/// environment request with the configuration it is given, none by default. It counts the
+/// environment requests it answers or holds.
 pub struct HeldProtocol {
     environment_release: Option<Semaphore>,
     revision_release: Option<Semaphore>,
     revision: Option<Box<dyn Fn() -> Arc<dyn Revision> + Send + Sync>>,
+    environment: EnvironmentConfig,
+    locks: Vec<(RepositoryId, Arc<dyn Lock>)>,
     environments: AtomicUsize,
 }
 
@@ -72,6 +86,8 @@ impl HeldProtocol {
             environment_release: Some(Semaphore::new(0)),
             revision_release: None,
             revision: None,
+            environment: EnvironmentConfig::default(),
+            locks: Vec::new(),
             environments: AtomicUsize::new(0),
         }
     }
@@ -85,6 +101,8 @@ impl HeldProtocol {
             environment_release: None,
             revision_release: Some(Semaphore::new(0)),
             revision: Some(Box::new(revision)),
+            environment: EnvironmentConfig::default(),
+            locks: Vec::new(),
             environments: AtomicUsize::new(0),
         }
     }
@@ -97,6 +115,20 @@ impl HeldProtocol {
     ) -> Self {
         Self {
             revision: Some(Box::new(revision)),
+            ..self
+        }
+    }
+
+    /// The protocol, answering the environment request with `environment` and each connect of the
+    /// lock service of a repository `locks` names with its service.
+    pub fn serving_locks(
+        self,
+        environment: EnvironmentConfig,
+        locks: Vec<(RepositoryId, Arc<dyn Lock>)>,
+    ) -> Self {
+        Self {
+            environment,
+            locks,
             ..self
         }
     }
@@ -185,10 +217,14 @@ impl Protocol for HeldProtocol {
         _: &str,
         _: &AuthEndpoint,
         _: &str,
-        _: RepositoryId,
+        repository: RepositoryId,
         _: &Arc<SuppliedCredentials>,
     ) -> Result<Arc<dyn Lock>, ProtocolError> {
-        Err(ProtocolError::from(Disconnected))
+        self.locks
+            .iter()
+            .find(|(served, _)| *served == repository)
+            .map(|(_, lock)| lock.clone())
+            .ok_or_else(|| ProtocolError::from(Disconnected))
     }
 
     async fn environment(
@@ -198,6 +234,6 @@ impl Protocol for HeldProtocol {
     ) -> Result<Arc<dyn Environment>, ProtocolError> {
         self.environments.fetch_add(1, Ordering::SeqCst);
         released(&self.environment_release).await;
-        Ok(Arc::new(Unauthenticated))
+        Ok(Arc::new(Advertising(self.environment.clone())))
     }
 }

@@ -11,15 +11,19 @@ use tokio::task::JoinSet;
 use crate::auth;
 use crate::branch;
 use crate::errors::*;
-use crate::event;
 use crate::interface::LoreArray;
 use crate::interface::LoreString;
 use crate::lock;
+use crate::lock::causal_client;
+use crate::lock::causal_client::LockSurface;
+use crate::lock::causal_client::lock_surface;
+use crate::lock::causal_client::route;
 use crate::lock::util::assemble_resource_for_path;
 use crate::lock::util::fold_batch_results;
 use crate::lock::util::lock_batch_size;
 use crate::lock::util::lock_path_node;
 use crate::lock::util::lock_tree;
+use crate::lore::RepositoryId;
 use crate::lore::execution_context;
 use crate::lore_debug;
 use crate::lore_error;
@@ -33,6 +37,9 @@ pub struct ReleaseOptions {
     pub branch: String,
     pub owner: String,
     pub owner_id: String,
+    /// Under the causal lock service with `--force`, the user, by name or id, whose every lock in
+    /// the repository to release whoever holds it.
+    pub holder: String,
 }
 
 #[error_set]
@@ -107,6 +114,21 @@ pub struct LoreLockFileReleaseEventData {
     pub path: LoreString,
 }
 
+/// Releases the locks on `options.paths` that `options.branch`, the branch the instance is on
+/// where empty, holds, through the lock service the remote serves ([`lock_surface`]).
+///
+/// Through the causal lock service, each path is resolved through its links to the repository that
+/// owns its file, and released there ([`causal_client::release`]). With `--force`, the paths' locks
+/// are released whoever holds them ([`causal_client::force_release`]), and with `options.holder`
+/// and no paths every lock that user holds in the repository is; with `--force` and neither, every
+/// lock the branch holds is released, only those held for the user `options.owner_id` or
+/// `options.owner` names where one is given. A forced release releases the caller's own locks
+/// through `Release`, which needs only that the caller holds them, and other users' through
+/// `ForceRelease`, which needs a repository `Owner` or `Admin`; on a connection without
+/// authentication, whose server records every caller as one user, it releases every lock through
+/// `Release`. `options.holder` always goes through `ForceRelease`, needs the causal lock service
+/// and `--force`, and refuses paths, a branch and an owner beside it with [`InvalidArguments`],
+/// before any request.
 pub async fn release(
     repository: Arc<RepositoryContext>,
     options: ReleaseOptions,
@@ -115,7 +137,302 @@ pub async fn release(
         .remote()
         .await
         .forward::<ReleaseError>("Unable to release lock while offline")?;
+    match lock_surface(&remote.environment) {
+        LockSurface::Causal => release_causal(repository, remote, options).await,
+        LockSurface::Original if !options.holder.is_empty() => Err(InvalidArguments {
+            reason: "--holder needs a server that serves causal locks".to_string(),
+        }
+        .into()),
+        LockSurface::Original => release_original(repository, remote, options).await,
+    }
+}
 
+/// [`release`] through the causal lock service on `remote`.
+async fn release_causal(
+    repository: Arc<RepositoryContext>,
+    remote: Arc<lore_transport::Connection>,
+    options: ReleaseOptions,
+) -> Result<(), ReleaseError> {
+    let force = execution_context().globals().force();
+    if !options.holder.is_empty() {
+        if !force
+            || !options.paths.is_empty()
+            || !options.branch.is_empty()
+            || !options.owner.is_empty()
+            || !options.owner_id.is_empty()
+        {
+            return Err(InvalidArguments {
+                reason: "--holder releases every lock of its user in the repository, with --force \
+                         and no paths, branch or owner"
+                    .to_string(),
+            }
+            .into());
+        }
+        let holder = auth::userinfo::user_id(repository.clone(), &options.holder)
+            .await
+            .forward::<ReleaseError>("Failed to resolve user id from user name")?;
+        return release_of_holder(&repository, &remote, holder).await;
+    }
+    let (tree, current_branch) = committed_tree(&repository).await?;
+    let branch = if options.branch.is_empty() {
+        current_branch
+    } else {
+        branch::resolve(repository.clone(), options.branch.as_str())
+            .await
+            .forward::<ReleaseError>("Invalid branch")?
+            .id
+    };
+    if options.paths.is_empty() {
+        if !force {
+            return Ok(());
+        }
+        let owner = owner_id(&repository, options.owner_id, &options.owner).await?;
+        return release_of_branch(
+            &repository,
+            &remote,
+            &tree,
+            branch,
+            owner.unwrap_or_default(),
+        )
+        .await;
+    }
+    let paths = causal_client::relative_paths(&repository, options.paths.as_slice())
+        .forward::<ReleaseError>("Invalid path")?;
+    let routes = route::route(&repository, &tree, branch, &paths, force)
+        .await
+        .forward::<ReleaseError>("resolving the files to release")?;
+    if let Some((path, _)) = routes.no_entry.first() {
+        return Err(FileNotFound {
+            resource: path.clone(),
+        }
+        .into());
+    }
+    if execution_context().globals().dry_run() {
+        let paths: Vec<String> = routes
+            .repositories
+            .iter()
+            .flat_map(|route| route.entries.iter().map(|entry| entry.path.clone()))
+            .collect();
+        causal_client::emit_planned(paths);
+        return Ok(());
+    }
+    let released = if force {
+        let caller = causal_client::caller_user(&remote).await;
+        causal_client::force_release(&remote, &routes, caller.as_deref()).await
+    } else {
+        causal_client::release(&remote, &routes).await
+    };
+    released.forward::<ReleaseError>("Failed to release the lock")
+}
+
+/// The id of the user a release names: `owner_id` where it isn't empty, else the id of the user
+/// `owner` names, `None` where both are empty.
+async fn owner_id(
+    repository: &Arc<RepositoryContext>,
+    owner_id: String,
+    owner: &str,
+) -> Result<Option<String>, ReleaseError> {
+    if !owner_id.is_empty() {
+        return Ok(Some(owner_id));
+    }
+    if owner.is_empty() {
+        return Ok(None);
+    }
+    auth::userinfo::user_id(repository.clone(), owner)
+        .await
+        .map(Some)
+        .forward::<ReleaseError>("Failed to resolve user id from user name")
+}
+
+/// Releases every lock `holder` holds in `repository`, whoever holds it, through `ForceRelease`. A
+/// dry run reports the locks a query lists for `holder`, its held locks only: the release also
+/// removes its reservations, which the query leaves out.
+async fn release_of_holder(
+    repository: &Arc<RepositoryContext>,
+    remote: &Arc<lore_transport::Connection>,
+    holder: String,
+) -> Result<(), ReleaseError> {
+    let lock = remote
+        .lock(repository.id)
+        .await
+        .forward::<ReleaseError>("connecting to the lock service")?;
+    let dry_run = execution_context().globals().dry_run();
+    if dry_run {
+        let file_ids: Vec<bytes::Bytes> = lock
+            .causal_query(&lore_proto::lore::lock::v1::QueryRequest {
+                branch: bytes::Bytes::new(),
+                owner: holder,
+                scope_id: bytes::Bytes::new(),
+            })
+            .await
+            .forward::<ReleaseError>("Failed to query the locks")?
+            .into_iter()
+            .map(|held| held.file_id)
+            .collect();
+        let (tree, _) = committed_tree(repository).await?;
+        causal_client::emit_planned(named(repository, &tree, &file_ids).await?);
+        return Ok(());
+    }
+    let request = lore_proto::lore::lock::v1::ForceReleaseRequest {
+        scope_id: bytes::Bytes::new(),
+        file_ids: Vec::new(),
+        owner: holder,
+        branch: bytes::Bytes::new(),
+    };
+    let (tree, _) = committed_tree(repository).await?;
+    force_release_emitting(repository, &tree, lock.as_ref(), &request).await
+}
+
+/// Releases the locks `request` names through `ForceRelease` on `lock`, and emits the files of
+/// `repository` it released, named in `tree`, those before a failure included, before it answers
+/// how it ended.
+async fn force_release_emitting(
+    repository: &Arc<RepositoryContext>,
+    tree: &Arc<crate::state::State>,
+    lock: &dyn lore_transport::Lock,
+    request: &lore_proto::lore::lock::v1::ForceReleaseRequest,
+) -> Result<(), ReleaseError> {
+    let released = std::sync::Mutex::new(Vec::new());
+    let result = lock.force_release(request, &released).await;
+    report_released(
+        repository,
+        tree,
+        released
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+        result,
+    )
+    .await
+}
+
+/// Emits the files of `released`, named in `tree`, the instance's committed revision of
+/// `repository`, as the locks a release released, where `result` succeeded or the release released
+/// any, and fails as `result` failed. Where naming the files fails, they are emitted by their ids,
+/// and the call fails as `result` failed or, where it succeeded, as the naming failed.
+///
+/// Not an `async fn`, which would hold a second copy of its arguments.
+#[lore_macro::test_pub]
+#[allow(clippy::manual_async_fn)]
+fn report_released<'a>(
+    repository: &'a Arc<RepositoryContext>,
+    tree: &'a Arc<crate::state::State>,
+    released: Vec<bytes::Bytes>,
+    result: Result<(), lore_transport::CausalLockError>,
+) -> impl Future<Output = Result<(), ReleaseError>> + 'a {
+    async move {
+        let mut naming = Ok(());
+        if result.is_ok() || !released.is_empty() {
+            let mut paths = match named(repository, tree, &released).await {
+                Ok(paths) => paths,
+                Err(err) => {
+                    naming = Err(err);
+                    released
+                        .iter()
+                        .map(|file_id| causal_client::name_by_id(file_id))
+                        .collect()
+                }
+            };
+            causal_client::emit_released(&mut paths);
+        }
+        result.forward::<ReleaseError>("Failed to release the locks")?;
+        naming
+    }
+}
+
+/// Releases the locks `branch` holds in `repository`, those held for `owner` where it isn't empty
+/// and all of them otherwise: the locks a query lists, named in `tree`. Those the query lists as
+/// held for the caller are released through `Release`, and the others through `ForceRelease` in the
+/// scope the query answered them in, on the condition that the branch, and the user `owner` names,
+/// still hold them, so that a lock that changed hands after the query stays held; on a connection
+/// without authentication every lock goes through `Release` ([`causal_client::caller_user`]). A dry
+/// run reports the locks the query lists.
+async fn release_of_branch(
+    repository: &Arc<RepositoryContext>,
+    remote: &Arc<lore_transport::Connection>,
+    tree: &Arc<crate::state::State>,
+    branch: crate::lore::BranchId,
+    owner: String,
+) -> Result<(), ReleaseError> {
+    let lock = remote
+        .lock(repository.id)
+        .await
+        .forward::<ReleaseError>("connecting to the lock service")?;
+    let query = lore_proto::lore::lock::v1::QueryRequest {
+        branch: branch.into(),
+        owner,
+        scope_id: bytes::Bytes::new(),
+    };
+    let listed = lock
+        .causal_query(&query)
+        .await
+        .forward::<ReleaseError>("Failed to query the locks")?;
+    let dry_run = execution_context().globals().dry_run();
+    if dry_run {
+        let file_ids: Vec<bytes::Bytes> = listed.into_iter().map(|held| held.file_id).collect();
+        causal_client::emit_planned(named(repository, tree, &file_ids).await?);
+        return Ok(());
+    }
+    let caller = causal_client::caller_user(remote).await;
+    let (own, others): (Vec<_>, Vec<_>) = listed.into_iter().partition(|held| {
+        caller
+            .as_ref()
+            .is_none_or(|caller| held.holder_owner == *caller)
+    });
+    let force = others
+        .first()
+        .map(|first| first.scope_id.clone())
+        .map(|scope_id| lore_proto::lore::lock::v1::ForceReleaseRequest {
+            scope_id,
+            file_ids: others.into_iter().map(|held| held.file_id).collect(),
+            owner: query.owner,
+            branch: query.branch,
+        });
+    let mut released =
+        Vec::with_capacity(own.len() + force.as_ref().map_or(0, |request| request.file_ids.len()));
+    let entries = own
+        .into_iter()
+        .map(|held| lore_proto::lore::lock::v1::Entry {
+            file_id: held.file_id,
+            node_id: 0,
+        })
+        .collect::<Vec<_>>();
+    let result = causal_client::release_own_then_others(
+        lock.as_ref(),
+        vec![(branch, entries)],
+        force,
+        &mut |file_id| released.push(file_id.clone()),
+    )
+    .await;
+    report_released(repository, tree, released, result).await
+}
+
+/// The committed revision of the instance of `repository`, and the branch it is on.
+async fn committed_tree(
+    repository: &Arc<RepositoryContext>,
+) -> Result<(Arc<crate::state::State>, crate::lore::BranchId), ReleaseError> {
+    causal_client::committed_tree(repository)
+        .await
+        .forward::<ReleaseError>("Failed to deserialize state")
+}
+
+/// The paths `tree`, the instance's committed revision of `repository`, holds the files of
+/// `file_ids` at, a file it doesn't hold named by its id.
+async fn named(
+    repository: &Arc<RepositoryContext>,
+    tree: &Arc<crate::state::State>,
+    file_ids: &[bytes::Bytes],
+) -> Result<Vec<String>, ReleaseError> {
+    causal_client::paths_named(repository, tree, file_ids)
+        .await
+        .forward_any::<ReleaseError>("naming the released files")
+}
+
+/// [`release`] through the original lock service on `remote`.
+async fn release_original(
+    repository: Arc<RepositoryContext>,
+    remote: Arc<lore_transport::Connection>,
+    options: ReleaseOptions,
+) -> Result<(), ReleaseError> {
     let (state, current_branch) = lock_tree(&repository)
         .await
         .forward::<ReleaseError>("Failed to deserialize state")?;
@@ -129,17 +446,7 @@ pub async fn release(
         resolved.id
     };
 
-    let owner = if !options.owner_id.is_empty() {
-        Some(options.owner_id)
-    } else if !options.owner.is_empty() {
-        let owner_id = auth::userinfo::user_id(repository.clone(), &options.owner)
-            .await
-            .forward::<ReleaseError>("Failed to resolve user id from user name")?;
-
-        Some(owner_id)
-    } else {
-        None
-    };
+    let owner = owner_id(&repository, options.owner_id, &options.owner).await?;
 
     let mut resources = HashSet::<lock::LockResource>::with_capacity(options.paths.len());
     let force = execution_context().globals().force();
@@ -210,33 +517,33 @@ pub async fn release(
 
     // We cannot know which locks are going to be released without contacting the server, so every path is reported as a would-be release.
     if execution_context().globals().dry_run() {
-        let mut paths = resources
+        let paths = resources
             .iter()
             .map(|resource| resource.description.clone())
             .collect::<Vec<_>>();
-        paths.sort();
-
-        event::LoreEvent::LockFileReleaseBegin(LoreLockFileReleaseBeginEventData {
-            count: paths.len() as u64,
-            not_found: 0,
-        })
-        .send();
-
-        for path in paths {
-            event::LoreEvent::LockFileRelease(LoreLockFileReleaseEventData {
-                path: LoreString::from(&path),
-            })
-            .send();
-        }
+        causal_client::emit_planned(paths);
 
         return Ok(());
     }
 
+    unlock_original(repository.id, &remote, &Vec::from_iter(resources))
+        .await
+        .map(drop)
+}
+
+/// Releases the locks on `resources` of the repository `repository_id` through the original lock
+/// service on `remote`, in batches sent at once, and reports each released path. Answers the paths
+/// of the locks it released, sorted, the vector the report is built from. Fails only when every
+/// batch fails, so `resources` must not be empty.
+pub(crate) async fn unlock_original(
+    repository_id: RepositoryId,
+    remote: &Arc<lore_transport::Connection>,
+    resources: &[lock::LockResource],
+) -> Result<Vec<String>, ReleaseError> {
     lore_debug!("Unlocking {} path(s)", resources.len());
 
     let resources_count = resources.len();
-    let resources_values = Vec::from_iter(resources);
-    let batch_iterator = resources_values.chunks(lock_batch_size(&remote.environment));
+    let batch_iterator = resources.chunks(lock_batch_size(&remote.environment));
     let num_batches = batch_iterator.len();
 
     let mut batches: JoinSet<Result<Vec<lock::LockResource>, ReleaseError>> = JoinSet::new();
@@ -244,7 +551,6 @@ pub async fn release(
     for batch_resources in batch_iterator {
         let batch_resources = batch_resources.to_vec();
         let remote = remote.clone();
-        let repository_id = repository.id;
         lore_spawn!(batches, async move {
             let response = remote
                 .lock(repository_id)
@@ -270,7 +576,7 @@ pub async fn release(
     }
     task_error?;
 
-    let (mut unlocks, num_batch_success, first_batch_error) =
+    let (unlocks, num_batch_success, first_batch_error) =
         fold_batch_results(batches_results, resources_count);
     let num_batch_failed = num_batches - num_batch_success;
 
@@ -283,32 +589,13 @@ pub async fn release(
             .unwrap_or_else(|| ReleaseError::internal("Failed to release the lock")));
     }
 
-    if unlocks.is_empty() {
-        event::LoreEvent::LockFileReleaseBegin(LoreLockFileReleaseBeginEventData {
-            count: 0,
-            not_found: 1,
-        })
-        .send();
-    } else {
-        unlocks
-            .sort_by(|resource_a, resource_b| resource_a.description.cmp(&resource_b.description));
-
-        // Generate structured output for locks successfully released
-        lore_debug!("Unlocked {} path(s)", unlocks.len());
-        event::LoreEvent::LockFileReleaseBegin(LoreLockFileReleaseBeginEventData {
-            count: unlocks.len() as u64,
-            not_found: 0,
-        })
-        .send();
-        for unlock in unlocks.iter() {
-            event::LoreEvent::LockFileRelease(LoreLockFileReleaseEventData {
-                path: LoreString::from(&unlock.description),
-            })
-            .send();
-        }
-    }
-
-    Ok(())
+    lore_debug!("Unlocked {} path(s)", unlocks.len());
+    let mut released: Vec<String> = unlocks
+        .into_iter()
+        .map(|unlock| unlock.description)
+        .collect();
+    causal_client::emit_released(&mut released);
+    Ok(released)
 }
 
 /// [`release`] for cross-crate use.

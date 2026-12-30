@@ -154,6 +154,7 @@ include = [
     "LoreRevisionGraphBranchPushArgs",
     "LoreRevisionGraphRevisionFindKeyArgs",
     "LoreRevisionGraphRevisionFindValueArgs",
+    "LoreLockFileNotAcquiredReason",
 ]
 
 [export.rename]
@@ -237,6 +238,7 @@ include = [
 "LoreBranchMergeLinkSkippedEventData" = "lore_branch_merge_link_skipped_event_data_t"
 "LoreLinkPinSideData" = "lore_link_pin_side_data_t"
 "LoreLinkPinResolution" = "lore_link_pin_resolution_t"
+"LoreLockFileNotAcquiredReason" = "lore_lock_file_not_acquired_reason_t"
 "LoreBranchMergeUnresolveFileEventData" = "lore_branch_merge_unresolve_file_event_data_t"
 "LoreBranchMergeUnresolveRevisionEventData" = "lore_branch_merge_unresolve_revision_event_data_t"
 "LoreBranchMergeUnresolveArgs" = "lore_branch_merge_unresolve_args_t"
@@ -408,6 +410,7 @@ include = [
 "LoreLockFileAcquireArgs" = "lore_lock_file_acquire_args_t"
 "LoreLockFileAcquireBeginEventData" = "lore_lock_file_acquire_begin_event_data_t"
 "LoreLockFileAcquireEventData" = "lore_lock_file_acquire_event_data_t"
+"LoreLockFileNotAcquiredEventData" = "lore_lock_file_not_acquired_event_data_t"
 "LoreLockFileReleaseArgs" = "lore_lock_file_release_args_t"
 "LoreLockFileReleaseBeginEventData" = "lore_lock_file_release_begin_event_data_t"
 "LoreLockFileReleaseEventData" = "lore_lock_file_release_event_data_t"

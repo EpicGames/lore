@@ -50,12 +50,14 @@ use lore_revision::repository;
 use lore_revision::repository::RepositoryAccess;
 use lore_revision::repository::SALT_LORE;
 use lore_transport::test_util::held_protocol::HeldProtocol;
-use lore_transport::test_util::held_protocol::register_scheme;
 use lore_transport::test_util::revision_server::Reply;
 use lore_transport::test_util::revision_server::ScriptedRevisionServer;
 
 use crate::call::test_support::recording_callback;
 use crate::call::test_support::without_log_lines;
+
+mod fixture;
+pub(crate) use fixture::*;
 
 mod clone;
 mod commit;
@@ -94,22 +96,6 @@ struct Swept<Call> {
     checks: &'static [(&'static str, usize)],
 }
 
-fn globals_at(root: &std::path::Path) -> LoreGlobalArgs {
-    LoreGlobalArgs {
-        repository_path: root.display().to_string().into(),
-        offline: 1,
-        ..LoreGlobalArgs::default()
-    }
-}
-
-/// [`globals_at`] for a call that carries `token`.
-fn globals_with_token(root: &std::path::Path, token: u32) -> LoreGlobalArgs {
-    LoreGlobalArgs {
-        cancel_token: token,
-        ..globals_at(root)
-    }
-}
-
 /// [`globals_at`] for a call that reaches the instance's remote.
 fn online_at(root: &std::path::Path) -> LoreGlobalArgs {
     LoreGlobalArgs {
@@ -132,44 +118,6 @@ async fn instance_with_changes(root: &std::path::Path) {
         }
         stage_and_commit(root, &format!("round {round}")).await;
     }
-}
-
-/// Stages every change under `root` and commits it with `message`.
-async fn stage_and_commit(root: &std::path::Path, message: &str) {
-    stage_and_commit_with(globals_at(root), message).await;
-}
-
-/// [`stage_and_commit`] on the instance `globals` names, with `globals`.
-async fn stage_and_commit_with(globals: LoreGlobalArgs, message: &str) {
-    let staged = lore::file::stage(
-        globals.clone(),
-        lore::file::LoreFileStageArgs {
-            paths: LoreArray::from(vec![LoreString::from_str(".")].into_boxed_slice()),
-            case_change: 0,
-            scan: 1,
-        },
-        None,
-    )
-    .await;
-    assert_eq!(staged, 0, "stage the files");
-    let committed = lore::revision::commit(
-        globals,
-        lore::revision::LoreRevisionCommitArgs {
-            message: message.into(),
-            link: LoreString::default(),
-            link_paths: LoreArray::default(),
-            link_messages: LoreArray::default(),
-            layer: LoreString::default(),
-            layer_paths: LoreArray::default(),
-            layer_messages: LoreArray::default(),
-            metadata_keys: LoreArray::default(),
-            metadata_values: LoreArray::default(),
-            metadata_formats: LoreArray::default(),
-        },
-        None,
-    )
-    .await;
-    assert_eq!(committed, 0, "commit the files");
 }
 
 /// Whether `events`, log lines aside, are of `kinds`, in order.
@@ -866,18 +814,6 @@ async fn within_ten_seconds<T>(call: tokio::task::JoinHandle<T>) -> T {
         .expect("joins")
 }
 
-/// Waits for `condition` for up to ten seconds, answering whether it came to hold.
-async fn until(mut condition: impl FnMut() -> bool) -> bool {
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
-    while !condition() {
-        if tokio::time::Instant::now() >= deadline {
-            return false;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
-    }
-    true
-}
-
 /// Waits for up to ten seconds until `sweep` counts a check or wait of its call in `file`,
 /// answering whether it did. A wait counts once it is pending, so a call held in a wait there has
 /// reached it.
@@ -1122,16 +1058,6 @@ async fn revision_info_queued_behind_a_store_another_process_holds_stops_at_a_ca
     lore::cancel::destroy(token);
 }
 
-/// The globals of a call on the instance at `root` carrying `token`, online, acting as an
-/// identity of its own, so that it opens the instance without connecting first.
-fn online_globals_with_token(root: &std::path::Path, token: u32) -> LoreGlobalArgs {
-    LoreGlobalArgs {
-        offline: 0,
-        identity: LoreString::from_str("test-identity"),
-        ..globals_with_token(root, token)
-    }
-}
-
 /// Starts a revision info call of the latest revision on the instance at `root`, online,
 /// carrying `token`, and answers it with the events it delivers.
 fn start_online_revision_info(
@@ -1191,27 +1117,6 @@ async fn revision_info_waiting_for_the_connection_to_the_remote_stops_at_a_cance
     .expect("change a file");
     stage_and_commit(root.path(), "after a cancelled connect").await;
     lore::cancel::destroy(token);
-}
-
-/// Names `remote` as the remote of the instance at `root`, under a scheme of its own.
-fn name_the_remote(root: &std::path::Path, remote: Arc<HeldProtocol>) {
-    let scheme = register_scheme(remote);
-    name_the_remote_at(root, &format!("{scheme}://remote.invalid"));
-}
-
-/// Names the remote at `url` as the remote of the instance at `root`, in place of any it names.
-fn name_the_remote_at(root: &std::path::Path, url: &str) {
-    let config = root.join(".lore").join("config.toml");
-    let held = std::fs::read_to_string(&config).expect("read the config");
-    let rest: String = held
-        .lines()
-        .filter(|line| {
-            line.split_once('=')
-                .is_none_or(|(key, _)| key.trim() != "remote_url")
-        })
-        .map(|line| format!("{line}\n"))
-        .collect();
-    std::fs::write(&config, format!("remote_url = \"{url}\"\n{rest}")).expect("name the remote");
 }
 
 /// Adds a link at `link_path` below the instance at `root` to the root of the repository its remote
