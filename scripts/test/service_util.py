@@ -62,6 +62,10 @@ LORE_TEST_SHARED_SERVICE_VAR = "LORE_TEST_SHARED_SERVICE"
 # it takes one too. See `docs/developing/code-standards/running-tests.md`.
 LORE_TEST_VFS_VAR = "LORE_TEST_VFS"
 
+# Has the external root accept a tmpfs in each `lore` and service a test starts. Only a build with
+# `test-util` reads it (`EXTERNAL_ROOT_ON_TMPFS_VAR` in `lore-base/src/test_util.rs`).
+LORE_TEST_EXTERNAL_ROOT_ON_TMPFS_VAR = "LORE_TEST_EXTERNAL_ROOT_ON_TMPFS"
+
 # Lines the client prints about the service. They are matched rather than
 # parsed, so they are kept here next to each other: each one pairs with a string
 # in the Rust sources and has to be changed with it.

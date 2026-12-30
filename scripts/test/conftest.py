@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: MIT
 import atexit
 import collections
+import ctypes
 import functools
 import json
 import logging
@@ -33,6 +34,7 @@ from lore_server import (
 from service_util import (
     LORE_SERVICE_LISTENING_MESSAGE,
     LORE_SERVICE_SOCKET_VAR,
+    LORE_TEST_EXTERNAL_ROOT_ON_TMPFS_VAR,
     LORE_TEST_SERVICE_SOCKET_VAR,
     LORE_TEST_SHARED_SERVICE_VAR,
     LORE_TEST_VFS_VAR,
@@ -255,17 +257,13 @@ def _remove_tmp_path(request, keep_test_data):
         remove_tree(tmp_path, label="tmp_path")
 
 
-# The file systems Lore verifies on Linux as local and durable, as `volume.rs` in lore-io names
-# them, by the type `/proc/self/mountinfo` gives.
-VERIFIED_LINUX_FILE_SYSTEMS = {
-    "btrfs",
-    "xfs",
-    "bcachefs",
-    "ext2",
-    "ext3",
-    "ext4",
-    "zfs",
-    "overlay",
+# The file systems Lore verifies on each system as local and durable, as `volume.rs` in lore-io
+# lists them, by the names `_file_system` gives.
+VERIFIED_FILE_SYSTEMS = {
+    "Linux": frozenset(
+        ("btrfs", "xfs", "bcachefs", "ext2", "ext3", "ext4", "zfs", "overlay")
+    ),
+    "Darwin": frozenset(("apfs",)),
 }
 
 
@@ -286,6 +284,50 @@ def _linux_file_system(path: Path) -> str:
     return kind
 
 
+class _MacosStatfs(ctypes.Structure):
+    """macOS's `struct statfs`, in its 64-bit inode form."""
+
+    _fields_ = [
+        ("f_bsize", ctypes.c_uint32),
+        ("f_iosize", ctypes.c_int32),
+        ("f_blocks", ctypes.c_uint64),
+        ("f_bfree", ctypes.c_uint64),
+        ("f_bavail", ctypes.c_uint64),
+        ("f_files", ctypes.c_uint64),
+        ("f_ffree", ctypes.c_uint64),
+        ("f_fsid", ctypes.c_int32 * 2),
+        ("f_owner", ctypes.c_uint32),
+        ("f_type", ctypes.c_uint32),
+        ("f_flags", ctypes.c_uint32),
+        ("f_fssubtype", ctypes.c_uint32),
+        ("f_fstypename", ctypes.c_char * 16),
+        ("f_mntonname", ctypes.c_char * 1024),
+        ("f_mntfromname", ctypes.c_char * 1024),
+        ("f_flags_ext", ctypes.c_uint32),
+        ("f_reserved", ctypes.c_uint32 * 7),
+    ]
+
+
+def _macos_file_system(path: Path) -> str:
+    """The type of the file system that holds the existing `path`, which `statfs` names, as Lore
+    reads it."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    # On x86-64 the plain name is the form with 32-bit inodes.
+    statfs = libc["statfs$INODE64" if platform.machine() == "x86_64" else "statfs"]
+    status = _MacosStatfs()
+    if statfs(os.fsencode(path), ctypes.byref(status)) != 0:
+        errno = ctypes.get_errno()
+        raise OSError(errno, os.strerror(errno), str(path))
+    return status.f_fstypename.decode()
+
+
+def _file_system(path: Path) -> str:
+    """The type of the file system that holds the existing `path`, on Linux or macOS."""
+    if platform.system() == "Darwin":
+        return _macos_file_system(path)
+    return _linux_file_system(path)
+
+
 # The paths `scratch_dir` has handed out to a test.
 SCRATCH_PATHS = pytest.StashKey[list[Path]]()
 
@@ -301,17 +343,40 @@ def _outermost_tree(path: Path):
     return trees[-1] if trees else None
 
 
-def _refusal(candidate: Path):
+def _refusal(candidate: Path, accepted: frozenset | None):
     """Why `candidate` can't hold a test's global directory and move targets, made where it is
-    missing: the working tree it lies in, or on Linux its file system. `None` where it can."""
+    missing: the working tree it lies in, or its file system, where that is none of the `accepted`
+    ones. `None` where it can. No file system is checked where `accepted` is `None`."""
     tree = _outermost_tree(candidate)
     if tree is not None:
         return f"inside the Lore working tree at {tree}"
     candidate.mkdir(parents=True, exist_ok=True)
-    if platform.system() != "Linux":
+    if accepted is None:
         return None
-    kind = _linux_file_system(candidate)
-    return None if kind in VERIFIED_LINUX_FILE_SYSTEMS else kind
+    kind = _file_system(candidate)
+    return None if kind in accepted else kind
+
+
+@functools.cache
+def _client_reads_test_points(client: str) -> bool:
+    """Whether the Lore executable at `client` was built with `test-util`. It reads the file once,
+    since a run's tests share one executable."""
+    return not lacks_test_util_mark(client)
+
+
+def _accepted_file_systems(marker, client: str) -> frozenset | None:
+    """The file systems a test marked `verified_volume` by `marker` can keep the external root on
+    with the Lore executable `client`: the ones Lore verifies, and a tmpfs where `client` was built
+    with `test-util`, unless the mark says `on_tmpfs=False`. `None` on Windows, whose temp
+    directories are on volumes Lore verifies."""
+    verified = VERIFIED_FILE_SYSTEMS.get(platform.system())
+    if (
+        verified is None
+        or not marker.kwargs.get("on_tmpfs", True)
+        or not _client_reads_test_points(client)
+    ):
+        return verified
+    return verified | {"tmpfs"}
 
 
 # The scratch directories beside a working tree this process chose, removed as it ends.
@@ -325,15 +390,14 @@ def _remove_if_empty(path: Path):
         pass
 
 
-def _verified_scratch_base(config, tmp_path_factory) -> Path:
+def _verified_scratch_base(config, tmp_path_factory, accepted) -> Path:
     """Where a test marked `verified_volume` makes its global directory and the targets it moves
     the external root to: the first of pytest's base temp directory, `target/tmp` under the
     rootdir, and a directory beside the outermost Lore working tree that holds the rootdir, in
-    that tree's parent, with no Lore working tree above it and, on Linux, on a file system Lore
-    verifies. The last is made where needed and removed, once empty, as the process that chose it
-    ends. Fails,
-    naming each candidate and why it was refused, where none qualifies. The temp directories of
-    macOS and Windows are on volumes Lore verifies, so only Linux checks the file system."""
+    that tree's parent, with no Lore working tree above it and on one of the `accepted` file
+    systems (`_accepted_file_systems`). The last is made where needed and removed, once empty, as
+    the process that chose it ends. Fails, naming each candidate and why it was refused, where none
+    qualifies."""
     build_tmp = Path(config.rootpath) / "target" / "tmp"
     tree = _outermost_tree(build_tmp)
     candidates = [tmp_path_factory.getbasetemp(), build_tmp]
@@ -341,7 +405,7 @@ def _verified_scratch_base(config, tmp_path_factory) -> Path:
         candidates.append(tree.parent / BESIDE_TREE)
     refused = []
     for index, candidate in enumerate(candidates):
-        why = _refusal(candidate)
+        why = _refusal(candidate, accepted)
         if why is None:
             if index == 2 and candidate not in _MADE_BESIDE_TREE:
                 _MADE_BESIDE_TREE.add(candidate)
@@ -349,19 +413,25 @@ def _verified_scratch_base(config, tmp_path_factory) -> Path:
             return candidate
         refused.append(f"{candidate} ({why})")
     pytest.fail(
-        "no scratch directory is on a file system Lore has verified as local and durable, "
-        "outside any Lore working tree: " + ", ".join(refused)
+        "no scratch directory is on a file system the external root can be on, outside any Lore "
+        "working tree: " + ", ".join(refused)
     )
 
 
 @pytest.fixture(scope="function")
-def scratch_base(request, tmp_path_factory) -> Path:
+def scratch_base(request, tmp_path_factory, monkeypatch) -> Path:
     """The directory a test's scratch paths and global directory go in: a verified one for a test
-    marked `verified_volume`, else pytest's base temp directory. A fixture, so that it is worked
-    out once for a test."""
-    if request.node.get_closest_marker("verified_volume") is None:
+    marked `verified_volume`, else pytest's base temp directory. Where the verified one is on a
+    tmpfs, the commands and services of the test accept it for the external root. A fixture, so
+    that it is worked out once for a test."""
+    marker = request.node.get_closest_marker("verified_volume")
+    if marker is None:
         return tmp_path_factory.getbasetemp()
-    return _verified_scratch_base(request.config, tmp_path_factory)
+    accepted = _accepted_file_systems(marker, _resolved_client_path(request.config))
+    base = _verified_scratch_base(request.config, tmp_path_factory, accepted)
+    if accepted is not None and _file_system(base) == "tmpfs":
+        monkeypatch.setenv(LORE_TEST_EXTERNAL_ROOT_ON_TMPFS_VAR, "1")
+    return base
 
 
 @pytest.fixture(scope="function")
@@ -1299,8 +1369,9 @@ def pytest_configure(config):
     )
     config.addinivalue_line(
         "markers",
-        "verified_volume: make the test's global directory and scratch paths on a file system "
-        "Lore verifies as local and durable, as a move of the external root needs",
+        "verified_volume(on_tmpfs=True): make the test's global directory and scratch paths on a "
+        "file system Lore verifies as local and durable, as a move of the external root needs, or "
+        "on a tmpfs where the binaries are built with test-util and on_tmpfs is true",
     )
     config.addinivalue_line(
         "markers",

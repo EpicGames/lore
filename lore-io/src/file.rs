@@ -591,7 +591,8 @@ impl IoFile {
     /// not sparse is data whole. Where the valid data length cannot be read, the allocation alone
     /// decides. Where the file cannot be flushed, or its data may be held elsewhere until it is
     /// read, as for a cloud placeholder or an offline file, it is data whole. Where the platform
-    /// reports no holes, everything from `offset` to the end is one range of data.
+    /// or the file system reports no holes, everything from `offset` to the end is one range of
+    /// data.
     ///
     /// `cursor` is what one walk of the file keeps between calls ([`crate::DataCursor`]): a new one
     /// for the first call of a walk, then the one each call hands back with its answer.

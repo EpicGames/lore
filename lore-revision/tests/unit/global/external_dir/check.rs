@@ -7,8 +7,9 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use lore_base::test_util::EXTERNAL_ROOT_ON_TMPFS_VAR;
 use lore_base::test_util::TempDir;
-#[cfg(target_family = "windows")]
+use lore_base::test_util::own_process::test_in;
 use lore_io::clone::Locality;
 use lore_io::clone::Space;
 use lore_io::clone::Volume;
@@ -421,29 +422,97 @@ fn the_default_location_is_exempt_from_the_parent_rule() {
         .expect("a new root at the default location");
 }
 
-/// A target on a file system Lore hasn't verified as local and durable is refused, for a move and
-/// for a new root. Runs where `/dev/shm` is such a file system, as tmpfs is, and returns early,
-/// passing without testing anything, elsewhere.
+/// A directory on the tmpfs at `/dev/shm` that its owner alone can write, or `None`, saying why,
+/// where no tmpfs is there.
 #[cfg(target_os = "linux")]
-#[test]
-fn a_target_on_a_file_system_lore_has_not_verified_is_refused() {
+fn directory_on_tmpfs() -> Option<TempDir> {
     use std::os::unix::fs::PermissionsExt;
 
     let shm = Path::new("/dev/shm");
-    if !shm.is_dir() {
-        eprintln!("skipped: no /dev/shm");
+    if !lore_io::clone::volume_of(shm).is_ok_and(|volume| volume.filesystem == "tmpfs") {
+        eprintln!("skipped: no tmpfs at /dev/shm");
+        return None;
+    }
+    let directory = TempDir::new_in(shm, "lore-external-check-tmpfs-");
+    std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700))
+        .expect("give the directory access for its owner alone");
+    Some(directory)
+}
+
+/// Whether a volume of the file system `filesystem`, one Lore hasn't verified as local and
+/// durable, is refused.
+fn refuses_unverified(filesystem: &str) -> bool {
+    let volume = Volume {
+        id: 1,
+        filesystem: filesystem.to_string(),
+        mount_point: "/mnt/a".into(),
+    };
+    let locality = Locality {
+        local: false,
+        mount_id: None,
+        flags: 0,
+    };
+    require_local(&volume, locality, Path::new("/mnt/a"))
+        .is_err_and(|err| err.is_invalid_arguments())
+}
+
+/// The names [`Volume::filesystem`] gives file systems Lore refuses, other than tmpfs.
+const REFUSED_BESIDE_TMPFS: [&str; 5] = ["nfs", "smb", "hfs", "devfs", "filesystem 0x858458f6"];
+
+/// Without the variable a test arms for the processes it starts, a tmpfs is refused as any other
+/// file system Lore hasn't verified is.
+#[test]
+fn every_unverified_file_system_is_refused() {
+    assert!(refuses_unverified("tmpfs"));
+    for filesystem in REFUSED_BESIDE_TMPFS {
+        assert!(refuses_unverified(filesystem), "{filesystem}");
+    }
+}
+
+/// A process with [`EXTERNAL_ROOT_ON_TMPFS_VAR`] set accepts a tmpfs for a move and for a new root,
+/// and refuses every other file system Lore hasn't verified. The test runs itself again in a child
+/// process with the variable set. The checks of a target on a tmpfs run where `/dev/shm` is one.
+#[test]
+fn a_process_a_test_arms_accepts_a_tmpfs_alone() {
+    const TEST_NAME: &str = "a_process_a_test_arms_accepts_a_tmpfs_alone";
+
+    if !lore_base::test_util::is_set(EXTERNAL_ROOT_ON_TMPFS_VAR) {
+        let child = lore_base::test_util::child::output_within(
+            std::process::Command::new(std::env::current_exe().expect("this test binary"))
+                .args(["--exact", &test_in(module_path!(), TEST_NAME)])
+                .env(EXTERNAL_ROOT_ON_TMPFS_VAR, "1"),
+            Duration::from_secs(60),
+        );
+        assert!(
+            child.status.is_some_and(|status| status.success())
+                && child.stdout.contains("1 passed"),
+            "the child failed: {child:?}"
+        );
         return;
     }
-    let elsewhere = TempDir::new_in(shm, "lore-external-check-unverified-");
-    if lore_io::clone::locality_of(elsewhere.path())
-        .expect("the locality")
-        .local
-    {
-        eprintln!("skipped: /dev/shm is on a file system Lore verifies");
-        return;
+
+    assert!(!refuses_unverified("tmpfs"));
+    for filesystem in REFUSED_BESIDE_TMPFS {
+        assert!(refuses_unverified(filesystem), "{filesystem}");
     }
-    std::fs::set_permissions(elsewhere.path(), std::fs::Permissions::from_mode(0o700))
-        .expect("give the parent access for its owner alone");
+    #[cfg(target_os = "linux")]
+    if let Some(elsewhere) = directory_on_tmpfs() {
+        let fixture = Fixture::new();
+        let state = available_at(&fixture, root_beside(&fixture));
+        check_target(&state, &elsewhere.path().join("moved")).expect("a move to the tmpfs");
+        check_new_root(fixture.global.path(), &elsewhere.path().join("new"))
+            .expect("a new root on the tmpfs");
+    }
+}
+
+/// A target on a tmpfs is refused, for a move and for a new root. Runs where `/dev/shm` is a
+/// tmpfs, and returns early, passing without testing anything, elsewhere.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_target_on_a_tmpfs_is_refused() {
+    let Some(elsewhere) = directory_on_tmpfs() else {
+        return;
+    };
     let fixture = Fixture::new();
     let state = available_at(&fixture, root_beside(&fixture));
 

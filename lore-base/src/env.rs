@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
-//! The environment variables that locate a caller's configuration and credentials, and how the
-//! value of a variable that turns something on or off is read.
+//! The environment variables that locate a caller's configuration and credentials, how the value of
+//! a variable that turns something on or off is read, and the one test point a variable arms.
 //!
 //! A call relayed to the Lore service carries its caller's values of the variables that locate
 //! its configuration and credentials, and reads them in place of the service's own, so that it
@@ -129,4 +129,23 @@ pub fn reads_as_off(value: &str) -> bool {
         value.trim().to_ascii_lowercase().as_str(),
         "0" | "false" | "no" | "off"
     )
+}
+
+/// Whether a test lets this process keep the external root on a tmpfs, with
+/// [`crate::test_util::EXTERNAL_ROOT_ON_TMPFS_VAR`]. It reads the environment at each call, so only
+/// a check that is about to refuse a tmpfs calls it.
+///
+/// It is here, behind this crate's `test-util`, because that feature is what marks a binary as
+/// built with test hooks ([`crate::version`]), and a build can turn it on without that of the
+/// crates above.
+#[cfg(feature = "test-util")]
+pub fn external_root_on_tmpfs() -> bool {
+    crate::test_util::is_set(crate::test_util::EXTERNAL_ROOT_ON_TMPFS_VAR)
+}
+
+/// Always `false`: a build without `test-util` has no test point to arm.
+#[cfg(not(feature = "test-util"))]
+#[inline]
+pub const fn external_root_on_tmpfs() -> bool {
+    false
 }

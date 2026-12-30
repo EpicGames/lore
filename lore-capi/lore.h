@@ -7058,8 +7058,9 @@ typedef struct lore_storage_put_file_item_t {
   // and every allocated range is data. Where the put cannot write the file's data out first, as
   // for a read-only file or while another handle to it shares no write access, the whole file
   // is data, with no hole, and so is a file whose data its file system may keep elsewhere until
-  // it is read, as a cloud placeholder, an offline file or one behind a reparse point. Without
-  // this field the file is read whole, and nothing here applies.
+  // it is read, as a cloud placeholder, an offline file or one behind a reparse point, and a
+  // file on a file system that can't tell where its holes are, as a tmpfs on macOS can't.
+  // Without this field the file is read whole, and nothing here applies.
   // Zeros written to the file are data and stored as such: a file with a hole and the same file
   // with zeros written over it get different addresses, unless the file system itself leaves
   // those zeros unallocated, as NTFS can for a small write of zeros alone in an allocation unit

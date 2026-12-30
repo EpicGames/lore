@@ -307,9 +307,14 @@ fn read_failure(what: &str, path: &Path, err: &std::io::Error) -> CheckError {
 }
 
 /// Refuses a target whose nearest existing ancestor `ancestor` is on `volume`, unless its
-/// `locality` says its file system is local.
+/// `locality` says its file system is local. In a build with test hooks, a tmpfs passes where a test
+/// lets the process keep the external root on one ([`lore_base::env::external_root_on_tmpfs`]).
+#[lore_macro::test_pub]
 fn require_local(volume: &Volume, locality: Locality, ancestor: &Path) -> Result<(), CheckError> {
     if locality.local {
+        return Ok(());
+    }
+    if volume.filesystem == "tmpfs" && lore_base::env::external_root_on_tmpfs() {
         return Ok(());
     }
     Err(refused(format!(

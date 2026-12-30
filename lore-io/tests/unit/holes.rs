@@ -795,6 +795,30 @@ async fn a_walk_without_an_extent_map_reports_the_written_ranges() {
     assert_eq!(data(&file).await, extents);
 }
 
+/// Where the file system doesn't support `SEEK_DATA`, everything from the offset to the end of the
+/// file is data. `ENXIO` says that no data follows, and any other failure is returned.
+#[cfg(target_family = "unix")]
+#[test]
+fn a_file_is_all_data_where_its_file_system_does_not_support_seek_data() {
+    use lore_io::holes::after_failed_seek;
+
+    let file = lore_base::test_util::TempFile::with_contents("lore-io-failed-seek-", &[0; 100]);
+    let file = std::fs::File::open(file.path()).expect("open");
+    let after = |offset, errno| {
+        after_failed_seek(&file, offset, std::io::Error::from_raw_os_error(errno))
+            .map_err(|err| err.raw_os_error())
+    };
+    for errno in [libc::ENOTTY, libc::ENOTSUP, libc::EINVAL] {
+        assert_eq!(after(0, errno), Ok(Some(0..100)), "{errno}");
+        assert_eq!(after(40, errno), Ok(Some(40..100)), "{errno}");
+        assert_eq!(after(100, errno), Ok(None), "{errno} at the end");
+    }
+    assert_eq!(after(0, libc::ENXIO), Ok(None));
+    for errno in [libc::EIO, libc::EBADF] {
+        assert_eq!(after(0, errno), Err(Some(errno)));
+    }
+}
+
 /// On a file system that holds holes, punching holes deallocates the whole blocks of each hole and
 /// nothing else: the data around them, written zeros included, and the parts of a hole in the
 /// blocks it shares with data stay allocated, and the file reads as before.

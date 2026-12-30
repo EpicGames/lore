@@ -1431,14 +1431,15 @@ def test_a_fuse_instance_and_an_instance_cloned_from_it_change_apart(
     assert_apart("a new service")
 
 
-@pytest.mark.verified_volume
+@pytest.mark.verified_volume(on_tmpfs=False)
 @pytest.mark.smoke
 def test_a_move_by_rename_mounts_fuse_instances_again_from_the_new_root(
     new_lore_repo, fuse_mounts, scratch_dir, global_dir_name
 ):
     """A move by rename stops the service, which unmounts the FUSE instance, moves its external
     directory with the root, and starts the service again from the same `lore`, which mounts
-    the instance from the new root with what it read and what was written through it."""
+    the instance from the new root with what it read and what was written through it. Kept off a
+    tmpfs, where `fusermount3` fails to mount on some hosts."""
     repo: Lore = new_lore_repo(environment_vars=LORE_SERVICE_ENVIRONMENT.copy())
     committed = b"committed before the move\n"
     repo.write_commit_push("initial", {"readme.txt": committed})

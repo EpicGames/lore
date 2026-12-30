@@ -28,6 +28,8 @@
 //!   repository's `.lore` directory, so their tests run on the on-disk store path.
 //!   No CI run sets it: run `LORE_TEST_STORES_ON_DISK=1 cargo unit` by hand.
 //!
+//! [`EXTERNAL_ROOT_ON_TMPFS_VAR`] is for a process a test starts, and is read at each call.
+//!
 //! A process that asks for scratch space through either arms the checks only tests run
 //! ([`arm_test_checks`], [`test_checks_armed`]), so that they stay off in a process no test runs
 //! in.
@@ -86,11 +88,16 @@ pub fn stores_on_disk() -> bool {
     *ON_DISK.get_or_init(|| is_set(STORES_ON_DISK_VAR))
 }
 
+/// The environment variable that makes a process accept a tmpfs as the volume of the external root,
+/// for a test that starts `lore` or its service as a process of its own.
+/// [`crate::env::external_root_on_tmpfs`] reads it.
+pub const EXTERNAL_ROOT_ON_TMPFS_VAR: &str = "LORE_TEST_EXTERNAL_ROOT_ON_TMPFS";
+
 /// Whether the environment variable `name` holds a value other than an empty one.
 ///
 /// Unset and empty both mean unset; anything else, including the `0` a shell script might pass,
 /// means set.
-fn is_set(name: &str) -> bool {
+pub fn is_set(name: &str) -> bool {
     std::env::var_os(name).is_some_and(|value| !value.is_empty())
 }
 

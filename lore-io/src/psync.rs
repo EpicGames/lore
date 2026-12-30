@@ -1708,6 +1708,13 @@ fn write_segments<B: StableBufList>(file: &File, buffers: B) -> std::io::Result<
     Ok(())
 }
 
+/// Whether `errno`, which a call on a file failed with, says that the file system doesn't support
+/// the call, as the tmpfs of macOS answers `ENOTTY` to `SEEK_DATA`.
+#[cfg(target_family = "unix")]
+pub(crate) fn is_unsupported(errno: i32) -> bool {
+    matches!(errno, libc::ENOTSUP | libc::ENOTTY | libc::EINVAL)
+}
+
 /// Flushes `file` so its writes reach the drive before any write issued after the call does:
 /// through `fcntl(F_BARRIERFSYNC)` on macOS, which orders the writes without emptying the drive's
 /// cache, so a power loss after it returns may still lose them, but not while keeping a later
@@ -1717,14 +1724,7 @@ fn write_segments<B: StableBufList>(file: &File, buffers: B) -> std::io::Result<
 pub fn sync_ordered(file: &File) -> std::io::Result<()> {
     match barrier(file) {
         Ok(()) => Ok(()),
-        Err(err)
-            if matches!(
-                err.raw_os_error(),
-                Some(libc::ENOTSUP | libc::ENOTTY | libc::EINVAL)
-            ) =>
-        {
-            sync_full(file)
-        }
+        Err(err) if err.raw_os_error().is_some_and(is_unsupported) => sync_full(file),
         Err(err) => Err(err),
     }
 }

@@ -197,6 +197,8 @@ The shipped binaries never carry `test-util`. The binaries a local build gives t
 
 Keep a crate's `test-util` thread-locals behind one thread-local, made only when a test arms or reads a test point, and its task-locals behind one task-local. A process that loads `liblore` after it starts has little room for the library's thread-local storage, and `test_liblore_tls.py` fails where the storage exceeds its budget.
 
+A test point in a `lore` command or service a test starts can be armed only from outside it. The one such point is `LORE_TEST_EXTERNAL_ROOT_ON_TMPFS`, a narrow exception to the first rule: a build with `lore-base`'s `test-util` reads this variable only where it is about to refuse a tmpfs as the volume of the external root, and accepts the tmpfs where the variable is set. No other path reads it, no other refused file system passes, and with it unset the refusal is that of the shipped binaries.
+
 A check that tests rely on without arming it, such as the store lock's count of the operations a span covers, runs only in a process that called `lore_base::test_util::arm_test_checks`. Making a `TempDir` or `TempFile` calls it. A process a test starts that makes neither calls it as it starts.
 
 ### Awaiting `lore`'s dispatch and the service's run
@@ -280,7 +282,7 @@ fn fixture() -> PathBuf { ... }              // deletes the directory on return
 
 `lore-revision`'s shared fixtures, such as `test_repository_create` and `committed_repository`, keep a repository's stores in memory, and its working tree and `.lore` directory on disk. `LORE_TEST_STORES_ON_DISK=1` puts the stores on disk too. No CI run sets it, so run `LORE_TEST_STORES_ON_DISK=1 python3 dev.py unit` by hand to cover the on-disk store path. A test that can't run on those stores passes its own through `test_repository_create_over_stores`, whose documentation gives the reasons.
 
-A test that moves the external root needs its global directory and its targets on one volume, outside any Lore working tree, on a file system the move reads as local and durable. Get them from `verified_temp_dir` in `lore-revision/tests/support/helper.rs`, or with the `verified_volume` marker in a smoke test. `lore_io::test_util::verified_scratch_base` documents where they go and what qualifies. The Rust tests trust that base, so a test of the locality check, or of the rules on a new root's parent and access, uses a path outside it: `/dev/shm`, or a `TempDir` whose access the test sets.
+A test that moves the external root needs its global directory and its targets on one volume, outside any Lore working tree, on a file system the move reads as local and durable. Get them from `verified_temp_dir` in `lore-revision/tests/support/helper.rs`, or with the `verified_volume` marker in a smoke test. Where pytest's base temp directory is on a tmpfs, a smoke test with the marker stays there if the binaries carry `test-util`: the harness sets `LORE_TEST_EXTERNAL_ROOT_ON_TMPFS` for it. With other binaries, or with `verified_volume(on_tmpfs=False)`, it gets a directory on another disk. `lore_io::test_util::verified_scratch_base` documents where they go and what qualifies. The Rust tests trust that base, so a test of the locality check, or of the rules on a new root's parent and access, uses a path outside it: `/dev/shm`, or a `TempDir` whose access the test sets.
 
 ### Polling for async state
 
@@ -354,6 +356,6 @@ To investigate a failure, pass `--keep-test-data`.
 | `@pytest.mark.slow` | Tests that take about 20 seconds or more on a CI runner. `dev.py smoke` and `dev.py test` leave them out ([Running the smoke suite](running-tests.md#running-the-smoke-suite)). In a run on xdist workers (`-n`) they start first, with the xdist groups that hold one. |
 | `@pytest.mark.xdist_group(name)` | Tests that share a server, a service socket or a rig, which run on one worker. A test with several of these marks is in the group their names make, sorted and joined with `_`. A group that ran on more than one worker fails the run. |
 | `@pytest.mark.disable_auto_server` | Tests that need the `--disable-auto-server` option |
-| `@pytest.mark.verified_volume` | Tests that move the external root ([Scratch space on disk](#scratch-space-on-disk)) |
+| `@pytest.mark.verified_volume(on_tmpfs=True)` | Tests that move the external root ([Scratch space on disk](#scratch-space-on-disk)). `on_tmpfs=False` keeps the test off a tmpfs. |
 | `@pytest.mark.runs_in_process(reason)` | Tests whose commands stay in their own process in a run [through one service](running-tests.md#running-every-test-through-one-service) |
 | `@pytest.mark.own_vfs("<why>")` | Tests that can't run [over a virtual instance](running-tests.md#running-every-test-over-virtual-instances), and keep the VFS they name or none. The reason names what the test does that a virtual instance doesn't: it links or layers a repository, deletes or moves an instance's directory, reads the store in a repository's own `.lore`, or asserts what a plain status reports of an ordinary working tree. |

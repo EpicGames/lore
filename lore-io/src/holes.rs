@@ -18,7 +18,8 @@
 //! Apple platforms, where the file system holds holes, that first lookup also writes the file's
 //! data out, as `FIEMAP` does on Linux: APFS allocates a hole of under 16 MiB beside data as zeros
 //! when it writes that data out, so otherwise what is a hole would depend on whether APFS had
-//! written the data out yet.
+//! written the data out yet. A file on a file system that answers neither `FIEMAP` nor `SEEK_DATA`
+//! is data whole.
 //!
 //! On Windows, on NTFS, a file's valid data length, from `FSCTL_QUERY_FILE_REGIONS` with the file's
 //! data flushed first, ends what was ever written to it, so everything from there on is a hole, as
@@ -91,7 +92,8 @@ impl DataCursor {
 /// file whose data may be held elsewhere, or that the walk cannot flush, is one range of data to
 /// its end.
 ///
-/// Where the platform reports no holes, everything from `offset` to the end is one range of data.
+/// Where the platform or the file system reports no holes, everything from `offset` to the end is
+/// one range of data.
 pub(crate) fn next_data(
     file: &File,
     offset: u64,
@@ -385,14 +387,7 @@ fn seek_next_data(file: &File, offset: u64) -> std::io::Result<Option<Range<u64>
         // file position it moves is never used: every read and write of this crate is positional.
         let start = unsafe { libc::lseek(fd, at, libc::SEEK_DATA) };
         if start < 0 {
-            let error = std::io::Error::last_os_error();
-            return match error.raw_os_error() {
-                // No data at or after `offset`, which includes an offset at or past the end.
-                Some(libc::ENXIO) => Ok(None),
-                // A file system that cannot say. Everything from `offset` is data.
-                Some(libc::EINVAL) => whole_data(file, offset),
-                _ => Err(error),
-            };
+            return after_failed_seek(file, offset, std::io::Error::last_os_error());
         }
         // SAFETY: as above.
         let end = unsafe { libc::lseek(fd, start, libc::SEEK_HOLE) };
@@ -410,6 +405,24 @@ fn seek_next_data(file: &File, offset: u64) -> std::io::Result<Option<Range<u64>
     )))]
     {
         whole_data(file, offset)
+    }
+}
+
+/// What [`next_data`] answers where `SEEK_DATA` from `offset` failed with `error`: `None` where no
+/// data is at or after `offset`, which includes an offset at or past the end, and everything from
+/// `offset` as data where the file system can't tell data from holes. Any other `error` is its own
+/// failure.
+#[cfg(not(target_family = "windows"))]
+#[lore_macro::test_pub]
+fn after_failed_seek(
+    file: &File,
+    offset: u64,
+    error: std::io::Error,
+) -> std::io::Result<Option<Range<u64>>> {
+    match error.raw_os_error() {
+        Some(libc::ENXIO) => Ok(None),
+        Some(errno) if crate::psync::is_unsupported(errno) => whole_data(file, offset),
+        _ => Err(error),
     }
 }
 
