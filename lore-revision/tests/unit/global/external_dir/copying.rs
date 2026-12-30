@@ -286,10 +286,36 @@ async fn until_it_has_an_entry(directory: &Path) {
     }
 }
 
-/// Gives the external directory `instance` a read-only file and, on Windows, a file whose access
-/// control list denies everyone, this account among them, writing its data, its extended
-/// attributes and its attributes, and deleting it, which leaves it readable.
-fn protect_files_in(instance: &Path) {
+/// On Windows, resets the access control lists in a fixture's directories when dropped, so that the
+/// fixture can remove the files [`protect_files_in`] protected, wherever a move left them, whether
+/// the test passed or failed. Deleting such a file otherwise takes the right to delete any entry of
+/// its directory, which an account that may only modify the directory lacks. It does nothing on
+/// other platforms, or where the test's data is kept.
+#[must_use = "the access is reset when this is dropped"]
+struct ProtectedFiles<'a>(&'a Fixture);
+
+impl Drop for ProtectedFiles<'_> {
+    fn drop(&mut self) {
+        if !cfg!(target_family = "windows") || lore_base::test_util::keep_test_data() {
+            return;
+        }
+        for directory in [self.0.global(), self.0.volume.path()] {
+            // A failure leaves the files behind and must not replace the test's own.
+            let _ = std::process::Command::new("icacls")
+                .arg(directory)
+                .args(["/reset", "/t", "/c", "/q"])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+    }
+}
+
+/// Gives the external directory `instance` of `fixture` a read-only file and, on Windows, a file
+/// whose access control list denies everyone, this account among them, writing its data, its
+/// extended attributes and its attributes, and deleting it, which leaves it readable.
+fn protect_files_in<'a>(fixture: &'a Fixture, instance: &Path) -> ProtectedFiles<'a> {
+    let protected = ProtectedFiles(fixture);
     let read_only = instance.join("read-only");
     std::fs::write(&read_only, "read-only").expect("a file");
     let mut permissions = std::fs::metadata(&read_only).expect("stat").permissions();
@@ -306,6 +332,7 @@ fn protect_files_in(instance: &Path) {
             .expect("icacls");
         assert!(status.success(), "deny write and delete");
     }
+    protected
 }
 
 /// What a move by copy sets aside is removed as a leftover even where it holds a read-only file
@@ -316,7 +343,7 @@ async fn leftovers_of_a_copy_holding_protected_files_are_removed() {
     let fixture = Fixture::new();
     let _copying = override_moves(fixture.global(), MoveOverride::Copy);
     let name = fixture.default_root_with_an_instance();
-    protect_files_in(&fixture.default_location().join(&name));
+    let _protected = protect_files_in(&fixture, &fixture.default_location().join(&name));
     let target = fixture.root("target");
     let (reached, mut steps) =
         tokio::sync::mpsc::unbounded_channel::<(MoveStep, tokio::sync::oneshot::Sender<bool>)>();
