@@ -96,7 +96,7 @@ async fn the_os_provider_answers_that_a_clone_on_apfs_shares_blocks() {
 
     lore_base::runtime::LORE_CONTEXT
         .scope(setup_test_execution(), async {
-            let root = TempDir::new("lore-os-clone-answer-");
+            let root = TempDir::on_disk("lore-os-clone-answer-");
             std::fs::create_dir_all(root.join("tree/.lore")).expect("create the tree");
             std::fs::create_dir_all(root.join("tree/sub/nested/.lore")).expect("nest a repository");
             let provider = OsFilesystem::new(root.join("tree"));
@@ -226,7 +226,7 @@ fn a_copy_leaves_out_a_repository_nested_in_the_tree() {
 #[cfg(target_os = "macos")]
 #[test]
 fn a_whole_directory_clone_leaves_out_a_repository_nested_in_the_tree() {
-    let root = TempDir::new("lore-os-clone-nested-whole-");
+    let root = TempDir::on_disk("lore-os-clone-nested-whole-");
     let source = tree_with_a_nested_repository(&root);
     let destination = root.join("clone");
     std::fs::create_dir(&destination).expect("create the destination");
@@ -318,7 +318,7 @@ impl Drop for Attached {
 #[cfg(target_os = "macos")]
 #[test]
 fn a_volume_mounted_in_the_tree_is_copied_or_fails_the_clone() {
-    let root = TempDir::new("lore-os-clone-mounted-");
+    let root = TempDir::on_disk("lore-os-clone-mounted-");
     let source = root.join("tree");
     std::fs::create_dir_all(source.join(".lore")).expect("create the Lore directory");
     std::fs::create_dir_all(source.join("assets/mounted")).expect("create the mount point");

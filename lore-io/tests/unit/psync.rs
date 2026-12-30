@@ -589,7 +589,7 @@ fn a_durable_write_in_place_flushes_with_one_full_sync_on_macos() {
 fn an_ordered_flush_falls_back_only_where_the_volume_refuses_the_barrier_on_macos() {
     use std::os::fd::AsRawFd;
 
-    let root = TempDir::new("lore-io-barrier-real-");
+    let root = TempDir::on_disk("lore-io-barrier-real-");
     let probe = std::fs::File::create(root.join("probe")).expect("create the probe");
     // SAFETY: the descriptor is open for the duration of the call.
     let probed = unsafe { libc::fcntl(probe.as_raw_fd(), libc::F_BARRIERFSYNC) };

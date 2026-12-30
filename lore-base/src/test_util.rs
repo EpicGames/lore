@@ -16,7 +16,7 @@
 //! removing a directory on the last line of a test body gives up the second: a
 //! failing assertion panics before reaching that line.
 //!
-//! Two environment variables change how the tests use the disk. Each is read
+//! Three environment variables change how the tests use the disk. Each is read
 //! once per process, and any value but an empty one sets it:
 //!
 //! - `LORE_KEEP_TEST_DATA` ([`keep_test_data`]) keeps the directories instead of
@@ -27,6 +27,10 @@
 //!   `lore-revision` test fixtures that keep them in memory on disk, in the
 //!   repository's `.lore` directory, so their tests run on the on-disk store path.
 //!   No CI run sets it: run `LORE_TEST_STORES_ON_DISK=1 cargo unit` by hand.
+//! - `LORE_TEST_DISK_DIR` ([`disk_dir`]) names the directory [`TempDir::on_disk`]
+//!   makes its directories in, for a run whose system temp directory is on a
+//!   file system that lacks what a test needs, such as a tmpfs. It lies outside
+//!   any Lore working tree, as some of the tests make instances in it.
 //!
 //! [`EXTERNAL_ROOT_ON_TMPFS_VAR`] is for a process a test starts, and is read at each call.
 //!
@@ -37,6 +41,7 @@
 //! Behind the `test-util` feature, which the crates whose tests need it enable
 //! from their dev-dependencies, so none of this reaches a normal build.
 
+use std::ffi::OsString;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -88,6 +93,19 @@ pub fn stores_on_disk() -> bool {
     *ON_DISK.get_or_init(|| is_set(STORES_ON_DISK_VAR))
 }
 
+/// The environment variable that names the directory [`TempDir::on_disk`] makes its directories in.
+pub const DISK_DIR_VAR: &str = "LORE_TEST_DISK_DIR";
+
+/// The directory [`DISK_DIR_VAR`] names, or `None` where it names none.
+///
+/// Read once, so every directory a process makes on the disk is on the same one.
+pub fn disk_dir() -> Option<&'static Path> {
+    static DISK_DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
+    DISK_DIR
+        .get_or_init(|| value_of(DISK_DIR_VAR).map(PathBuf::from))
+        .as_deref()
+}
+
 /// The environment variable that makes a process accept a tmpfs as the volume of the external root,
 /// for a test that starts `lore` or its service as a process of its own.
 /// [`crate::env::external_root_on_tmpfs`] reads it.
@@ -98,7 +116,12 @@ pub const EXTERNAL_ROOT_ON_TMPFS_VAR: &str = "LORE_TEST_EXTERNAL_ROOT_ON_TMPFS";
 /// Unset and empty both mean unset; anything else, including the `0` a shell script might pass,
 /// means set.
 pub fn is_set(name: &str) -> bool {
-    std::env::var_os(name).is_some_and(|value| !value.is_empty())
+    value_of(name).is_some()
+}
+
+/// The value of the environment variable `name`, or `None` where it is unset or empty.
+fn value_of(name: &str) -> Option<OsString> {
+    std::env::var_os(name).filter(|value| !value.is_empty())
 }
 
 /// The canonical form of `path`, without a Windows verbatim prefix.
@@ -129,8 +152,8 @@ fn canonical_without_verbatim(path: &Path) -> PathBuf {
     canonical
 }
 
-/// A uniquely named directory under the system temp directory, removed when this
-/// value is dropped.
+/// A uniquely named directory, under the system temp directory unless the test
+/// asks for another place, removed when this value is dropped.
 ///
 /// Hold it for as long as the paths under it are in use: the directory goes when
 /// the last owner drops it, so binding it to `_` removes it immediately, while
@@ -160,6 +183,16 @@ impl TempDir {
     /// scratch space on a particular volume.
     pub fn new_in(parent: &Path, prefix: &str) -> Self {
         Self::created(tempfile::Builder::new().prefix(prefix).tempdir_in(parent))
+    }
+
+    /// Creates a directory named `<prefix><random>` in the one [`DISK_DIR_VAR`] names, or under
+    /// the system temp directory where it names none, for a test that needs what the file system
+    /// of a normal disk has and a tmpfs may lack, such as holes or file cloning.
+    pub fn on_disk(prefix: &str) -> Self {
+        match disk_dir() {
+            Some(parent) => Self::new_in(parent, prefix),
+            None => Self::new(prefix),
+        }
     }
 
     fn created(made: std::io::Result<tempfile::TempDir>) -> Self {

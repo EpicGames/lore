@@ -1093,7 +1093,7 @@ async fn a_packfile_that_fills_is_synced_and_settled() {
 #[tokio::test]
 async fn a_packfile_closed_before_it_settled_reopens_unsettled() {
     const LIMIT: u64 = 3 * 1024 * 1024 * 1024;
-    let dir = TempDir::new("packstore-closed-unsettled-");
+    let dir = TempDir::on_disk("packstore-closed-unsettled-");
     let pack = packfiles_on_disk(&dir, &[]);
     std::fs::File::create(pack.join("1"))
         .unwrap()

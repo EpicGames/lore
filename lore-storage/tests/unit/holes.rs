@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: MIT
 //! Content stored skipping the holes of a file, and read back with them.
 //!
-//! The files are made sparse on the file system the tests run on, which must report holes.
+//! The files are made sparse in directories from [`TempDir::on_disk`], whose file system must report
+//! holes.
 
 use std::path::Path;
 use std::path::PathBuf;
@@ -185,15 +186,16 @@ pub(crate) async fn data_ranges(path: &Path) -> Vec<std::ops::Range<u64>> {
     ranges
 }
 
-/// Whether the file system the tests run on reports holes, probed once with a file holding a hole
-/// between two ranges of data. A test that needs holes reported returns early where they are not,
-/// saying why. On Windows the tests need a temporary directory on a file system that makes files
-/// sparse, as NTFS does, and fail elsewhere, so that a run there never skips them unseen.
+/// Whether the file system of [`TempDir::on_disk`] reports holes, probed once with a file holding a
+/// hole between two ranges of data. A test that needs holes reported makes its files there, and
+/// returns early where they are not, saying why. On Windows the tests need that directory on a file
+/// system that makes files sparse, as NTFS does, and fail elsewhere, so that a run there never skips
+/// them unseen.
 pub(crate) async fn holes_reported() -> bool {
     static REPORTED: tokio::sync::OnceCell<bool> = tokio::sync::OnceCell::const_new();
     let reported = *REPORTED
         .get_or_init(|| async {
-            let dir = TempDir::new("lore-storage-holes-probe-");
+            let dir = TempDir::on_disk("lore-storage-holes-probe-");
             let path = dir.path().join("probe");
             sparse_file(&path, 4 * MIB, &[(0, 4096), (2 * MIB, 4096)]).await;
             data_ranges(&path).await.len() == 2
@@ -204,7 +206,7 @@ pub(crate) async fn holes_reported() -> bool {
         "the file system reports no hole"
     );
     if !reported {
-        eprintln!("the file system the test runs on reports no hole");
+        eprintln!("the file system of the directories on disk reports no hole");
     }
     reported
 }
@@ -304,7 +306,7 @@ async fn a_file_stored_skipping_holes_reads_back_with_its_holes() {
     if !holes_reported().await {
         return;
     }
-    let dir = TempDir::new("lore-storage-holes-roundtrip-");
+    let dir = TempDir::on_disk("lore-storage-holes-roundtrip-");
     let source = dir.path().join("image");
     let size = 24 * MIB;
     let extents = [
@@ -416,7 +418,7 @@ async fn a_file_stored_skipping_holes_reads_back_with_its_holes() {
 /// A file with no hole stores exactly as it does without skipping holes.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_file_without_holes_is_addressed_as_without_skipping_holes() {
-    let dir = TempDir::new("lore-storage-holes-none-");
+    let dir = TempDir::on_disk("lore-storage-holes-none-");
     let source = dir.path().join("full");
     std::fs::write(&source, random_buffer(3 * MIB + 17)).expect("write the file");
     let (_store_dir, store) = make_store().await;
@@ -437,7 +439,7 @@ async fn a_file_put_before_its_data_is_written_out_gets_the_address_it_gets_afte
     use std::io::Seek;
     use std::io::Write;
 
-    let dir = TempDir::new("lore-storage-holes-unsynced-");
+    let dir = TempDir::on_disk("lore-storage-holes-unsynced-");
     let source = dir.path().join("fresh");
     let mut file = std::fs::File::create(&source).expect("create test file");
     file.set_len(8 * MIB as u64).expect("size test file");
@@ -463,7 +465,7 @@ async fn holes_in_a_tree_of_lists_read_back() {
     if !holes_reported().await {
         return;
     }
-    let dir = TempDir::new("lore-storage-holes-tree-");
+    let dir = TempDir::on_disk("lore-storage-holes-tree-");
     let source = dir.path().join("image");
     let size = 32 * MIB;
     let extents = [
@@ -558,13 +560,13 @@ async fn an_unwritten_extent_is_a_hole_whatever_the_cache_holds() {
     if !holes_reported().await {
         return;
     }
-    let dir = TempDir::new("lore-storage-holes-unwritten-");
+    let dir = TempDir::on_disk("lore-storage-holes-unwritten-");
     let source = dir.path().join("image");
     let size = 16 * MIB;
     let extents = [(MIB + 3 * 4096, MIB), (10 * MIB, 512 * 1024 + 4096)];
     let content = sparse_file(&source, size, &extents).await;
     if !reserve(&source, 4 * MIB..8 * MIB) {
-        eprintln!("the file system the test runs on reports no unwritten extent");
+        eprintln!("the file system of the directories on disk reports no unwritten extent");
         return;
     }
     let source_data = data_ranges(&source).await;
@@ -633,7 +635,7 @@ async fn a_hole_and_written_zeros_are_different_content() {
     if !holes_reported().await {
         return;
     }
-    let dir = TempDir::new("lore-storage-holes-zeros-");
+    let dir = TempDir::on_disk("lore-storage-holes-zeros-");
     let size = 4 * MIB;
     let with_hole = dir.path().join("hole");
     let content = sparse_file(&with_hole, size, &[(0, MIB), (3 * MIB, MIB)]).await;
@@ -680,7 +682,7 @@ async fn a_file_that_is_one_hole_reads_back_as_one_hole() {
     if !holes_reported().await {
         return;
     }
-    let dir = TempDir::new("lore-storage-holes-one-");
+    let dir = TempDir::on_disk("lore-storage-holes-one-");
     let source = dir.path().join("hole");
     let size = 64 * MIB;
     sparse_file(&source, size, &[]).await;
@@ -773,7 +775,7 @@ async fn a_large_get_writes_its_written_zeros_as_data() {
     if !holes_reported().await {
         return;
     }
-    let dir = TempDir::new("lore-storage-holes-written-zeros-");
+    let dir = TempDir::on_disk("lore-storage-holes-written-zeros-");
     let source = dir.path().join("image.img");
     let content = image_with_zeros(&source).await;
     let (_store_dir, store) = make_store().await;
@@ -860,7 +862,7 @@ async fn written_short_of_its_size(path: &Path, size: usize, preallocated: bool)
 #[cfg(target_family = "windows")]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_tail_past_the_valid_data_length_is_a_hole() {
-    let dir = TempDir::new("lore-storage-holes-valid-");
+    let dir = TempDir::on_disk("lore-storage-holes-valid-");
     if !lore_io::clone::volume_of(dir.path()).is_ok_and(|volume| volume.filesystem == "NTFS") {
         eprintln!(
             "the tests do not run on NTFS, the one file system whose valid data length is read"
@@ -968,7 +970,7 @@ impl Drop for MappedView {
 #[cfg(target_family = "windows")]
 #[tokio::test(flavor = "multi_thread")]
 async fn data_written_through_a_mapping_is_not_a_hole() {
-    let dir = TempDir::new("lore-storage-holes-mapped-");
+    let dir = TempDir::on_disk("lore-storage-holes-mapped-");
     let source = dir.path().join("mapped.img");
     let size = 4 * MIB;
     let content = random_buffer(size);
@@ -1001,7 +1003,7 @@ async fn data_mapped_into_a_file_the_put_cannot_flush_is_not_a_hole() {
 
     use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
 
-    let dir = TempDir::new("lore-storage-holes-mapped-held-");
+    let dir = TempDir::on_disk("lore-storage-holes-mapped-held-");
     let source = dir.path().join("held.img");
     let size = 4 * MIB;
     let mut content = sparse_file(&source, size, &[(0, MIB)]).await;
@@ -1036,7 +1038,7 @@ async fn a_get_writes_its_file_sparse_only_where_asked() {
 
     use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_SPARSE_FILE;
 
-    let dir = TempDir::new("lore-storage-holes-sparse-write-");
+    let dir = TempDir::on_disk("lore-storage-holes-sparse-write-");
     let source = dir.path().join("image.img");
     let content = sparse_file(&source, 8 * MIB, &[(MIB, MIB), (5 * MIB, 4096)]).await;
     let (_store_dir, store) = make_store().await;
@@ -1092,7 +1094,7 @@ async fn a_get_over_a_leftover_temporary_file_reads_zeros_in_its_holes() {
     if !holes_reported().await {
         return;
     }
-    let dir = TempDir::new("lore-storage-holes-leftover-");
+    let dir = TempDir::on_disk("lore-storage-holes-leftover-");
     let source = dir.path().join("image.img");
     let content = sparse_file(&source, 8 * MIB, &[(MIB, MIB), (5 * MIB, 4096)]).await;
     let (_store_dir, store) = make_store().await;
@@ -1112,7 +1114,7 @@ async fn a_direct_write_over_a_file_replaces_it_whole() {
     if !holes_reported().await {
         return;
     }
-    let dir = TempDir::new("lore-storage-holes-direct-");
+    let dir = TempDir::on_disk("lore-storage-holes-direct-");
     let source = dir.path().join("image.img");
     let content = image_with_zeros(&source).await;
     let (_store_dir, store) = make_store().await;
@@ -1141,7 +1143,7 @@ async fn a_direct_write_over_a_sparse_file_not_yet_written_out_leaves_its_holes(
     if !holes_reported().await {
         return;
     }
-    let dir = TempDir::new("lore-storage-holes-direct-unsynced-");
+    let dir = TempDir::on_disk("lore-storage-holes-direct-unsynced-");
     let size = 8 * MIB;
     let whole = dir.path().join("whole.img");
     sparse_file(&whole, size, &[(0, size)]).await;
@@ -1171,7 +1173,7 @@ async fn a_ranged_get_from_inside_a_hole_to_inside_a_hole() {
     if !holes_reported().await {
         return;
     }
-    let dir = TempDir::new("lore-storage-holes-range-");
+    let dir = TempDir::on_disk("lore-storage-holes-range-");
     let source = dir.path().join("image.img");
     let content = sparse_file(&source, 8 * MIB, &[(MIB, MIB), (5 * MIB, MIB)]).await;
     let (_store_dir, store) = make_store().await;
@@ -1215,7 +1217,7 @@ async fn data_in_the_last_partial_block_reads_back() {
     if !holes_reported().await {
         return;
     }
-    let dir = TempDir::new("lore-storage-holes-tail-");
+    let dir = TempDir::on_disk("lore-storage-holes-tail-");
     let source = dir.path().join("image.img");
     let size = 3 * MIB + 1234;
     let content = sparse_file(&source, size, &[(MIB, 4096), (3 * MIB - 4096, 4096 + 1234)]).await;
@@ -1255,7 +1257,7 @@ async fn obliterating_content_with_holes_removes_its_fragments() {
     if !holes_reported().await {
         return;
     }
-    let dir = TempDir::new("lore-storage-holes-obliterate-");
+    let dir = TempDir::on_disk("lore-storage-holes-obliterate-");
     let source = dir.path().join("image.img");
     sparse_file(&source, 8 * MIB, &[(MIB, MIB), (5 * MIB, 4096)]).await;
     let (_store_dir, store) = make_store().await;

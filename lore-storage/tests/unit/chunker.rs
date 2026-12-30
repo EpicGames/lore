@@ -503,7 +503,7 @@ mod skipping_holes {
             return;
         }
         const MIB: usize = 1 << 20;
-        let dir = TempDir::new("lore-storage-chunker-holes-");
+        let dir = TempDir::on_disk("lore-storage-chunker-holes-");
         let size = 16 * MIB;
         let extents = [
             (MIB + 12 * 4096, 3 * MIB + 5 * 4096),
@@ -550,7 +550,7 @@ mod skipping_holes {
             return;
         }
         const MIB: usize = 1 << 20;
-        let dir = TempDir::new("lore-storage-chunker-holes-cdc-");
+        let dir = TempDir::on_disk("lore-storage-chunker-holes-cdc-");
         let size = 8 * MIB;
         let extents = [(MIB, MIB + 4096), (4 * MIB + 4096, 2 * MIB)];
         let content = sparse_file(&dir, "sparse", size, &extents).await;
@@ -588,7 +588,7 @@ mod skipping_holes {
         if !holes_reported().await {
             return;
         }
-        let dir = TempDir::new("lore-storage-chunker-holes-small-");
+        let dir = TempDir::on_disk("lore-storage-chunker-holes-small-");
         let size = WINDOW_SIZE;
         let extents = [(4096, 64 * 1024), (256 * 1024, 8192), (400 * 1024, 4096)];
         let content = sparse_file(&dir, "small", size, &extents).await;
@@ -625,7 +625,7 @@ mod skipping_holes {
         if !holes_reported().await {
             return;
         }
-        let dir = TempDir::new("lore-storage-chunker-holes-empty-");
+        let dir = TempDir::on_disk("lore-storage-chunker-holes-empty-");
         let size = 4 * FRAGMENT_SIZE_THRESHOLD;
         let content = sparse_file(&dir, "hole", size, &[]).await;
         let data = reported_data(&dir, "hole", size as u64).await;
@@ -704,7 +704,7 @@ mod skipping_holes {
             return;
         }
         const MIB: usize = 1 << 20;
-        let dir = TempDir::new("lore-storage-chunker-holes-shrunk-data-");
+        let dir = TempDir::on_disk("lore-storage-chunker-holes-shrunk-data-");
         sparse_file(&dir, "shrinks", 8 * MIB, &[(MIB, MIB), (5 * MIB, MIB)]).await;
         let seek = walked_with_seek(&dir.path().join("shrinks"));
         let chunked = chunks_of_a_file_shrunk_after_its_first_chunk(&dir, "shrinks", 3 << 20).await;
@@ -727,7 +727,7 @@ mod skipping_holes {
             return;
         }
         const MIB: usize = 1 << 20;
-        let dir = TempDir::new("lore-storage-chunker-holes-shrunk-hole-");
+        let dir = TempDir::on_disk("lore-storage-chunker-holes-shrunk-hole-");
         sparse_file(&dir, "shrinks", 8 * MIB, &[(MIB, MIB)]).await;
         let chunks = chunks_of_a_file_shrunk_after_its_first_chunk(&dir, "shrinks", 4 << 20)
             .await

@@ -2242,7 +2242,8 @@ fn entries_besides(parent: &Path, kept: &[&Path]) -> Vec<String> {
 
 /// Plans, makes and finishes a clone of `repository` to `destination`, as the command does.
 /// Tests that check what a clone carries pass `allow_copy`, so they also run on volumes that
-/// cannot clone, as CI's NTFS and ext4 volumes are.
+/// cannot clone, as CI's NTFS and ext4 volumes are, and take both instances' directories from
+/// [`TempDir::on_disk`], so they clone files where the disk does.
 async fn clone_instance(
     repository: &Arc<RepositoryContext>,
     destination: &Path,
@@ -2366,8 +2367,8 @@ async fn an_instance_clone_has_its_own_id_and_the_source_anchors_and_records() {
 
     in_place(LORE_CONTEXT.scope(execution, async move {
         let shared = TempDir::new("lore-instance-clone-shared-");
-        let root = TempDir::new("lore-instance-clone-root-");
-        let parent = TempDir::new("lore-instance-clone-parent-");
+        let root = TempDir::on_disk("lore-instance-clone-root-");
+        let parent = TempDir::on_disk("lore-instance-clone-parent-");
         let repository = shared_store_checkout(&root, &shared).await;
         let source = repository.instance_id;
         let record: lore_revision::records::RecordKey = [1u8; 16];
@@ -2436,8 +2437,8 @@ async fn a_clone_of_an_instance_with_no_revision_yet_takes_its_branch() {
 
     in_place(LORE_CONTEXT.scope(execution, async move {
         let shared = TempDir::new("lore-instance-clone-new-shared-");
-        let root = TempDir::new("lore-instance-clone-new-root-");
-        let parent = TempDir::new("lore-instance-clone-new-parent-");
+        let root = TempDir::on_disk("lore-instance-clone-new-root-");
+        let parent = TempDir::on_disk("lore-instance-clone-new-parent-");
         let repository = new_shared_store_instance(&root, &shared).await;
         let destination = parent.join("clone");
 
@@ -2463,8 +2464,8 @@ async fn a_clone_of_an_unmarked_instance_is_marked() {
 
     in_place(LORE_CONTEXT.scope(execution, async move {
         let shared = TempDir::new("lore-instance-clone-unmarked-shared-");
-        let root = TempDir::new("lore-instance-clone-unmarked-root-");
-        let parent = TempDir::new("lore-instance-clone-unmarked-parent-");
+        let root = TempDir::on_disk("lore-instance-clone-unmarked-root-");
+        let parent = TempDir::on_disk("lore-instance-clone-unmarked-parent-");
         let mark = |root: &Path| {
             root.join(DOT_LORE)
                 .join(lore_revision::records::RECORDS_DIR)
@@ -2493,8 +2494,8 @@ async fn a_failed_instance_clone_leaves_no_instance_behind() {
 
     in_place(LORE_CONTEXT.scope(execution, async move {
         let shared = TempDir::new("lore-instance-clone-fail-shared-");
-        let root = TempDir::new("lore-instance-clone-fail-root-");
-        let parent = TempDir::new("lore-instance-clone-fail-parent-");
+        let root = TempDir::on_disk("lore-instance-clone-fail-root-");
+        let parent = TempDir::on_disk("lore-instance-clone-fail-parent-");
         let repository = shared_store_checkout(&root, &shared).await;
         let _read_only = ReadOnly::new(&root.join("read-only"));
         let destination = parent.join("clone");

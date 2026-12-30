@@ -132,6 +132,47 @@ fn keep_test_data_leaves_them_on_disk() {
     let _ = std::fs::remove_file(&kept_file);
 }
 
+/// A directory made on the disk is in the one [`DISK_DIR_VAR`] names, and in the system temp
+/// directory where the variable is unset or empty, and one made by [`TempDir::new`] is in the
+/// system temp directory either way.
+///
+/// It needs a child process for each value, as [`disk_dir`] reads the variable once.
+#[test]
+fn a_directory_on_the_disk_is_in_the_one_the_variable_names() {
+    const RECORD_VAR: &str = "LORE_TEST_UTIL_RECORD_PARENTS_TO";
+    const TEST_NAME: &str = "test_util::a_directory_on_the_disk_is_in_the_one_the_variable_names";
+
+    let parent_of = |dir: &TempDir| dir.path().parent().expect("a parent").to_path_buf();
+    if let Some(record_to) = std::env::var_os(RECORD_VAR) {
+        let on_disk = parent_of(&TempDir::on_disk("lore-test-util-on-disk-"));
+        let in_temp = parent_of(&TempDir::new("lore-test-util-in-temp-"));
+        let record = format!("{}\n{}", on_disk.display(), in_temp.display());
+        std::fs::write(record_to, record).expect("record the parents");
+        return;
+    }
+
+    let disk = TempDir::new("lore-test-util-disk-");
+    let temp = parent_of(&disk);
+    let record_to = disk.child("parents");
+    for (value, expected) in [
+        (Some(disk.path().as_os_str()), disk.path()),
+        (Some("".as_ref()), &temp),
+        (None, &temp),
+    ] {
+        let mut child = std::process::Command::new(std::env::current_exe().expect("this binary"));
+        child
+            .args(["--exact", TEST_NAME, "--nocapture"])
+            .env_remove(DISK_DIR_VAR)
+            .envs(value.map(|value| (DISK_DIR_VAR, value)))
+            .env(RECORD_VAR, &record_to);
+        assert!(child.status().expect("run the child").success());
+
+        let recorded = std::fs::read_to_string(&record_to).expect("read the recorded parents");
+        let parents: Vec<_> = recorded.lines().map(std::path::Path::new).collect();
+        assert_eq!(parents, [expected, &temp], "{value:?}");
+    }
+}
+
 #[test]
 fn names_do_not_collide() {
     let first = TempDir::new("lore-test-util-unique-");

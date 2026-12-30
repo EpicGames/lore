@@ -101,15 +101,16 @@ async fn next_data(file: &IoFile, offset: u64) -> Option<Range<u64>> {
         .expect("find data")
 }
 
-/// Whether the file system the tests run on reports holes, probed once with a file holding a hole
-/// between two ranges of data. A test that needs holes reported returns early where they are not,
-/// saying why. On Windows the tests need a temporary directory on a file system that makes files
-/// sparse, as NTFS does, and fail elsewhere, so that a run there never skips them unseen.
+/// Whether the file system of [`TempDir::on_disk`] reports holes, probed once with a file holding a
+/// hole between two ranges of data. A test that needs holes reported makes its files there, and
+/// returns early where they are not, saying why. On Windows the tests need that directory on a file
+/// system that makes files sparse, as NTFS does, and fail elsewhere, so that a run there never skips
+/// them unseen.
 async fn holes_reported() -> bool {
     static REPORTED: tokio::sync::OnceCell<bool> = tokio::sync::OnceCell::const_new();
     let reported = *REPORTED
         .get_or_init(|| async {
-            let dir = TempDir::new("lore-io-holes-probe-");
+            let dir = TempDir::on_disk("lore-io-holes-probe-");
             let file = sparse_file(&dir, 4 * MIB, &[0..4096, 2 * MIB..2 * MIB + 4096]).await;
             data(&file).await.len() == 2
         })
@@ -119,7 +120,7 @@ async fn holes_reported() -> bool {
         "the file system reports no hole"
     );
     if !reported {
-        eprintln!("the file system the test runs on reports no hole");
+        eprintln!("the file system of the directories on disk reports no hole");
     }
     reported
 }
@@ -131,7 +132,7 @@ async fn next_data_reports_written_ranges_and_skips_holes() {
     if !holes_reported().await {
         return;
     }
-    let dir = TempDir::new("lore-io-holes-");
+    let dir = TempDir::on_disk("lore-io-holes-");
     let extents = [MIB..2 * MIB, 5 * MIB..7 * MIB];
     let file = sparse_file(&dir, 16 * MIB, &extents).await;
     assert_eq!(data(&file).await, extents);
@@ -334,7 +335,7 @@ fn only_ntfs_is_named_ntfs() {
 /// A walk reads the file system's block on its first lookup and keeps it for the rest of the walk.
 #[tokio::test]
 async fn a_walk_keeps_the_file_systems_block_from_its_first_lookup() {
-    let dir = TempDir::new("lore-io-holes-block-");
+    let dir = TempDir::on_disk("lore-io-holes-block-");
     let file = sparse_file(&dir, MIB, std::slice::from_ref(&(0..4096))).await;
     let cursor = DataCursor::default();
     assert_eq!(cursor.block(), None, "before the first lookup");
@@ -357,7 +358,7 @@ async fn a_byte_written_is_reported_as_data_of_its_whole_block() {
     if !holes_reported().await {
         return;
     }
-    let dir = TempDir::new("lore-io-holes-unit-");
+    let dir = TempDir::on_disk("lore-io-holes-unit-");
     let probe = sparse_file(&dir, MIB, &[]).await;
     let block = block(&probe).await;
     drop(probe);
@@ -377,7 +378,7 @@ async fn a_byte_written_is_reported_as_data_of_its_whole_block() {
 #[cfg(target_family = "windows")]
 #[tokio::test]
 async fn a_walk_on_ntfs_takes_16_clusters_for_its_block() {
-    let dir = TempDir::new("lore-io-holes-ntfs-");
+    let dir = TempDir::on_disk("lore-io-holes-ntfs-");
     let file = sparse_file(&dir, MIB, std::slice::from_ref(&(0..1))).await;
     let (Ok(volume), Ok(space)) = (
         lore_io::clone::volume_of(dir.path()),
@@ -398,7 +399,7 @@ async fn a_walk_on_ntfs_takes_16_clusters_for_its_block() {
 #[cfg(target_family = "windows")]
 #[tokio::test]
 async fn a_file_that_is_not_sparse_is_data_to_its_valid_data_length() {
-    let dir = TempDir::new("lore-io-holes-dense-");
+    let dir = TempDir::on_disk("lore-io-holes-dense-");
     if !on_ntfs(&dir) {
         return;
     }
@@ -427,7 +428,7 @@ async fn a_walk_that_cannot_flush_a_sparse_file_takes_it_as_data_whole() {
 
     use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
 
-    let dir = TempDir::new("lore-io-holes-unflushed-");
+    let dir = TempDir::on_disk("lore-io-holes-unflushed-");
     drop(sparse_file(&dir, 4 * MIB, std::slice::from_ref(&(MIB..MIB + 4096))).await);
     let path = dir.path().join("sparse");
     let holder = std::fs::OpenOptions::new()
@@ -451,7 +452,7 @@ async fn a_walk_that_cannot_flush_a_sparse_file_takes_it_as_data_whole() {
 #[cfg(target_family = "windows")]
 #[tokio::test]
 async fn a_walk_of_a_read_only_sparse_file_takes_it_as_data_whole() {
-    let dir = TempDir::new("lore-io-holes-read-only-");
+    let dir = TempDir::on_disk("lore-io-holes-read-only-");
     drop(sparse_file(&dir, 4 * MIB, std::slice::from_ref(&(MIB..2 * MIB))).await);
     let path = dir.path().join("sparse");
     let mut permissions = std::fs::metadata(&path).expect("stat").permissions();
@@ -481,7 +482,7 @@ async fn a_walk_of_an_offline_sparse_file_takes_it_as_data_whole() {
     use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_OFFLINE;
     use windows_sys::Win32::Storage::FileSystem::SetFileAttributesW;
 
-    let dir = TempDir::new("lore-io-holes-offline-");
+    let dir = TempDir::on_disk("lore-io-holes-offline-");
     drop(sparse_file(&dir, 4 * MIB, std::slice::from_ref(&(MIB..2 * MIB))).await);
     let path = dir.path().join("sparse");
     let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
@@ -510,7 +511,7 @@ async fn a_file_preallocated_and_then_marked_sparse_is_data_to_its_valid_data_le
     use windows_sys::Win32::Storage::FileSystem::FileAllocationInfo;
     use windows_sys::Win32::Storage::FileSystem::SetFileInformationByHandle;
 
-    let dir = TempDir::new("lore-io-holes-preallocated-");
+    let dir = TempDir::on_disk("lore-io-holes-preallocated-");
     if !on_ntfs(&dir) {
         return;
     }
@@ -551,7 +552,7 @@ async fn a_file_sized_sparse_holds_at_most_one_cluster() {
 
     use windows_sys::Win32::Storage::FileSystem::GetCompressedFileSizeW;
 
-    let dir = TempDir::new("lore-io-holes-sized-");
+    let dir = TempDir::on_disk("lore-io-holes-sized-");
     let held = |name: &str| {
         let wide: Vec<u16> = dir
             .path()
@@ -605,7 +606,7 @@ async fn an_emptied_file_holds_no_data_through_a_handle_kept_open() {
     if !holes_reported().await {
         return;
     }
-    let dir = TempDir::new("lore-io-holes-emptied-");
+    let dir = TempDir::on_disk("lore-io-holes-emptied-");
     drop(sparse_file(&dir, 4 * MIB, std::slice::from_ref(&(0..4096))).await);
     let other = IoDriver::global()
         .open(dir.path().join("sparse"), &OpenOptions::new().write(true))
@@ -671,7 +672,7 @@ async fn one_walk_reports_more_extents_than_one_map_takes() {
     if !holes_reported().await {
         return;
     }
-    let dir = TempDir::new("lore-io-many-extents-");
+    let dir = TempDir::on_disk("lore-io-many-extents-");
     let probe = sparse_file(&dir, MIB, &[]).await;
     let block = block(&probe).await;
     drop(probe);
@@ -745,12 +746,12 @@ async fn next_data_takes_an_unwritten_extent_as_a_hole_whatever_the_cache_holds(
     if !holes_reported().await {
         return;
     }
-    let dir = TempDir::new("lore-io-unwritten-");
+    let dir = TempDir::on_disk("lore-io-unwritten-");
     let extents = [0..MIB, 6 * MIB..7 * MIB];
     let file = sparse_file(&dir, 8 * MIB, &extents).await;
     let path = dir.path().join("sparse");
     if !reserve(&path, 2 * MIB..4 * MIB) {
-        eprintln!("the file system the test runs on reports no unwritten extent");
+        eprintln!("the file system of the directories on disk reports no unwritten extent");
         return;
     }
     // Every page of the file, the reserved ones included, now in the page cache.
@@ -825,7 +826,7 @@ fn a_file_is_all_data_where_its_file_system_does_not_support_seek_data() {
 #[cfg(target_vendor = "apple")]
 #[tokio::test]
 async fn punching_holes_deallocates_their_whole_blocks_alone() {
-    let dir = TempDir::new("lore-io-punch-");
+    let dir = TempDir::on_disk("lore-io-punch-");
     let path = dir.path().join("file");
     let hole = 2 * MIB + 100..3 * MIB - 100;
     let mut content = vec![0xABu8; 4 * MIB as usize];
@@ -856,7 +857,7 @@ async fn punching_holes_deallocates_their_whole_blocks_alone() {
 #[cfg(target_vendor = "apple")]
 #[tokio::test]
 async fn punching_a_hole_that_ends_the_file_takes_its_last_block_and_one_inside_a_block_none() {
-    let dir = TempDir::new("lore-io-punch-end-");
+    let dir = TempDir::on_disk("lore-io-punch-end-");
     let path = dir.path().join("file");
     let len = 4 * MIB + 1000;
     let inside = MIB + 100..MIB + 200;

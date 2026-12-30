@@ -46,7 +46,7 @@ fn detect_leaving_no_probe(root: &TempDir) -> Detection {
 
 #[test]
 fn detection_leaves_no_probe_behind() {
-    let detection = detect_leaving_no_probe(&TempDir::new("lore-io-clone-probe-"));
+    let detection = detect_leaving_no_probe(&TempDir::on_disk("lore-io-clone-probe-"));
 
     assert_eq!(detection.source, detection.destination);
 }

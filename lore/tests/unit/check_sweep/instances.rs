@@ -855,7 +855,7 @@ fn beside(target: &Path) -> BTreeSet<String> {
 /// and cloning again succeeds.
 #[tokio::test(flavor = "multi_thread")]
 async fn cloning_an_instance_stops_before_it_places_the_copy() {
-    let dir = TempDir::new("lore-sweep-instance-clone-");
+    let dir = TempDir::on_disk("lore-sweep-instance-clone-");
     let store = dir.path().join("store");
     let source = dir.path().join("source");
     shared_store_instance(&source, &store).await;
@@ -919,7 +919,7 @@ async fn cloning_an_instance_stops_before_it_places_the_copy() {
 /// instance.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cancel_while_cloning_an_instance_places_its_copy_ends_in_success() {
-    let dir = TempDir::new("lore-instance-clone-tail-");
+    let dir = TempDir::on_disk("lore-instance-clone-tail-");
     let store = dir.path().join("store");
     let source = dir.path().join("source");
     shared_store_instance(&source, &store).await;

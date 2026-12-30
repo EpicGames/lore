@@ -132,10 +132,18 @@ fn a_persistent_path_is_not_temporary() {
     assert!(!is_temporary_path(Path::new("/srv/lore/store")));
 }
 
-/// A lexical prefix says nothing once `..` is involved.
+/// A lexical prefix says nothing once `..` is involved. The path leads to the root of the file
+/// system, which is in no temporary directory, wherever the system temp directory is.
 #[test]
 fn a_parent_component_leading_out_of_the_temp_dir_is_not_temporary() {
-    assert!(!is_temporary_path(&std::env::temp_dir().join("..")));
+    let temp_dir = std::env::temp_dir();
+    let depth = real_location(&temp_dir)
+        .expect("resolve the temp directory")
+        .components()
+        .count();
+    let leading_out = temp_dir.join(PathBuf::from_iter(std::iter::repeat_n("..", depth)));
+
+    assert!(!is_temporary_path(&leading_out));
 }
 
 #[test]

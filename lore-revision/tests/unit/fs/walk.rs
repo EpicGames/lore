@@ -84,8 +84,9 @@ fn source_tree(root: &TempDir) -> PathBuf {
 /// The links `source_tree` makes.
 const LINKS: u64 = if cfg!(target_family = "unix") { 2 } else { 0 };
 
-/// The backend `detect` picks for the scratch volume, and the copy backend, so each test runs
-/// the backend that clones here as well as the one that copies.
+/// The backend `detect` picks for the volume of `root`, and the copy backend, so each test runs
+/// the backend that clones there as well as the one that copies. `root` comes from
+/// [`TempDir::on_disk`], as a tmpfs may clone no file.
 fn backends(root: &TempDir) -> Vec<Backend> {
     let found = native(root);
     if found == Backend::Copy {
@@ -145,7 +146,7 @@ fn mode(path: &Path) -> u32 {
 
 #[test]
 fn a_cloned_tree_keeps_contents_and_modification_times() {
-    let root = TempDir::new("walk-tree-");
+    let root = TempDir::on_disk("walk-tree-");
     let source = source_tree(&root);
 
     for backend in backends(&root) {
@@ -179,7 +180,7 @@ fn a_cloned_tree_keeps_contents_and_modification_times() {
 fn a_cloned_tree_keeps_links_as_links_and_permissions() {
     use std::os::unix::fs::PermissionsExt;
 
-    let root = TempDir::new("walk-links-");
+    let root = TempDir::on_disk("walk-links-");
     let source = source_tree(&root);
     let mut writable = Writable(vec![source.join("a/b")]);
     std::fs::set_permissions(
@@ -220,7 +221,7 @@ fn a_cloned_tree_keeps_links_as_links_and_permissions() {
 fn read_only_directories_are_filled_and_keep_their_permissions() {
     use std::os::unix::fs::PermissionsExt;
 
-    let root = TempDir::new("walk-read-only-");
+    let root = TempDir::on_disk("walk-read-only-");
     let source = root.join("source");
     std::fs::create_dir_all(source.join("ro/inner/deeper")).expect("create the tree");
     std::fs::write(source.join("ro/inner/deeper/file.txt"), b"deep").expect("write");
@@ -293,7 +294,7 @@ fn the_copy_backend_counts_every_file_it_copies() {
 #[cfg(target_os = "macos")]
 #[test]
 fn the_apfs_backend_clones_on_this_volume() {
-    let root = TempDir::new("walk-apfs-");
+    let root = TempDir::on_disk("walk-apfs-");
     let source = source_tree(&root);
     let detection = detect(&source, root.path()).expect("detect the backend");
     assert_eq!(detection.backend, Backend::Apfs);
@@ -404,7 +405,7 @@ fn a_block_cloning_volume_named_for_the_test_clones_its_files() {
 /// the copy holds, not the time it had when listed.
 #[test]
 fn a_file_rewritten_before_its_copy_keeps_the_later_time() {
-    let root = TempDir::new("walk-rewritten-");
+    let root = TempDir::on_disk("walk-rewritten-");
     let source = source_tree(&root);
 
     for backend in backends(&root) {
@@ -446,7 +447,7 @@ fn a_file_rewritten_before_its_copy_keeps_the_later_time() {
 /// tree is cloned.
 #[test]
 fn an_entry_gone_before_its_copy_is_left_out() {
-    let root = TempDir::new("walk-gone-");
+    let root = TempDir::on_disk("walk-gone-");
     let source = source_tree(&root);
 
     for backend in backends(&root) {
@@ -501,7 +502,7 @@ fn a_stopped_clone_fails_as_interrupted() {
 #[cfg(target_family = "unix")]
 #[test]
 fn a_fifo_in_the_tree_is_left_out() {
-    let root = TempDir::new("walk-fifo-");
+    let root = TempDir::on_disk("walk-fifo-");
     let source = source_tree(&root);
     let fifo = std::ffi::CString::new(source.join("a/fifo").into_os_string().into_encoded_bytes())
         .expect("a path");
@@ -642,7 +643,7 @@ fn skipping(_path: &Path, relative: &Path, _kind: Kind) -> Visit {
 
 #[test]
 fn clone_into_leaves_out_skipped_entries_and_fills_present_directories() {
-    let root = TempDir::new("walk-into-");
+    let root = TempDir::on_disk("walk-into-");
     let source = source_tree(&root);
     std::fs::write(source.join("a/skipped.txt"), b"skipped").expect("write file");
 
@@ -681,7 +682,7 @@ fn clone_into_leaves_out_skipped_entries_and_fills_present_directories() {
 /// by entry when told to, so an entry inside it can be left out.
 #[test]
 fn a_directory_visited_entry_by_entry_leaves_out_skipped_entries_inside_it() {
-    let root = TempDir::new("walk-each-");
+    let root = TempDir::on_disk("walk-each-");
     let source = source_tree(&root);
     std::fs::write(source.join("a/skipped.txt"), b"skipped").expect("write file");
 
@@ -706,7 +707,7 @@ fn a_directory_visited_entry_by_entry_leaves_out_skipped_entries_inside_it() {
 
 #[test]
 fn clone_into_refuses_a_file_that_is_present() {
-    let root = TempDir::new("walk-into-present-");
+    let root = TempDir::on_disk("walk-into-present-");
     let source = source_tree(&root);
 
     for backend in backends(&root) {
@@ -755,7 +756,7 @@ fn measure_counts_the_blocks_a_copy_takes() {
 /// backend would otherwise clone that directory as a whole.
 #[test]
 fn a_present_directory_is_filled_by_every_backend() {
-    let root = TempDir::new("walk-present-dir-");
+    let root = TempDir::on_disk("walk-present-dir-");
     let source = source_tree(&root);
 
     for backend in [
@@ -792,7 +793,7 @@ fn a_present_directory_is_filled_by_every_backend() {
 #[cfg(target_family = "windows")]
 #[test]
 fn junctions_and_links_are_copied_as_they_are() {
-    let root = TempDir::new("walk-junction-");
+    let root = TempDir::on_disk("walk-junction-");
     let source = source_tree(&root);
     let made = std::process::Command::new("cmd")
         .args(["/C", "mklink", "/J"])
@@ -1513,7 +1514,7 @@ fn a_stopped_measurement_fails_as_interrupted() {
 #[cfg(target_os = "macos")]
 #[test]
 fn apfs_clones_no_directory_put_in_place_of_a_listed_file() {
-    let root = TempDir::new("walk-apfs-swapped-");
+    let root = TempDir::on_disk("walk-apfs-swapped-");
     let source = root.join("source");
     std::fs::create_dir_all(&source).expect("create the tree");
     std::fs::write(source.join("f"), b"f").expect("write");
@@ -2016,7 +2017,7 @@ fn a_faithful_copy_keeps_holes() {
     use std::os::unix::fs::FileExt;
     use std::os::unix::fs::MetadataExt;
 
-    let root = TempDir::new("lore-io-faithful-holes-");
+    let root = TempDir::on_disk("lore-io-faithful-holes-");
     let source = root.join("source");
     std::fs::create_dir(&source).expect("create");
     let file = std::fs::File::create(source.join("sparse")).expect("create");
@@ -2264,7 +2265,7 @@ fn a_faithful_copy_takes_no_acl_from_the_destinations_parent() {
 #[cfg(target_os = "macos")]
 #[test]
 fn a_faithful_copy_copies_a_resource_fork_by_chunks() {
-    let root = TempDir::new("lore-io-faithful-fork-");
+    let root = TempDir::on_disk("lore-io-faithful-fork-");
     let source = root.join("source");
     std::fs::create_dir(&source).expect("create");
     let file = source.join("file");
@@ -3091,7 +3092,7 @@ fn a_faithful_copy_keeps_streams_security_attributes_and_sparse_ranges() {
     use windows_sys::Win32::System::IO::DeviceIoControl;
     use windows_sys::Win32::System::Ioctl::FSCTL_SET_SPARSE;
 
-    let root = TempDir::new("lore-io-faithful-windows-");
+    let root = TempDir::on_disk("lore-io-faithful-windows-");
     let source = root.join("source");
     let directory = source.join("directory");
     std::fs::create_dir_all(&directory).expect("create");

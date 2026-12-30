@@ -426,7 +426,7 @@ async fn a_leaf_cut_where_its_zeros_begin_is_written_again() {
     let last = LEAVES - 1;
 
     let (_store_dir, store) = make_test_store().await;
-    let target_dir = TempDir::new("lore-storage-resume-cut-zeros-");
+    let target_dir = TempDir::on_disk("lore-storage-resume-cut-zeros-");
     if !crate::holes::holes_reported().await {
         return;
     }
@@ -776,7 +776,7 @@ const ZEROS: usize = 3;
 #[tokio::test(flavor = "multi_thread")]
 async fn a_resumed_read_leaves_holes_unwritten_and_writes_zeros() {
     let (_store_dir, store) = make_test_store().await;
-    let target_dir = TempDir::new("lore-storage-resume-holes-");
+    let target_dir = TempDir::on_disk("lore-storage-resume-holes-");
     if !crate::holes::holes_reported().await {
         return;
     }
@@ -817,7 +817,7 @@ async fn a_hole_of_the_temporary_file_holding_data_empties_it() {
     const HOLE: usize = 1;
 
     let (_store_dir, store) = make_test_store().await;
-    let target_dir = TempDir::new("lore-storage-resume-filled-hole-");
+    let target_dir = TempDir::on_disk("lore-storage-resume-filled-hole-");
     if !crate::holes::holes_reported().await {
         return;
     }
@@ -858,7 +858,7 @@ async fn a_resumed_read_on_apfs_loads_only_the_leaves_it_lacks_and_keeps_every_h
     const HOLE: usize = 1;
 
     let (_store_dir, store) = make_test_store().await;
-    let target_dir = TempDir::new("lore-storage-resume-apfs-");
+    let target_dir = TempDir::on_disk("lore-storage-resume-apfs-");
     if !crate::holes::holes_reported().await {
         return;
     }
@@ -919,7 +919,7 @@ async fn a_resumed_read_on_apfs_loads_only_the_leaves_it_lacks_and_keeps_every_h
 #[tokio::test(flavor = "multi_thread")]
 async fn a_resumed_read_of_content_with_holes_writes_its_bytes_wherever_it_runs() {
     let (_store_dir, store) = make_test_store().await;
-    let target_dir = TempDir::new("lore-storage-resume-holes-anywhere-");
+    let target_dir = TempDir::on_disk("lore-storage-resume-holes-anywhere-");
     let target = target_dir.path().join("content.bin");
     let (root, leaves, content) = put_holed(&store).await;
 
@@ -963,7 +963,7 @@ fn unaligned_entry(index: usize) -> Option<Vec<u8>> {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_resumed_read_of_holes_off_the_blocks_resumes() {
     let (_store_dir, store) = make_test_store().await;
-    let target_dir = TempDir::new("lore-storage-resume-unaligned-");
+    let target_dir = TempDir::on_disk("lore-storage-resume-unaligned-");
     if !crate::holes::holes_reported().await {
         return;
     }
@@ -1011,7 +1011,7 @@ async fn a_resumed_read_finds_bytes_written_into_the_edge_of_a_hole() {
     let hole = (HOLE * LEAF - 512) as u64..((HOLE + 1) * LEAF - 512) as u64;
 
     for stray in [hole.start + 256, hole.end - 256] {
-        let target_dir = TempDir::new("lore-storage-resume-hole-edge-");
+        let target_dir = TempDir::on_disk("lore-storage-resume-hole-edge-");
         let target = target_dir.path().join("content.bin");
         read_failing_at(&store, root, failing, &target, None).await;
         crate::holes::write_at(&temporary_file(&target), stray, &[0xFF; 16]).await;
@@ -1043,7 +1043,7 @@ async fn a_resumed_read_carries_its_scope_to_every_task() {
         }
         let (root, leaves, content) = put_entries(&store, (0..LEAVES).map(unaligned_entry)).await;
         let failing = leaves[FAILING].expect("a leaf of data where the read fails");
-        let target_dir = TempDir::new("lore-storage-resume-scope-");
+        let target_dir = TempDir::on_disk("lore-storage-resume-scope-");
         let target = target_dir.path().join("content.bin");
         read_failing_at(&store, root, failing, &target, None).await;
 
@@ -1077,7 +1077,7 @@ fn ending_entry(index: usize) -> Option<Vec<u8>> {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_resumed_read_finds_bytes_written_into_a_hole_ending_the_content() {
     let (_store_dir, store) = make_test_store().await;
-    let target_dir = TempDir::new("lore-storage-resume-ending-hole-");
+    let target_dir = TempDir::on_disk("lore-storage-resume-ending-hole-");
     if !crate::holes::holes_reported().await {
         return;
     }
@@ -1135,7 +1135,7 @@ async fn a_resumed_range_starting_and_ending_in_holes_keeps_them() {
     assert!(edged_entry(0).is_none() && edged_entry(range.end / LEAF).is_none());
 
     let (_store_dir, store) = make_test_store().await;
-    let target_dir = TempDir::new("lore-storage-resume-edged-");
+    let target_dir = TempDir::on_disk("lore-storage-resume-edged-");
     if !crate::holes::holes_reported().await {
         return;
     }
@@ -1170,7 +1170,7 @@ async fn a_resumed_range_starting_and_ending_in_holes_keeps_them() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_temporary_file_of_other_content_is_emptied_of_its_storage() {
     let (_store_dir, store) = make_test_store().await;
-    let target_dir = TempDir::new("lore-storage-resume-other-emptied-");
+    let target_dir = TempDir::on_disk("lore-storage-resume-other-emptied-");
     if !crate::holes::holes_reported().await {
         return;
     }
@@ -1192,7 +1192,7 @@ async fn a_temporary_file_of_other_content_is_emptied_of_its_storage() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_resuming_read_empties_a_temporary_file_it_does_not_resume() {
     let (_store_dir, store) = make_test_store().await;
-    let target_dir = TempDir::new("lore-storage-resume-leftover-");
+    let target_dir = TempDir::on_disk("lore-storage-resume-leftover-");
     if !crate::holes::holes_reported().await {
         return;
     }
