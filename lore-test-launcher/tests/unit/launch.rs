@@ -770,15 +770,19 @@ fn a_test_target_that_does_not_compile_fails_the_run() {
 }
 
 /// A run holds the lock of the launcher's directory while its test binaries run, so a second run
-/// in the same target directory waits for it rather than empty `out/` under it.
+/// in the same target directory waits for it rather than empty `out/` under it. The run's standard
+/// error goes to a file: output that isn't captured splits this test's result line, and the
+/// launcher that runs this binary then records no profile of it.
 #[test]
 fn a_run_holds_the_lock_of_its_files_while_its_binaries_run() {
     let (package, target) = package_of(LIBRARY, &[("tests/gated.rs", GATED)]);
     let gate = package.child("gate");
+    let stderr_path = package.child("gated.stderr");
     let launcher = OsStr::new(env!("CARGO_BIN_EXE_lore-test-launcher"));
     let mut run = command(launcher, &["--test", "gated"], &package, &target)
         .env("LAUNCHED_GATE", &gate)
         .stdout(std::process::Stdio::null())
+        .stderr(std::fs::File::create(&stderr_path).unwrap())
         .spawn()
         .unwrap();
     let started = std::time::Instant::now();
@@ -805,12 +809,13 @@ fn a_run_holds_the_lock_of_its_files_while_its_binaries_run() {
     };
     std::fs::write(&gate, b"").unwrap();
     let status = run.wait().unwrap();
+    let stderr = String::from_utf8_lossy(&std::fs::read(&stderr_path).unwrap()).into_owned();
     assert_eq!(
         held,
         Ok(()),
-        "the run ended with {status} without holding the lock"
+        "the run ended with {status} without holding the lock; its standard error:\n{stderr}"
     );
-    assert_eq!(status.code(), Some(0));
+    assert_eq!(status.code(), Some(0), "{stderr}");
 }
 
 /// A test name filter after libtest's own `--` selects the test the binary runs, once, and the

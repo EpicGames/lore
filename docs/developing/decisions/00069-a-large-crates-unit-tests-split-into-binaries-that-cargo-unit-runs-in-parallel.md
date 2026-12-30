@@ -1,7 +1,7 @@
 ---
 status: accepted
 date: 2026-12-19
-amended: 2026-12-29
+amended: 2026-12-30
 ---
 
 # ADR-00069: A large crate's unit tests split into binaries that `cargo unit` runs in parallel
@@ -58,7 +58,9 @@ run without a new tool and without a change of what a test may rely on.
   of its own as under `cargo test`. It runs every binary whether or not another failed, as
   `cargo test --no-fail-fast` does, prints each binary's output whole, then each failed test and
   how to run it again, and exits as `cargo test` does. `cargo test --release` still runs the same
-  tests, one binary after another.
+  tests, one binary after another. **Amended 2026-12-30:** the launcher starts first the binaries
+  whose tests ran the most thread-seconds in the previous run, not those that took longest, since a
+  binary's wall time depends on the threads it had.
 - A test that needs a process of its own stays in the crate's `tests/standalone/` binary
   ([ADR-00065](00065-tests-that-need-their-own-process-share-one-binary-per-crate.md)).
 

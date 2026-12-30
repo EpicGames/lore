@@ -515,9 +515,11 @@ struct Launcher {
     /// From the files in `files_dir`, else, for a binary they don't hold, from the shared copy.
     previous: Times,
     /// What the waiting binaries want, in start order, and what every binary that has not
-    /// finished wants, refilled by each scheduling pass ([`Launcher::collect_wants`]).
+    /// finished wants, refilled by each scheduling pass ([`Launcher::collect_work_per_thread`]).
     waiting_wants: Vec<Want>,
     unfinished: Vec<Want>,
+    /// The running binaries as the prediction of the run's end reads them, refilled likewise.
+    predicted: Vec<schedule::Running>,
     events: (mpsc::Sender<Event>, mpsc::Receiver<Event>),
 }
 
@@ -552,6 +554,7 @@ impl Launcher {
             previous: Times::default(),
             waiting_wants: Vec::new(),
             unfinished: Vec::new(),
+            predicted: Vec::new(),
             events: mpsc::channel(),
         }
     }
@@ -766,10 +769,11 @@ impl Launcher {
     fn sort_waiting(&mut self) {
         let priority = |index: usize| {
             let binary = &self.binaries[index];
-            Priority {
-                previous_seconds: self.previous.durations.get(&binary.key).copied(),
-                tests: binary.tests.unwrap_or(1),
-            }
+            Priority::new(
+                binary.tests.unwrap_or(1),
+                binary.previous_run_profile(&self.previous.profiles),
+                self.previous.durations.get(&binary.key).copied(),
+            )
         };
         let mut waiting = std::mem::take(&mut self.waiting);
         waiting.sort_by(|&a, &b| schedule::start_order(&priority(a), &priority(b)));
@@ -786,18 +790,9 @@ impl Launcher {
         } else {
             0
         };
-        let mut work_per_thread = self.collect_wants();
+        let mut work_per_thread = self.collect_work_per_thread(reserve);
         loop {
-            let slots = Slots {
-                budget: self.config.budget,
-                free: self
-                    .config
-                    .budget
-                    .saturating_sub(self.running_threads + reserve),
-                running: self.running,
-                work_per_thread,
-                fixed_threads: self.config.fixed_threads,
-            };
+            let slots = self.slots(reserve, work_per_thread);
             let Some((position, threads)) = schedule::next_start(&self.waiting_wants, &slots)
             else {
                 return;
@@ -806,14 +801,30 @@ impl Launcher {
             self.waiting_wants.remove(position);
             self.start(index, threads);
             if !matches!(self.binaries[index].state, State::Running(_)) {
-                work_per_thread = self.collect_wants();
+                work_per_thread = self.collect_work_per_thread(reserve);
             }
         }
     }
 
+    /// The state of the run, whose doc tests hold `reserve` threads.
+    fn slots(&self, reserve: usize, work_per_thread: f64) -> Slots {
+        Slots {
+            budget: self.config.budget,
+            free: self
+                .config
+                .budget
+                .saturating_sub(self.running_threads + reserve),
+            running: self.running,
+            work_per_thread,
+            fixed_threads: self.config.fixed_threads,
+        }
+    }
+
     /// Fills `waiting_wants` with what the waiting binaries want, in start order, and returns the
-    /// work per thread of every binary that has not finished ([`schedule::work_per_thread`]).
-    fn collect_wants(&mut self) -> f64 {
+    /// work per thread that is predicted to end the run soonest
+    /// ([`schedule::soonest_work_per_thread`]), from that of every binary that has not finished
+    /// ([`schedule::work_per_thread`]).
+    fn collect_work_per_thread(&mut self, reserve: usize) -> f64 {
         self.waiting_wants.clear();
         self.waiting_wants.extend(
             self.waiting
@@ -822,15 +833,21 @@ impl Launcher {
         );
         self.unfinished.clear();
         self.unfinished.extend_from_slice(&self.waiting_wants);
-        self.unfinished.extend(
-            self.binaries
-                .iter()
-                .filter_map(|binary| match &binary.state {
-                    State::Running(_) => Some(binary.want(&self.previous.profiles)),
-                    _ => None,
-                }),
-        );
-        schedule::work_per_thread(self.config.budget, &mut self.unfinished)
+        self.predicted.clear();
+        for binary in &self.binaries {
+            if let State::Running(running) = &binary.state {
+                let want = binary.want(&self.previous.profiles);
+                self.unfinished.push(want);
+                self.predicted.push(schedule::Running::new(
+                    want,
+                    running.threads,
+                    running.started.elapsed(),
+                ));
+            }
+        }
+        let work_per_thread = schedule::work_per_thread(self.config.budget, &mut self.unfinished);
+        let slots = self.slots(reserve, work_per_thread);
+        schedule::soonest_work_per_thread(&self.waiting_wants, &self.predicted, &slots)
     }
 
     fn start(&mut self, index: usize, threads: usize) {

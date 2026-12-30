@@ -10,12 +10,14 @@ use lore_test_launcher::schedule::CAP_RUNS;
 use lore_test_launcher::schedule::Cap;
 use lore_test_launcher::schedule::Priority;
 use lore_test_launcher::schedule::RunProfile;
+use lore_test_launcher::schedule::Running;
 use lore_test_launcher::schedule::Slots;
 use lore_test_launcher::schedule::Want;
 use lore_test_launcher::schedule::doc_test_threads;
 use lore_test_launcher::schedule::lore_max_threads;
 use lore_test_launcher::schedule::next_start;
 use lore_test_launcher::schedule::share;
+use lore_test_launcher::schedule::soonest_work_per_thread;
 use lore_test_launcher::schedule::start_order;
 use lore_test_launcher::schedule::work_per_thread;
 
@@ -147,7 +149,8 @@ fn the_fewest_of_the_tests_the_useful_threads_and_the_cap_limit_a_binary() {
         Want::new(999, Some(&capped)),
         Want {
             work: 1499,
-            limit: 999
+            limit: 999,
+            tail: 1000
         }
     );
     assert_eq!(proportional(48, Want::new(1000, Some(&bound)), 1500), 6);
@@ -188,10 +191,12 @@ fn the_threads_a_limit_holds_back_go_to_the_other_binaries() {
     let limited = Want {
         work: 1000,
         limit: 2,
+        tail: 0,
     };
     let open = Want {
         work: 1000,
         limit: 1000,
+        tail: 0,
     };
     let rate = work_per_thread(16, &mut [limited, open]);
     assert_eq!(share(16, limited, rate), 2);
@@ -204,8 +209,13 @@ fn every_binary_gets_its_limit_when_the_limits_fit_the_budget() {
         Want {
             work: 1000,
             limit: 2,
+            tail: 0,
         },
-        Want { work: 10, limit: 3 },
+        Want {
+            work: 10,
+            limit: 3,
+            tail: 0,
+        },
     ];
     let rate = work_per_thread(16, &mut wants.clone());
     assert_eq!(share(16, wants[0], rate), 2);
@@ -284,7 +294,8 @@ fn a_profile_of_another_number_of_tests_scales_the_work_and_sets_no_limit() {
         Want::new(16, Some(&full)),
         Want {
             work: 2975,
-            limit: 16
+            limit: 16,
+            tail: 3000
         }
     );
 }
@@ -389,10 +400,12 @@ fn binaries_whose_limits_take_the_whole_budget_get_their_limits() {
         Want {
             work: 100,
             limit: 2,
+            tail: 0,
         },
         Want {
             work: 100,
             limit: 2,
+            tail: 0,
         },
     ];
     let rate = work_per_thread(4, &mut wants.clone());
@@ -519,6 +532,198 @@ fn simulated_run_stays_within_the_budget_and_runs_every_binary() {
         assert!(running.iter().map(|&(_, threads)| threads).sum::<usize>() <= budget);
     }
     assert_eq!(started, total);
+}
+
+/// The recorded run of a binary: the threads it ran with, the thread-seconds its tests ran, its
+/// tail in seconds, the threads of its long tests, the thread-seconds of its other tests, and its
+/// tests.
+type Recorded = (usize, f64, f64, usize, f64, usize);
+
+/// The runs of 17 of the workspace's longest unit test binaries, recorded on Windows with 32 threads.
+const RECORDED: [Recorded; 17] = [
+    (4, 174.3, 1.4, 1, 173.0, 1152),
+    (3, 164.7, 0.0, 0, 164.7, 359),
+    (4, 124.7, 12.4, 4, 94.4, 142),
+    (4, 120.3, 0.0, 0, 120.3, 751),
+    (3, 105.2, 2.0, 2, 102.2, 590),
+    (3, 92.1, 3.4, 1, 88.7, 1721),
+    (3, 71.0, 0.1, 1, 70.9, 728),
+    (3, 69.6, 0.5, 1, 69.2, 1098),
+    (3, 57.6, 2.6, 2, 54.4, 988),
+    (3, 52.2, 4.9, 3, 45.6, 918),
+    (4, 48.1, 1.8, 2, 45.8, 1479),
+    (1, 39.0, 0.1, 1, 38.9, 266),
+    (1, 34.6, 0.0, 0, 34.6, 1123),
+    (1, 26.0, 0.0, 0, 26.0, 575),
+    (1, 25.3, 1.5, 1, 23.8, 72),
+    (1, 15.2, 0.1, 1, 15.2, 243),
+    (1, 6.9, 0.1, 1, 6.8, 30),
+];
+
+/// The profile `recorded` gives where the binary ran with `threads` threads.
+fn recorded_profile(recorded: &Recorded, threads: usize) -> RunProfile {
+    let &(_, busy, tail, long, spread, tests) = recorded;
+    let times = RunTimes {
+        busy,
+        tail,
+        long,
+        spread,
+    };
+    RunProfile {
+        tests,
+        ..profile_of(threads, (busy / threads as f64).max(tail), times)
+    }
+}
+
+/// The seconds a run of `profiles` takes in a budget of `budget` threads, of which the doc tests
+/// hold theirs for the first 45 s, where each binary takes its predicted wall.
+fn replay(budget: usize, profiles: &[RunProfile]) -> f64 {
+    let priority =
+        |profile: &RunProfile| Priority::new(profile.tests, Some(profile), Some(profile.wall));
+    let mut profiles = profiles.to_vec();
+    profiles.sort_by(|a, b| start_order(&priority(a), &priority(b)));
+    let mut waiting: Vec<Want> = profiles
+        .iter()
+        .map(|profile| Want::new(profile.tests, Some(profile)))
+        .collect();
+    let mut running: Vec<(Want, usize, f64)> = Vec::new();
+    let mut now = 0.0;
+    let doc_tests_end = 450.0;
+    loop {
+        let reserve = if now < doc_tests_end {
+            doc_test_threads(budget, None)
+        } else {
+            0
+        };
+        let used: usize = running.iter().map(|&(_, threads, _)| threads).sum();
+        let mut unfinished = waiting.clone();
+        unfinished.extend(running.iter().map(|&(want, ..)| want));
+        let mut slots = Slots {
+            work_per_thread: work_per_thread(budget, &mut unfinished),
+            ..slots(budget, budget - used - reserve, running.len(), 0)
+        };
+        let rest: Vec<Running> = running
+            .iter()
+            .map(|&(_, threads, end)| Running {
+                threads,
+                end: end - now,
+            })
+            .collect();
+        slots.work_per_thread = soonest_work_per_thread(&waiting, &rest, &slots);
+        while let Some((index, threads)) = next_start(&waiting, &slots) {
+            let want = waiting.remove(index);
+            running.push((want, threads, now + want.wall(threads)));
+            slots.free -= threads;
+            slots.running += 1;
+        }
+        let Some(end) = running.iter().map(|&(.., end)| end).min_by(f64::total_cmp) else {
+            assert!(waiting.is_empty());
+            return now / 10.0;
+        };
+        now = if now < doc_tests_end {
+            end.min(doc_tests_end)
+        } else {
+            end
+        };
+        running.retain(|&(.., end)| end > now);
+    }
+}
+
+/// With the threads each binary had in its previous run, or one more or fewer, the run ends within
+/// the same time: a binary that had many threads doesn't start late with few. `most` is the wall
+/// each budget may take, and the thread-seconds over the budget are 38, 28 and 26 s.
+#[test]
+fn a_replayed_run_ends_soon_whatever_threads_its_binaries_had_before() {
+    for (budget, most) in [(32, 64.0), (44, 44.0), (48, 40.0)] {
+        for shift in 0..3 {
+            let profiles: Vec<RunProfile> = RECORDED
+                .iter()
+                .enumerate()
+                .map(|(index, recorded)| {
+                    let threads = recorded.0 + (index + shift) % 3;
+                    recorded_profile(recorded, threads.saturating_sub(1).max(1))
+                })
+                .collect();
+            let wall = replay(budget, &profiles);
+            assert!(wall <= most, "{budget} threads, shift {shift}: {wall} s");
+        }
+    }
+}
+
+/// A binary whose number of tests changed starts by the work of its listed tests, as its share does,
+/// not by that of the tests it had.
+#[test]
+fn the_start_order_scales_the_work_to_the_listed_tests() {
+    let grown = profile(4, 2.0, 5.0, 0.0);
+    let grown = RunProfile { tests: 10, ..grown };
+    let same = profile(4, 10.0, 40.0, 0.0);
+    let grown = Priority::new(1000, Some(&grown), None);
+    let same = Priority::new(same.tests, Some(&same), None);
+    assert_eq!(start_order(&grown, &same), std::cmp::Ordering::Less);
+}
+
+/// Four equal binaries in a budget of 24 get six threads each and end together. Of six in a budget
+/// of 20, each with a share of 3.3 threads rounded up to four, the sixth waits for a first one to
+/// end: a higher work per thread starts them all at once, with three.
+#[test]
+fn a_higher_work_per_thread_is_used_only_where_the_run_ends_sooner() {
+    let soonest = |budget: usize, waiting: &[Want]| {
+        let work = waiting.iter().map(|want| want.work).sum();
+        let slots = slots(budget, budget, 0, work);
+        (
+            slots.work_per_thread,
+            soonest_work_per_thread(waiting, &[], &slots),
+        )
+    };
+    let (lowest, used) = soonest(24, &[w(96); 4]);
+    assert_eq!(used, lowest);
+    let waiting = [w(100); 6];
+    let (lowest, used) = soonest(20, &waiting);
+    assert!(used > lowest);
+    assert_eq!(share(20, waiting[0], lowest), 4);
+    assert_eq!(share(20, waiting[0], used), 3);
+}
+
+/// A binary's predicted wall is its work over its threads, and at least its previous tail.
+#[test]
+fn a_predicted_wall_is_at_least_the_tail() {
+    let want = Want::new(1000, Some(&profile(4, 40.0, 100.0, 30.0)));
+    assert_eq!(want.wall(2), 500.0);
+    assert_eq!(want.wall(10), 300.0);
+}
+
+/// A running binary's predicted end is its predicted wall less the time it has run, and zero past
+/// its wall.
+#[test]
+fn a_running_binary_ends_its_wall_after_its_start() {
+    let after = |seconds| Running::new(w(100), 2, std::time::Duration::from_secs(seconds)).end;
+    assert_eq!(after(0), 50.0);
+    assert_eq!(after(3), 20.0);
+    assert_eq!(after(6), 0.0);
+}
+
+/// While the doc tests hold the whole budget, no work per thread starts a binary, and the lowest
+/// is kept.
+#[test]
+fn the_work_per_thread_stays_where_no_binary_can_start() {
+    let slots = slots(1, 0, 0, 10);
+    assert_eq!(
+        soonest_work_per_thread(&[w(10)], &[], &slots),
+        slots.work_per_thread
+    );
+}
+
+/// Where the user gave every binary its threads, the work per thread is kept as it is.
+#[test]
+fn the_work_per_thread_stays_where_the_threads_are_fixed() {
+    let slots = Slots {
+        fixed_threads: Some(4),
+        ..slots(20, 20, 0, 600)
+    };
+    assert_eq!(
+        soonest_work_per_thread(&[w(100); 6], &[], &slots),
+        slots.work_per_thread
+    );
 }
 
 #[test]

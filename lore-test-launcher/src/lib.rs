@@ -37,12 +37,15 @@
 //!    failed tests it reports ([`libtest::OutputReader`]), and the times of at most its last
 //!    `threads + 1` result lines ([`libtest::TimedOutput`]).
 //! 3. The binaries run in parallel: those without a time in the previous run first, most tests
-//!    first, then the rest, longest first. Each gets a share of the thread budget in proportion to
-//!    its share of the work left, rounded up, as `--test-threads`, and, where `LORE_MAX_THREADS` is
-//!    above zero, a matching share of it of at least 16. Where no waiting binary's share fits the
-//!    free threads, the first whose share they are at least half of starts with them
-//!    ([`schedule::next_start`]). A binary's work is the thread-seconds its tests ran in its run
-//!    profile, the record of its last run of every test, from the times of its result lines
+//!    first, then the rest, most work first, with the wall time as the work of one that has no run
+//!    profile, and of each where the run selects tests ([`schedule::Priority`]). Each gets a share
+//!    of the thread budget in proportion to its share of the work left, rounded up, as
+//!    `--test-threads`, and, where `LORE_MAX_THREADS` is above zero, a matching share of it of at
+//!    least 16. The shares are smaller where the run is predicted to end sooner with them, as where
+//!    more binaries then start at once ([`schedule::soonest_work_per_thread`]). Where no waiting
+//!    binary's share fits the free threads, the first whose share they are at least half of starts
+//!    with them ([`schedule::next_start`]). A binary's work is the thread-seconds its tests ran in
+//!    its run profile, the record of its last run of every test, from the times of its result lines
 //!    ([`libtest::RunTimes`]), in proportion to its listed tests where their number changed;
 //!    without one, or where the run selects tests, its listed tests. Its share is at most its
 //!    listed tests, and, while their number is the run profile's, at most the threads of its long
@@ -110,23 +113,23 @@
 //! `<triple>/` before the profile where `--target` or `CARGO_BUILD_TARGET` names one, and the
 //! profile's directory, such as `debug` for `dev` and `release` for `--release`: `out/`, the output
 //! the launcher captured of each binary of the last run as `<package>__<target>.out`;
-//! `durations.tsv`, the wall time of each binary, which orders the next run; `profile.tsv`, its run
-//! profile: its threads, wall time, the times of its result lines, listed tests and cap, which
-//! share out the next run's budget ([`schedule::RunProfile`]); `report.tsv`, each binary's threads,
-//! wall time, exit status and counts; `lock`, which a run holds from its first record until it has
-//! written these files, so a second run in the same target directory waits for it. A binary run
-//! with a name filter, `--skip`, `--exact`, `--ignored`, `--include-ignored`,
-//! `--exclude-should-panic`, `--bench`, which runs the benchmarks in place of the tests, or
-//! `--fail-fast`, which stops at the first failure, keeps the times of
-//! its last run without them in `durations.tsv` and `profile.tsv`. One whose output the launcher
-//! did not read, as when it printed to the launcher's own output or a read of its output failed,
-//! that printed no test's result line, as with `--quiet`, or no final summary line, as when it
-//! crashed, whose summary line counts a different number of tests that passed or failed from the
-//! number of tests' result lines the launcher read, as where one was longer than 4,096 bytes or
-//! output that did not go through libtest's capture split one, or that ran with `--nocapture`,
-//! `--no-capture`, `--show-output` or `RUST_TEST_NOCAPTURE` other than `0`, whose tests' own lines
-//! may read as result lines, keeps its last run profile, its cap aged by the run where it listed
-//! the profile's number of tests.
+//! `durations.tsv`, the wall time of each binary, which orders those without a run profile in the
+//! next run, and all of them where it selects tests; `profile.tsv`, its run profile: its threads,
+//! wall time, the times of its result lines, listed tests and cap, which order the next run and
+//! share out its budget ([`schedule::RunProfile`]); `report.tsv`, each binary's threads, wall time,
+//! exit status and counts; `lock`, which a run holds from its first record until it has written
+//! these files, so a second run in the same target directory waits for it. A binary run with a name
+//! filter, `--skip`, `--exact`, `--ignored`, `--include-ignored`, `--exclude-should-panic`,
+//! `--bench`, which runs the benchmarks in place of the tests, or `--fail-fast`, which stops at the
+//! first failure, keeps the times of its last run without them in `durations.tsv` and
+//! `profile.tsv`. One whose output the launcher did not read, as when it printed to the launcher's
+//! own output or a read of its output failed, that printed no test's result line, as with
+//! `--quiet`, or no final summary line, as when it crashed, whose summary line counts a different
+//! number of tests that passed or failed from the number of tests' result lines the launcher read,
+//! as where one was longer than 4,096 bytes or output that did not go through libtest's capture
+//! split one, or that ran with `--nocapture`, `--no-capture`, `--show-output` or
+//! `RUST_TEST_NOCAPTURE` other than `0`, whose tests' own lines may read as result lines, keeps its
+//! last run profile, its cap aged by the run where it listed the profile's number of tests.
 //!
 //! The target directories share a copy of the times, so that the first run in a new one is
 //! scheduled as a later run is: `durations.tsv` and `profile.tsv` in `<root>/<triple>/<profile>/`,

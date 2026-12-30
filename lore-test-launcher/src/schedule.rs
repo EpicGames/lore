@@ -3,6 +3,7 @@
 //! Which test binary starts next, and with how many test threads, within the thread budget.
 
 use std::cmp::Ordering;
+use std::time::Duration;
 
 use crate::libtest::RunTimes;
 use crate::libtest::TAIL_SLACK;
@@ -138,6 +139,15 @@ impl RunProfile {
         RunProfile { cap, ..*self }
     }
 
+    /// The thread-seconds its tests ran ([`RunTimes::busy`]), in proportion to `tests` listed tests
+    /// where the profile has another number of them.
+    pub fn busy_for(&self, tests: usize) -> f64 {
+        if self.tests == tests {
+            return self.times.busy;
+        }
+        self.times.busy * tests as f64 / self.tests.max(1) as f64
+    }
+
     /// The threads of its long tests ([`RunTimes::long`]), and those that run the rest of its
     /// work ([`RunTimes::spread`]) in [`TAIL_SLACK`] of its tail, so that the rest lengthens its
     /// wall past the tail by at most that part even where its long tests start after it; every
@@ -159,14 +169,16 @@ impl RunProfile {
 /// What a waiting binary asks of the budget.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Want {
-    /// Its work, in tenths of a thread-second: the busy thread-seconds of its previous run
-    /// ([`RunTimes::busy`]), in proportion to its listed tests where their number changed, or,
-    /// without one, one per listed test.
+    /// Its work, in tenths of a thread-second: the thread-seconds of its previous run for its listed
+    /// tests ([`RunProfile::busy_for`]), or, without one, one per listed test.
     pub work: usize,
     /// The most threads its share gives it: its listed tests, and its useful threads
     /// ([`RunProfile::useful_threads`]) and its cap ([`RunProfile::cap`]) while its tests are those
     /// of the profile, whichever is fewest. `--test-threads` may give it more.
     pub limit: usize,
+    /// The tail of its previous run ([`RunTimes::tail`]), in tenths of a second: the least its wall
+    /// is predicted to be, whatever its threads. Zero without a previous run.
+    pub tail: usize,
 }
 
 impl Want {
@@ -181,21 +193,29 @@ impl Want {
             return Want {
                 work: tests,
                 limit: tests,
+                tail: 0,
             };
         };
-        let busy = previous.times.busy * 10.0;
+        let work = ((previous.busy_for(tests) * 10.0).ceil() as usize).max(1);
+        let tail = (previous.times.tail * 10.0).ceil() as usize;
         if previous.tests != tests {
-            let scaled = (busy * tests as f64 / previous.tests.max(1) as f64).ceil() as usize;
             return Want {
-                work: scaled.max(1),
+                work,
                 limit: tests,
+                tail,
             };
         }
         let cap = previous.cap.map_or(usize::MAX, |cap| cap.threads);
         Want {
-            work: (busy.ceil() as usize).max(1),
+            work,
             limit: tests.min(previous.useful_threads()).min(cap),
+            tail,
         }
+    }
+
+    /// Its predicted wall with `threads` threads, in tenths of a second.
+    pub fn wall(&self, threads: usize) -> f64 {
+        (self.work as f64 / threads.max(1) as f64).max(self.tail as f64)
     }
 }
 
@@ -271,6 +291,97 @@ pub fn next_start(waiting: &[Want], slots: &Slots) -> Option<(usize, usize)> {
     }
 }
 
+/// A running binary, as a prediction of the rest of the run reads it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Running {
+    /// The threads it holds.
+    pub threads: usize,
+    /// The time from the start of the prediction to its predicted end, in tenths of a second: zero
+    /// where it has run for longer.
+    pub end: f64,
+}
+
+impl Running {
+    /// A binary that wants `want` and has run for `ran` with `threads` threads.
+    pub fn new(want: Want, threads: usize, ran: Duration) -> Running {
+        Running {
+            threads,
+            end: (want.wall(threads) - ran.as_secs_f64() * 10.0).max(0.0),
+        }
+    }
+}
+
+/// The part of the work per thread by which each step of [`soonest_work_per_thread`] raises it.
+const WORK_PER_THREAD_STEP: f64 = 0.05;
+/// The number of those steps.
+const WORK_PER_THREAD_STEPS: u32 = 20;
+
+/// The work per thread with which the run is predicted to end soonest ([`predicted_end`]): that of
+/// `slots`, or up to twice it, the lowest where several end it as soon. That of `slots` where the
+/// user gave every binary its threads, which it then doesn't change.
+///
+/// Shares are rounded up, so those at the work per thread of `slots` can add up to more than the
+/// budget. The last binaries then wait for one of the first to end, and keep the few threads of
+/// their share while the others' stay idle. A higher work per thread gives the first binaries fewer
+/// threads and lets more binaries start at once.
+pub fn soonest_work_per_thread(waiting: &[Want], running: &[Running], slots: &Slots) -> f64 {
+    if slots.fixed_threads.is_some() {
+        return slots.work_per_thread;
+    }
+    let mut soonest = (slots.work_per_thread, f64::INFINITY);
+    let mut left_waiting = Vec::with_capacity(waiting.len());
+    let mut left_running = Vec::with_capacity(waiting.len() + running.len());
+    for step in 0..=WORK_PER_THREAD_STEPS {
+        let work_per_thread =
+            slots.work_per_thread * (1.0 + WORK_PER_THREAD_STEP * f64::from(step));
+        left_waiting.clear();
+        left_waiting.extend_from_slice(waiting);
+        left_running.clear();
+        left_running.extend_from_slice(running);
+        let end = predicted_end(
+            &mut left_waiting,
+            &mut left_running,
+            Slots {
+                work_per_thread,
+                ..*slots
+            },
+        );
+        if end < soonest.1 {
+            soonest = (work_per_thread, end);
+        }
+    }
+    soonest.0
+}
+
+/// The time to the end of the last binary, in tenths of a second, where [`next_start`] starts the
+/// `waiting` binaries at the work per thread of `slots`, each takes its predicted wall
+/// ([`Want::wall`]), and what holds the rest of the budget keeps it. Infinite where a binary never
+/// starts. Takes the binaries out of `waiting` and `running`, so that a caller's buffers serve every
+/// prediction.
+fn predicted_end(waiting: &mut Vec<Want>, running: &mut Vec<Running>, mut slots: Slots) -> f64 {
+    let mut now = 0.0;
+    loop {
+        while let Some((index, threads)) = next_start(waiting, &slots) {
+            let end = now + waiting.remove(index).wall(threads);
+            running.push(Running { threads, end });
+            slots.free = slots.free.saturating_sub(threads);
+            slots.running += 1;
+        }
+        let first = (0..running.len()).min_by(|&a, &b| running[a].end.total_cmp(&running[b].end));
+        let Some(first) = first else {
+            return if waiting.is_empty() {
+                now
+            } else {
+                f64::INFINITY
+            };
+        };
+        let ended = running.swap_remove(first);
+        now = ended.end;
+        slots.free += ended.threads;
+        slots.running -= 1;
+    }
+}
+
 /// The threads of the doc tests cargo runs while the launcher runs the test binaries, which the
 /// launcher holds back from the budget while cargo runs: those `--test-threads` gives every test
 /// (`fixed_threads`), which cargo passes to the doc tests too, else a quarter of the budget, at least
@@ -292,13 +403,32 @@ pub fn lore_max_threads(max_threads: usize, threads: usize, budget: usize) -> us
 /// What orders the binaries waiting to start.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Priority {
-    /// The binary's wall time in the previous run, when known.
+    /// The thread-seconds of its previous run for its listed tests ([`RunProfile::busy_for`]), or its
+    /// wall time where only that is known. They depend far less on the threads it had than the wall
+    /// time does.
     pub previous_seconds: Option<f64>,
     pub tests: usize,
 }
 
+impl Priority {
+    /// The priority of a binary with `tests` listed tests, the profile `previous` of its previous
+    /// run of every test and the wall time `previous_wall` of its previous run, where known.
+    pub fn new(
+        tests: usize,
+        previous: Option<&RunProfile>,
+        previous_wall: Option<f64>,
+    ) -> Priority {
+        Priority {
+            previous_seconds: previous
+                .map(|previous| previous.busy_for(tests))
+                .or(previous_wall),
+            tests,
+        }
+    }
+}
+
 /// The start order: binaries without a previous time first, most tests first among them, then
-/// the rest, longest first.
+/// the rest, most seconds first ([`Priority::previous_seconds`]).
 pub fn start_order(a: &Priority, b: &Priority) -> Ordering {
     match (a.previous_seconds, b.previous_seconds) {
         (None, None) => b.tests.cmp(&a.tests),
