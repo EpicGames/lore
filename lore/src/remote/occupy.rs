@@ -1,9 +1,9 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
 //! The service socket held through a move of the external root: no service can start on it.
-//! Every call on it is answered with the move reply, or refused with the move as the reason where
-//! the caller is of a build whose messages differ, and every stop is refused. A request of
-//! another protocol is closed on unanswered.
+//! Every call on it is answered with the move reply once its hello is read, or refused with the
+//! move as the reason where the caller is of a build whose messages differ, and every stop is
+//! refused. A request of another protocol is closed on unanswered.
 use std::pin::Pin;
 use std::pin::pin;
 use std::sync::Arc;
@@ -121,9 +121,9 @@ impl Replies {
     }
 
     /// The reply to what a client asked for.
-    fn to(&self, asked: Asked) -> &[u8] {
+    fn to(&self, asked: &Asked) -> &[u8] {
         match asked {
-            Asked::Call(schemas) if schemas == Schemas::THIS_BUILD => &self.call,
+            Asked::Call(schemas) if *schemas == Schemas::THIS_BUILD => &self.call,
             Asked::Call(_) => &self.other_build,
             Asked::Stop => &self.stop,
         }
@@ -158,12 +158,20 @@ async fn serve(listener: AsyncListener, replies: Arc<Replies>, read_timeout: Dur
     }
 }
 
-/// Reads one request from `connection`, skipping its payload, then writes its reply and closes. A
-/// read that waits longer than `read_timeout`, or a request this protocol doesn't open with,
-/// closes the connection unanswered.
+/// Reads what one request on `connection` asks for, writes its reply, then reads and discards
+/// the call that follows a hello before closing, so the close finds nothing unread and does not
+/// reset the connection before the client reads the reply. The reply is written once the hello
+/// is read, without waiting for the call: a client writes its call only after the hello is
+/// answered, and a client of an earlier build, which wrote the call with the hello, has its
+/// call discarded after the reply. A read that waits longer than `read_timeout`, or a request
+/// this protocol doesn't open with, closes the connection unanswered.
 async fn answer(mut connection: AsyncStream, replies: Arc<Replies>, read_timeout: Duration) {
-    if let Ok(asked) = skip_request(&mut connection, read_timeout).await {
-        let _ = connection.write_all(replies.to(asked)).await;
+    let Ok(asked) = read_asked(&mut connection, read_timeout).await else {
+        return;
+    };
+    let _ = connection.write_all(replies.to(&asked)).await;
+    if matches!(asked, Asked::Call(_)) {
+        let _ = skip_call(&mut connection, read_timeout).await;
     }
 }
 
@@ -173,6 +181,20 @@ async fn answer(mut connection: AsyncStream, replies: Arc<Replies>, read_timeout
 /// first, or the request is of another protocol or isn't one a client opens a connection with.
 #[lore_macro::test_pub]
 async fn skip_request(
+    reader: &mut (impl AsyncRead + Unpin),
+    read_timeout: Duration,
+) -> Result<Asked, MessageError> {
+    let asked = read_asked(reader, read_timeout).await?;
+    if matches!(asked, Asked::Call(_)) {
+        skip_call(reader, read_timeout).await?;
+    }
+    Ok(asked)
+}
+
+/// Reads what a request on `reader` asks for: the hello a call opens with, or a stop. Fails as
+/// [`skip_request`] fails, without reading the call that follows a hello.
+#[lore_macro::test_pub]
+async fn read_asked(
     reader: &mut (impl AsyncRead + Unpin),
     read_timeout: Duration,
 ) -> Result<Asked, MessageError> {
@@ -187,11 +209,6 @@ async fn skip_request(
         FrameKind::Hello if opening.payload_size as usize == Schemas::SIZE => {
             let mut hello = [0; Schemas::SIZE];
             fill(reader, &mut hello, idle.as_mut(), read_timeout).await?;
-            let call = read_header(reader, idle.as_mut(), read_timeout).await?;
-            if call.kind != FrameKind::Message {
-                return Err(MessageError::internal("a hello that no call follows"));
-            }
-            skip_payload(reader, call.payload_size, idle.as_mut(), read_timeout).await?;
             Ok(Asked::Call(Schemas::from_payload(&hello)?))
         }
         kind => Err(MessageError::internal(format!(
@@ -200,6 +217,22 @@ async fn skip_request(
             opening.payload_size
         ))),
     }
+}
+
+/// Reads the call that follows a hello on `reader` and discards it, its payload through a fixed
+/// buffer, so a call of any size costs no memory of its size. Fails once a read waits longer
+/// than `read_timeout`, or the reader ends first, or what follows the hello is not a call.
+#[lore_macro::test_pub]
+async fn skip_call(
+    reader: &mut (impl AsyncRead + Unpin),
+    read_timeout: Duration,
+) -> Result<(), MessageError> {
+    let mut idle = pin!(tokio::time::sleep(read_timeout));
+    let call = read_header(reader, idle.as_mut(), read_timeout).await?;
+    if call.kind != FrameKind::Message {
+        return Err(MessageError::internal("a hello that no call follows"));
+    }
+    skip_payload(reader, call.payload_size, idle.as_mut(), read_timeout).await
 }
 
 /// Reads the head of one frame from `reader`, as [`fill`] reads.

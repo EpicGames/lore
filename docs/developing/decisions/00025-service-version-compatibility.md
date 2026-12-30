@@ -1,6 +1,6 @@
 ---
-status: accepted
-date: 2026-11-13
+status: superseded by [ADR-00078](00078-client-waits-for-the-hello-answer-before-writing-its-call.md)
+date: 2026-12-29
 deciders: Matt Hoffman, Mattias Jansson, Raghav Narula
 informed: Łukasz Jastrzębski
 ---

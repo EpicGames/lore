@@ -150,14 +150,10 @@ impl Replier {
                         Calls::Answered { replies, framed } => (replies, *framed),
                         Calls::Refused => {
                             answered.fetch_add(1, Ordering::SeqCst);
-                            // The call is read before the refusal is written, so that the
-                            // connection closes with none of the client's data unread. Windows
-                            // resets a connection closed with data unread, and the client can
-                            // then fail to read all of the refusal.
-                            let _ = lore::remote::message::blocking_read_message::<
-                                lore::remote::message::MessageToServer,
-                                _,
-                            >(stream.reader());
+                            // The refusal is written without reading a call, as a service of
+                            // another build answers the hello: the client writes its call only
+                            // once the hello is answered, so the connection then closes with
+                            // none of the client's data unread.
                             let _ = lore::remote::message::write_refusal(
                                 stream.writer(),
                                 "the Lore service is of another build",

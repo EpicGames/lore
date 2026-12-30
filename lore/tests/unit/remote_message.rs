@@ -3,6 +3,7 @@
 use bytes::Bytes;
 use lore::remote::call::blocking_check_answer;
 use lore::remote::call::blocking_request_stop;
+use lore::remote::call::blocking_send_call;
 use lore::remote::command::LoreCommand;
 use lore::remote::message::Answer;
 use lore::remote::message::CONTROL_FRAME_LIMIT;
@@ -433,6 +434,91 @@ fn a_client_gives_the_write_that_failed_against_a_closed_connection() {
     let error = blocking_check_answer(&mut written(write_hello).as_slice(), Err(write_error()))
         .expect_err("a call whose write failed must fail");
     assert!(!error.is_service_unavailable(), "{error}");
+}
+
+/// A writer that records what the client writes, shared with the reader that answers it.
+#[derive(Clone, Default)]
+struct Recorded(std::rc::Rc<std::cell::RefCell<Vec<u8>>>);
+
+impl std::io::Write for Recorded {
+    fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+        self.0.borrow_mut().extend_from_slice(buffer);
+        Ok(buffer.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The service's answer to a hello, which checks that the client has written nothing past its
+/// hello when the answer is first read: a call written with the hello is unread when a service
+/// that refuses closes the connection, which resets it on Windows and can discard the refusal.
+struct AnswerAfterHello {
+    answer: std::io::Cursor<Vec<u8>>,
+    written: Recorded,
+    checked: bool,
+}
+
+impl std::io::Read for AnswerAfterHello {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        if !self.checked {
+            self.checked = true;
+            assert_eq!(
+                *self.written.0.borrow(),
+                written(write_hello),
+                "the client wrote past its hello before the service answered it"
+            );
+        }
+        self.answer.read(buffer)
+    }
+}
+
+/// The client writes its call only once the service has answered its hello with this build's
+/// schemas. A refusal fails the call with `ServiceUnavailable`, and no call follows it.
+#[test]
+fn a_client_writes_its_call_after_the_hello_is_answered() {
+    let message = MessageToServer {
+        globals: LoreGlobalArgs::default(),
+        command: LoreCommand::ServiceStatus(Default::default()),
+        environment: CallEnvironment::capture(),
+    };
+
+    let mut written_bytes = Recorded::default();
+    let mut answer = AnswerAfterHello {
+        answer: std::io::Cursor::new(written(|bytes| write_refusal(bytes, "another build"))),
+        written: written_bytes.clone(),
+        checked: false,
+    };
+    let error = blocking_send_call(&mut written_bytes, &mut answer, &message)
+        .expect_err("a refused call must fail");
+    assert!(error.is_service_unavailable(), "{error}");
+    assert_eq!(
+        *written_bytes.0.borrow(),
+        written(write_hello),
+        "a refused client wrote its call"
+    );
+
+    let mut written_bytes = Recorded::default();
+    let mut answer = AnswerAfterHello {
+        answer: std::io::Cursor::new(written(write_hello)),
+        written: written_bytes.clone(),
+        checked: false,
+    };
+    blocking_send_call(&mut written_bytes, &mut answer, &message)
+        .expect("an accepted call must write");
+    let sent = written_bytes.0.borrow().clone();
+    let mut sent = sent.as_slice();
+    assert_eq!(
+        blocking_read_opening(&mut sent).expect("the hello must read"),
+        Some(Opening::Hello(Schemas::THIS_BUILD))
+    );
+    assert!(
+        blocking_read_message::<MessageToServer, _>(&mut sent)
+            .expect("the call must read")
+            .is_some(),
+        "the accepted call follows the hello"
+    );
 }
 
 /// A stop writes the request a service reads as one, and completes with the service's answer,

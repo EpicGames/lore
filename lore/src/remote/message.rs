@@ -417,10 +417,12 @@ fn unexpected(kind: FrameKind, expected: &str) -> MessageError {
 // |     1 byte      |   4 bytes    |    1 byte     |     payload_size bytes      |
 // |        3        | payload_size |   FrameKind   | as its FrameKind describes  |
 //
-// A call: the client writes a Hello and then a Message holding a MessageToServer. The service
-// reads the Hello first, and answers it with a Refusal where the schemas differ from its own, or
-// else with its Hello, and then a Message holding a MessageToClient for each event and one for
-// the status. A stop: the client writes a Stop, and the service answers with a StopResult.
+// A call: the client writes a Hello and waits for the service to answer it, with a Refusal
+// where the schemas differ from its own, or else with its Hello. Only then does the client
+// write a Message holding a MessageToServer, so a service that refuses closes the connection
+// with nothing unread, which would reset it on Windows and can discard the refusal. The
+// service then writes a Message holding a MessageToClient for each event and one for the
+// status. A stop: the client writes a Stop, and the service answers with a StopResult.
 
 #[repr(u8)]
 #[derive(Clone, Copy, PartialEq)]
