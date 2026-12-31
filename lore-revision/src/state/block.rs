@@ -22,6 +22,7 @@ use zerocopy::IntoBytes;
 
 use crate::bitflagsops;
 use crate::change;
+use crate::errors::Damaged;
 use crate::errors::InvalidArguments;
 use crate::errors::InvalidNodeHierarchy;
 use crate::errors::Oversized;
@@ -3438,7 +3439,7 @@ impl NodeBlock {
             match stored {
                 StoredNodeBlock::Current(block_data) => {
                     if block_data.version > NodeBlockFormat::Nametable as u32 {
-                        return Err(StateError::internal(format!(
+                        return Err(Damaged::internal(format!(
                             "New revision state node block format encountered, please update your urc client: version {}",
                             block_data.version
                         )));
@@ -3493,10 +3494,12 @@ impl NodeBlock {
                 let length = usize::from(node_old.name_string[NODE_NAME_LIMIT]);
                 let slice = node_old.name_string[..NODE_NAME_LIMIT]
                     .get(..length)
-                    .ok_or_else(|| StateError::internal("v0 inline name length"))?;
+                    .ok_or_else(|| Damaged::internal::<StateError>("v0 inline name length"))?;
 
                 std::str::from_utf8(slice)
-                    .internal("Invalid UTF-8 string")?
+                    .map_err(|err| {
+                        Damaged::internal::<StateError>(format!("Invalid UTF-8 string: {err}"))
+                    })?
                     .to_string()
             } else {
                 let name_table = state.nametable(repository.clone()).await?;

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 mod keys_tests;
 
+use lore_base::error::is_damaged;
 use lore_base::types::Address;
 use lore_base::types::Context;
 use lore_base::types::Fragment;
@@ -95,8 +96,8 @@ fn a_buffer_whose_entries_leave_it_is_refused() {
         let mut truncated = sound.clone();
         truncated.buffer.truncate(sound.buffer.len() - cut);
         assert!(
-            truncated.check_buffer().is_err(),
-            "a blob cut {cut} bytes short must be refused"
+            truncated.check_buffer().is_err_and(|err| is_damaged(&err)),
+            "a blob cut {cut} bytes short must be refused as damaged"
         );
     }
 
@@ -105,8 +106,8 @@ fn a_buffer_whose_entries_leave_it_is_refused() {
     forged.buffer[length..length + std::mem::size_of::<u32>()]
         .copy_from_slice(&u32::MAX.to_ne_bytes());
     assert!(
-        forged.check_buffer().is_err(),
-        "a value length reaching past the blob must be refused"
+        forged.check_buffer().is_err_and(|err| is_damaged(&err)),
+        "a value length reaching past the blob must be refused as damaged"
     );
 }
 

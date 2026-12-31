@@ -51,11 +51,15 @@ use lore_server::grpc::get_write_token;
 use lore_server::hooks::HookDispatcher;
 use lore_server::lock::causal::LocalCausalLockStore;
 use lore_server::util::core_hop::with_request_cancellation;
+use lore_storage::StoreError;
+use lore_storage::test_util::ReadFault;
 use tokio_stream::Stream;
 use tokio_stream::StreamExt;
 
 use super::*;
+use crate::store::test_support::FailingLoadStore;
 use crate::store::test_support::GatedGetStore;
+use crate::store::test_support::with_blob_fault;
 
 /// A `resource_unlocked` notification: the branch, the user and the resources.
 type UnlockedNotice = (BranchId, String, Vec<LockResource>);
@@ -2995,6 +2999,143 @@ async fn archive_through(
     .map(drop)
     .map_err(|status| status.code());
     [through_v1, through_legacy]
+}
+
+/// An archive of a branch that holds a lock, where whether it is the default branch fails to read,
+/// answers what the lock store did, logs the failed read, and leaves the branch live.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_archive_the_lock_store_refuses_keeps_that_answer_beside_a_failed_default_branch_read() {
+    run(|| async {
+        let fixture = Fixture::new(1).await;
+        let causal = CausalStore::Local(fixture.store.clone());
+        let locked = fixture.child_branch("locked").await;
+        fixture.lock(locked, "alice", &[0], true).await;
+        let (pointer, _) = lore_revision::repository::mutable_key(
+            lore_revision::repository::SALT_LORE,
+            lore_revision::repository::METADATA,
+            fixture.repository,
+        );
+        let unavailable = CausalStore::Plugin(Arc::new(FaultyCausalStore {
+            inner: fixture.store.clone(),
+            fault: Fault::HeldFails(|| {
+                lore_revision::lock::LockError::from(lore_base::error::Unavailable)
+            }),
+        }));
+        for (locks, code) in [
+            (&causal, Code::FailedPrecondition),
+            (&unavailable, Code::Unavailable),
+        ] {
+            let failing = FailingLoadStore::for_key(
+                fixture.mutable.clone(),
+                pointer,
+                StoreError::internal("a load the test fails"),
+            );
+            let (logs, _guard) = crate::log_capture::CapturedLogs::start();
+            assert_eq!(
+                archive_through(&fixture, &failing, Some(locks), locked).await,
+                [Err(code); 2]
+            );
+            let warnings = logs
+                .lines()
+                .into_iter()
+                .filter(|line| {
+                    line["level"] == "WARN" && line["fields"]["branch"] == locked.to_string()
+                })
+                .count();
+            assert_eq!(warnings, 2, "{code:?}");
+            assert_eq!(
+                branch::load_name_to_id_local(fixture.context(), "locked")
+                    .await
+                    .ok(),
+                Some(locked)
+            );
+        }
+    })
+    .await;
+}
+
+/// A throttled read of a branch's metadata answers `RESOURCE_EXHAUSTED` to a query of the branch's
+/// locks and to the check for them an archive makes, and a failed one `UNAVAILABLE` where the lock
+/// service reads it.
+///
+/// The clock is paused, so the back-off passes at once.
+#[tokio::test(start_paused = true)]
+async fn a_throttled_read_of_a_branch_answers_that_the_store_is_overloaded() {
+    run(|| async {
+        for (fault, queried, archived) in [
+            (
+                ReadFault::Throttled,
+                Code::ResourceExhausted,
+                [Err(Code::ResourceExhausted); 2],
+            ),
+            (
+                ReadFault::Failed,
+                Code::Unavailable,
+                [Err(Code::Internal), Err(Code::Unavailable)],
+            ),
+        ] {
+            let mut fixture = Fixture::new(1).await;
+            let causal = CausalStore::Local(fixture.store.clone());
+            let branch = fixture.child_branch("child").await;
+            let metadata = branch::metadata_hash(fixture.context(), branch)
+                .await
+                .expect("the branch has metadata");
+            fixture.immutable =
+                with_blob_fault(&fixture.immutable, fixture.repository, metadata, fault).await;
+            let query = lock_v1::QueryRequest {
+                branch: branch.into(),
+                ..lock_v1::QueryRequest::default()
+            };
+
+            let query = fixture
+                .service()
+                .query(fixture.request(query, "carol", READER))
+                .await
+                .map(drop);
+            let archive = archive_through(&fixture, &fixture.mutable, Some(&causal), branch).await;
+
+            assert_eq!(query.map_err(|status| status.code()), Err(queried));
+            assert_eq!(archive, archived, "{fault:?}");
+        }
+    })
+    .await;
+}
+
+/// An archive of a branch whose metadata the store doesn't hold answers `NOT_FOUND`, whether or not
+/// the server checks for the branch's locks, and leaves the branch's name.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_archive_of_a_branch_whose_metadata_the_store_lacks_answers_not_found() {
+    run(|| async {
+        let mut fixture = Fixture::new(1).await;
+        let causal = CausalStore::Local(fixture.store.clone());
+        let branch = fixture.child_branch("child").await;
+        let metadata = branch::metadata_hash(fixture.context(), branch)
+            .await
+            .expect("the branch has metadata");
+        fixture.immutable = with_blob_fault(
+            &fixture.immutable,
+            fixture.repository,
+            metadata,
+            ReadFault::Absent,
+        )
+        .await;
+
+        for locks in [None, Some(&causal)] {
+            assert_eq!(
+                archive_through(&fixture, &fixture.mutable, locks, branch).await,
+                [Err(Code::NotFound); 2],
+                "with a check for locks: {}",
+                locks.is_some()
+            );
+        }
+        assert_eq!(
+            branch::load_name_to_id_local(fixture.context(), "child")
+                .await
+                .ok(),
+            Some(branch)
+        );
+    })
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

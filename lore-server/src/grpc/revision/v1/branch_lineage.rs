@@ -8,18 +8,16 @@ use lore_revision::branch::CachedRevisionItem;
 use lore_revision::lore::BranchId;
 use lore_revision::repository::RepositoryContext;
 use lore_revision::state::State;
-use lore_telemetry::tracing::fields::BRANCH_ID;
 use tokio::sync::OnceCell;
 use tonic::Status;
-use tracing::warn;
 
-use crate::grpc::FilterSlowDownExt;
+use crate::grpc::listed_record;
 
 struct AncestorPoint {
     branch: BranchId,
     /// Revision this level was branched from, on `branch`.
     revision: Hash,
-    /// Number of `revision`, read on first use. `None` when it cannot be read.
+    /// Number of `revision`, read on first use. `None` where its state doesn't exist or is damaged.
     number: OnceCell<Option<u64>>,
 }
 
@@ -30,19 +28,9 @@ impl AncestorPoint {
                 if self.revision.is_zero() {
                     return Ok(Some(0));
                 }
-                match State::deserialize(repository.clone(), self.revision)
-                    .await
-                    .filter_slow_down()?
-                {
-                    Ok(state) => Ok(Some(state.revision_number())),
-                    Err(err) => {
-                        warn!(
-                            {BRANCH_ID} = %self.branch, revision = %self.revision, ?err,
-                            "Failed to read a branch point on an ancestor of the requested branch",
-                        );
-                        Ok(None)
-                    }
-                }
+                let state = State::deserialize(repository.clone(), self.revision).await;
+                Ok(listed_record(state, "branch point", self.revision)?
+                    .map(|state| state.revision_number()))
             })
             .await
             .copied()
@@ -90,8 +78,9 @@ impl HistoryOwner {
 pub(crate) struct BranchLineage {
     branch: BranchId,
     /// Nearest ancestor first, matching the order of the branch stack. `None`
-    /// when the branch's metadata cannot be read, which leaves lookups to
-    /// behave as they would without a lineage.
+    /// where the branch's metadata doesn't exist or is damaged: a lookup by
+    /// number goes on as it would without a lineage, and a page from an
+    /// ancestor has no cursor to the newer page.
     ancestors: OnceCell<Option<Vec<AncestorPoint>>>,
 }
 
@@ -111,37 +100,24 @@ impl BranchLineage {
         &self,
         repository: &Arc<RepositoryContext>,
     ) -> Result<Option<Vec<AncestorPoint>>, Status> {
-        let metadata = match branch::metadata_local(repository.clone(), self.branch)
-            .await
-            .filter_slow_down()?
-        {
-            Ok(metadata) => metadata,
-            Err(err) => {
-                // A branch that does not exist is reported by the lookup itself.
-                if !err.is_branch_not_found() {
-                    warn!(
-                        {BRANCH_ID} = %self.branch, ?err,
-                        "Failed to read the metadata of the requested branch",
-                    );
-                }
-                return Ok(None);
-            }
-        };
-
-        Ok(Some(
-            branch::stack(&metadata)
-                .into_iter()
-                .map(|point| AncestorPoint {
-                    branch: point.branch,
-                    revision: point.revision,
-                    number: OnceCell::new(),
-                })
-                .collect(),
-        ))
+        let metadata = branch::metadata_local(repository.clone(), self.branch).await;
+        Ok(
+            listed_record(metadata, "branch", self.branch)?.map(|metadata| {
+                branch::stack(&metadata)
+                    .into_iter()
+                    .map(|point| AncestorPoint {
+                        branch: point.branch,
+                        revision: point.revision,
+                        number: OnceCell::new(),
+                    })
+                    .collect()
+            }),
+        )
     }
 
     /// The branch that holds `number` in the requested branch's history, or
-    /// `None` when the ancestry needed to decide cannot be read.
+    /// `None` where the ancestry needed to decide doesn't exist or is damaged.
+    /// A read of it that fails fails the call.
     pub async fn owner_of(
         &self,
         repository: &Arc<RepositoryContext>,

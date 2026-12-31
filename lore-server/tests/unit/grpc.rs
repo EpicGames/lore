@@ -1011,6 +1011,20 @@ mod filter_slow_down_tests {
         assert_eq!(status.code(), Code::Internal);
     }
 
+    /// A read that stopped because its request was cancelled is no failure of the server.
+    #[test]
+    fn a_cancelled_read_answers_cancelled() {
+        let cancelled = || Err::<i32, _>(StoreError::from(lore_base::error::Cancelled));
+        let answers = [
+            none_or_status(cancelled(), StoreError::is_address_not_found),
+            listed_record(cancelled(), "record", 1),
+        ];
+        for answer in answers {
+            let status = answer.expect_err("a cancelled read must not become None");
+            assert_eq!(status.code(), Code::Cancelled);
+        }
+    }
+
     #[test]
     fn find_slow_down_returns_resource_exhausted() {
         let result: Result<i32, FindError> = Err(FindError::from(SlowDown));

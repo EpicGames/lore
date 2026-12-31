@@ -1423,8 +1423,9 @@ impl Metadata {
     }
 
     /// Establish that the buffer is a metadata blob this build can read, and
-    /// that its entry chain stays inside it. A blob of a version this build
-    /// doesn't read fails as not supported.
+    /// that its entry chain stays inside it, failing one that isn't as
+    /// [`Damaged`]. A blob of a version this build doesn't read fails as not
+    /// supported.
     ///
     /// Every accessor walks the chain with raw pointers and takes the stored
     /// lengths at their word, which is only sound because a buffer that reached
@@ -1442,14 +1443,14 @@ impl Metadata {
         let header_size = std::mem::size_of::<u32>() * 2;
         let item_size = std::mem::size_of::<u32>() * 3;
         if header_size > buffer_size {
-            return Err(MetadataError::internal("bad metadata header"));
+            return Err(Damaged::internal("bad metadata header"));
         }
 
         let buffer = self.buffer.as_ref();
         let raw_pointer = buffer.as_ptr().cast::<MetadataHeader>();
         let header: MetadataHeader = unsafe { raw_pointer.read_unaligned() };
         if header.magic != MAGIC {
-            return Err(MetadataError::internal("bad metadata header"));
+            return Err(Damaged::internal("bad metadata header"));
         }
         if header.version != VERSION {
             // Handle version change when modifying VERSION.
@@ -1465,7 +1466,7 @@ impl Metadata {
         let mut offset = header_size;
         while offset < buffer_size {
             if item_size > buffer_size - offset {
-                return Err(MetadataError::internal("truncated metadata entry"));
+                return Err(Damaged::internal("truncated metadata entry"));
             }
             // SAFETY: the entry header fits, as just checked.
             let item: MetadataItem = unsafe {
@@ -1479,9 +1480,7 @@ impl Metadata {
 
             let payload = item.key_length as usize + item.value_length as usize;
             if payload > buffer_size - offset {
-                return Err(MetadataError::internal(
-                    "metadata entry overruns the buffer",
-                ));
+                return Err(Damaged::internal("metadata entry overruns the buffer"));
             }
             offset += payload;
         }

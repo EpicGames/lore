@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use lore_base::runtime::LORE_CONTEXT;
@@ -21,6 +22,7 @@ use lore_server::grpc::handlers::branch_push::PushHandler;
 use lore_server::grpc::handlers::branch_push::PushReport;
 use lore_server::grpc::revision::v1::branch_list::*;
 use lore_storage::ReadConsistency;
+use lore_storage::test_util::ReadFault;
 use lore_transport::grpc::REPOSITORY_ID_KEY;
 use rand::random;
 use tokio_stream::StreamExt;
@@ -28,7 +30,11 @@ use tonic::Request;
 use tonic::Response;
 use tonic::Status;
 
+use crate::log_capture::CapturedLogs;
+use crate::store::test_support::damaged_records_logged;
+use crate::store::test_support::server_context;
 use crate::store::test_support::test_store_create;
+use crate::store::test_support::with_blob_fault;
 
 /// Creates a root-style branch (empty stack); not deletable.
 pub async fn create_root_branch(
@@ -352,55 +358,98 @@ mod direct_handling {
         .await;
     }
 
-    /// A throttled metadata record read skips that branch and lists the others:
-    /// the read layer reports a failed immutable read as not found.
-    #[tokio::test]
-    async fn throttled_metadata_record_read_skips_the_branch() {
+    /// The items a listing of `main` and `feature` streams, deleted branches included, where the
+    /// metadata record of `feature`, archived first where `deleted`, reads as `fault` says: each
+    /// branch's name, or the code that ends the stream.
+    async fn listed_with_fault(
+        fault: ReadFault,
+        deleted: bool,
+    ) -> Vec<Result<String, tonic::Code>> {
         let repository = random::<RepositoryId>();
         let (immutable_store, mutable_store, execution) =
             test_store_create().await.expect("Failed to create stores");
 
-        Box::pin(LORE_CONTEXT.scope(execution.clone(), async move {
-            let repository_context = Arc::new(RepositoryContext::new_server_context(
-                immutable_store.clone(),
-                mutable_store.clone(),
-                repository,
-                allow_all_repositories(),
-            ));
-            create_root_branch(&repository_context, "main", "alice").await;
-            let feature = create_root_branch(&repository_context, "feature", "bob").await;
-            let metadata_hash = branch::metadata_hash(repository_context, feature)
+        Box::pin(LORE_CONTEXT.scope(execution, async move {
+            let context =
+                server_context(immutable_store.clone(), mutable_store.clone(), repository);
+            let main = create_root_branch(&context, "main", "alice").await;
+            let main_latest = seed_revision(&context, main).await;
+            let feature = create_child_branch(&context, "feature", "bob", main, main_latest).await;
+            if deleted {
+                branch::delete(context.clone(), feature)
+                    .await
+                    .expect("delete should succeed");
+            }
+            let metadata = branch::metadata_hash(context, feature)
                 .await
                 .expect("metadata hash");
-            let throttled = lore_storage::test_util::HookedImmutableStore::wrap(
-                immutable_store,
-                move |call, _partition, address| {
-                    if call == lore_storage::test_util::ImmutableCall::Get
-                        && address.hash == metadata_hash
-                    {
-                        return Err(lore_storage::StoreError::from(lore_base::error::SlowDown));
-                    }
-                    Ok(())
-                },
-            );
+            let faulty = with_blob_fault(&immutable_store, repository, metadata, fault).await;
 
             let response = handler(
-                make_request(repository, None, false),
-                throttled,
+                make_request(repository, None, true),
+                faulty,
                 mutable_store,
                 &None, /* no forwarded requests */
-                DEFAULT_BRANCH_LIST_CONCURRENCY,
+                NonZeroUsize::MIN,
                 &unshared_reads(),
             )
             .await
             .expect("handler returns a stream");
 
-            assert_eq!(
-                listed_branches(response.into_inner()).await,
-                [("main".to_string(), false)]
-            );
+            collect_response(response)
+                .await
+                .into_iter()
+                .map(|item| match item {
+                    Ok(response) => Ok(response.branch.expect("branch response").name),
+                    Err(status) => Err(status.code()),
+                })
+                .collect()
         }))
-        .await;
+        .await
+    }
+
+    /// A metadata record the store fails to read, of a live branch or a deleted one, ends the
+    /// stream with the failure, so a stream that ends well is never short of it.
+    ///
+    /// The clock is paused, so a throttled read's back-off passes at once.
+    #[tokio::test(start_paused = true)]
+    async fn a_metadata_record_that_fails_to_read_ends_the_stream() {
+        for deleted in [false, true] {
+            for (fault, code) in [
+                (ReadFault::Failed, tonic::Code::Internal),
+                (ReadFault::Throttled, tonic::Code::ResourceExhausted),
+            ] {
+                let listed = listed_with_fault(fault, deleted).await;
+                assert_eq!(
+                    listed.last(),
+                    Some(&Err(code)),
+                    "deleted {deleted}, {fault:?}: {listed:?}"
+                );
+                assert!(!listed.contains(&Ok("feature".to_string())), "{listed:?}");
+            }
+        }
+    }
+
+    /// A damaged metadata record, of a live branch or a deleted one, leaves that branch out with a
+    /// warning and lists the others. One the store doesn't hold is left out without a warning.
+    #[tokio::test]
+    async fn a_damaged_or_absent_metadata_record_leaves_only_its_branch_out() {
+        for deleted in [false, true] {
+            for (fault, warnings) in [(ReadFault::Damaged, 1), (ReadFault::Absent, 0)] {
+                let (logs, _guard) = CapturedLogs::start();
+                let listed = listed_with_fault(fault, deleted).await;
+                assert_eq!(
+                    listed,
+                    [Ok("main".to_string())],
+                    "deleted {deleted}, {fault:?}"
+                );
+                assert_eq!(
+                    damaged_records_logged(&logs),
+                    warnings,
+                    "deleted {deleted}, {fault:?}"
+                );
+            }
+        }
     }
 
     /// A branch whose latest entry the range read misses is listed with a
@@ -1045,6 +1094,63 @@ mod direct_handling {
             )
             .await;
             assert_eq!(gated.max_in_flight(), 2);
+        }))
+        .await;
+    }
+
+    /// A load that fails ends the stream with its failure once the load beside it has ended.
+    ///
+    /// The clock is paused, so it moves on only once every task waits.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_load_ends_the_listing_after_the_loads_beside_it() {
+        let repository = random::<RepositoryId>();
+        let (immutable_store, mutable_store, execution) =
+            test_store_create().await.expect("Failed to create stores");
+
+        Box::pin(LORE_CONTEXT.scope(execution, async move {
+            let context = Arc::new(RepositoryContext::new_server_context(
+                immutable_store.clone(),
+                mutable_store.clone(),
+                repository,
+                allow_all_repositories(),
+            ));
+            let mut metadata = vec![];
+            for name in ["held", "failing"] {
+                let id = create_root_branch(&context, name, "alice").await;
+                metadata.push(
+                    branch::metadata_hash(context.clone(), id)
+                        .await
+                        .expect("metadata hash"),
+                );
+            }
+            let gated = crate::store::test_support::GatedGetStore::failing_after_held(
+                immutable_store,
+                [metadata[0]],
+                [metadata[1]],
+            );
+            let mut stream = handler(
+                make_request(repository, None, false),
+                gated.clone(),
+                mutable_store,
+                &None, /* no forwarded requests */
+                std::num::NonZeroUsize::new(2).expect("nonzero concurrency"),
+                &unshared_reads(),
+            )
+            .await
+            .expect("handler returns a stream")
+            .into_inner();
+
+            let waited =
+                tokio::time::timeout(std::time::Duration::from_secs(1), stream.next()).await;
+            assert!(waited.is_err(), "the stream ended before the held load");
+            gated.open();
+            let ended = stream.next().await.expect("the stream ends with a status");
+
+            assert_eq!(
+                ended.map(drop).map_err(|status| status.code()),
+                Err(tonic::Code::Internal)
+            );
+            assert!(stream.next().await.is_none());
         }))
         .await;
     }

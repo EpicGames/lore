@@ -1264,6 +1264,10 @@ impl CompositeStore {
     /// write of that result to the local store, for the caller to start. `durable_confirmed` is
     /// set by a caller that already knows the durable store holds this address, so the local copy
     /// is recorded durable whichever store answers.
+    ///
+    /// A read no store answers fails with the durable store's error, or as `AddressNotFound` where it
+    /// asks no durable store. `SlowDown` from any store takes the place of either, but not of a
+    /// durable store's error other than an internal one.
     async fn get_from_remotes(
         self: Arc<Self>,
         partition: Partition,
@@ -1339,15 +1343,18 @@ impl CompositeStore {
                 Err(StoreError::SlowDown(_)) => {
                     error_to_return = StoreError::from(SlowDown);
                 }
-                Err(err) => {
-                    let is_internal_error = err.is_internal();
-                    // durable is the source of truth - if it error'd bubble its error up and forget
-                    // about the replicas
-                    if is_durable && !is_internal_error {
+                // The durable store is the source of truth, so its error settles the read, except
+                // an internal one: a replica can still answer, and otherwise it is the read's error.
+                Err(err) if is_durable => {
+                    let failed = err.is_internal();
+                    if !(failed && error_to_return.is_slow_down()) {
                         error_to_return = err;
+                    }
+                    if !failed {
                         break;
                     }
                 }
+                Err(_) => {}
             }
         }
 

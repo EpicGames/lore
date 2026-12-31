@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 use std::sync::Arc;
 
+use lore_base::error::is_absent;
 use lore_base::runtime::LORE_CONTEXT;
 use lore_proto::BranchDeleteRequest;
 use lore_proto::BranchDeleteResponse;
@@ -38,6 +39,8 @@ use crate::hooks::HookPoint;
 use crate::lock::causal::CausalStore;
 use crate::util::setup_execution;
 
+/// Archives the branch. One that is archived already, or that the repository has no record of,
+/// answers OK, and one whose metadata the store doesn't hold answers `NOT_FOUND`.
 #[allow(clippy::too_many_arguments)]
 #[tracing::instrument(name = "BranchDelete::handle", skip_all)]
 pub async fn handler(
@@ -105,6 +108,10 @@ pub async fn handler(
             Err(err) if err.is_branch_not_found() => {
                 info!({BRANCH_ID} = %branch, "Failed to delete branch - does not exist");
                 Ok(Response::new(BranchDeleteResponse {}))
+            }
+            Err(err) if is_absent(&err) => {
+                info!({BRANCH_ID} = %branch, ?err, "Failed to delete branch - its metadata does not exist");
+                Err(Status::not_found(format!("Branch {branch} not found")))
             }
             Err(err) => Err(refused(branch, err)),
         }

@@ -19,11 +19,9 @@ use lore_proto::lore::model::v1 as model_v1;
 use lore_proto::lore::revision::v1::BranchListRequest;
 use lore_proto::lore::revision::v1::BranchListResponse;
 use lore_revision::branch;
-use lore_revision::branch::BranchError;
 use lore_revision::interface::ExecutionContext;
 use lore_revision::lore::BranchId;
 use lore_revision::lore::RepositoryId;
-use lore_revision::metadata::Metadata;
 use lore_revision::repository::RepositoryContext;
 use lore_revision::state::no_link_traversal;
 use lore_storage::ReadConsistency;
@@ -48,6 +46,7 @@ use crate::grpc::FilterSlowDownExt;
 use crate::grpc::ServerResultExt;
 use crate::grpc::forwarded_requests::CallerContext;
 use crate::grpc::forwarded_requests::ForwardedRequests;
+use crate::grpc::listed_record;
 use crate::grpc::log_server_error;
 use crate::util::setup_execution;
 use crate::util::shared_read::PendingRead;
@@ -192,7 +191,10 @@ fn read_in_own_execution(
 ///
 /// The first response is sent once the three range reads have finished. Each
 /// branch's metadata record is then loaded from the immutable store, up to
-/// `concurrency` at once, and sent as it loads.
+/// `concurrency` at once, and sent as it loads. A record that fails to read
+/// ends the stream, as `RESOURCE_EXHAUSTED` where the store is overloaded and
+/// as `INTERNAL` otherwise, so a stream that ends well holds every branch,
+/// except one whose record doesn't exist or is damaged.
 ///
 /// Depending on server configuration, this request may get completely delegated to another server
 /// via `ForwardedRevisionService`
@@ -478,8 +480,8 @@ where
 /// The live branches are those of `entries.live`. A deleted branch is an unclaimed metadata entry
 /// whose record names no listed id, so a live branch is never also sent as deleted.
 ///
-/// A per-branch metadata failure is logged and that branch skipped; a failure the client must see,
-/// a store asking the caller to back off above all, ends the stream instead.
+/// A branch whose metadata record doesn't exist or is damaged is logged and left out
+/// ([`listed_record`]); a record that fails to read ends the stream with its status.
 ///
 /// Not an `async fn`, which would hold a second copy of its arguments.
 #[allow(clippy::manual_async_fn)]
@@ -543,7 +545,8 @@ fn send_branches<'a>(
 /// has been dropped.
 ///
 /// Each load runs as its own task, so loads keep making progress while the
-/// client is slow to read.
+/// client is slow to read. A load that fails ends the listing once the loads
+/// beside it have ended, and a dropped receiver ends it at once.
 ///
 /// Not an `async fn`, which would hold a second copy of its arguments.
 #[allow(clippy::manual_async_fn)]
@@ -559,7 +562,7 @@ where
     Fut: Future<Output = Result<Option<model_v1::Branch>, Status>> + Send + 'static,
 {
     async move {
-        // Dropped on any early return, which aborts the loads still running.
+        // Dropped where the receiver is gone, which aborts the loads still running.
         let mut loads = JoinSet::new();
         let mut items_done = false;
         loop {
@@ -586,9 +589,16 @@ where
                     continue;
                 }
             };
-            let record = finished.map_err(|_err| Status::internal("Branch load task failed"))?;
-            let Some(branch) = record? else {
-                continue;
+            let branch = match finished
+                .map_err(|_err| Status::internal("Branch load task failed"))
+                .flatten()
+            {
+                Ok(Some(branch)) => branch,
+                Ok(None) => continue,
+                Err(status) => {
+                    while loads.join_next().await.is_some() {}
+                    return Err(status);
+                }
             };
             let Ok(permit) = tx.reserve().await else {
                 debug!(emitted = *emitted, "BranchList receiver dropped");
@@ -603,7 +613,7 @@ where
 }
 
 /// Load the record of the live branch `branch_id`, whose metadata is stored at `metadata_hash`.
-/// Resolves to `None` when the branch is skipped.
+/// Resolves to `None` when the branch is left out.
 ///
 /// Not an `async fn`, which would hold a second copy of its arguments.
 #[allow(clippy::manual_async_fn)]
@@ -616,7 +626,7 @@ fn load_live_branch(
 ) -> impl Future<Output = Result<Option<model_v1::Branch>, Status>> {
     async move {
         let loaded = branch::load_metadata(repository, metadata_hash).await;
-        let Some(metadata) = loaded_metadata(loaded, metadata_hash)? else {
+        let Some(metadata) = listed_record(loaded, "branch", branch_id)? else {
             return Ok(None);
         };
         if !branch::metadata_creator_matches(creator_filter.as_deref(), &metadata) {
@@ -633,7 +643,7 @@ fn load_live_branch(
 }
 
 /// Load the record of the deleted branch whose metadata is stored at `metadata_hash`, with its
-/// latest revision from `entries`. Resolves to `None` when the entry is skipped.
+/// latest revision from `entries`. Resolves to `None` when the entry is left out.
 ///
 /// Not an `async fn`, which would hold a second copy of its arguments.
 #[allow(clippy::manual_async_fn)]
@@ -645,10 +655,11 @@ fn load_deleted_branch(
 ) -> impl Future<Output = Result<Option<model_v1::Branch>, Status>> {
     async move {
         let loaded = branch::load_metadata(repository.clone(), metadata_hash).await;
-        let Some(metadata) = loaded_metadata(loaded, metadata_hash)? else {
+        let Some(metadata) = listed_record(loaded, "branch metadata", metadata_hash)? else {
             return Ok(None);
         };
         let Ok(branch_id) = branch::id(&metadata) else {
+            warn!(metadata = %metadata_hash, "Leaving branch metadata without a branch id out of a listing");
             return Ok(None);
         };
         // A record that names a listed id is that live branch's, which the live pass sends.
@@ -665,21 +676,5 @@ fn load_deleted_branch(
             true,
             latest,
         )))
-    }
-}
-
-/// The metadata record a load of `metadata_hash` read, or `None` where it is unreadable. A store's
-/// request to back off fails instead, though the read layer reports a throttled immutable read as
-/// not found, so such a branch is skipped.
-fn loaded_metadata(
-    loaded: Result<Metadata, BranchError>,
-    metadata_hash: Hash,
-) -> Result<Option<Metadata>, Status> {
-    match loaded.filter_slow_down()? {
-        Ok(metadata) => Ok(Some(metadata)),
-        Err(err) => {
-            info!(metadata = %metadata_hash, ?err, "Skipping branch: metadata load failed");
-            Ok(None)
-        }
     }
 }

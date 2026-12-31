@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 use std::sync::Arc;
 
+use lore_base::error::is_damaged;
 use lore_base::runtime::LORE_CONTEXT;
 use lore_base::types::Address;
 use lore_base::types::CloneHeapAlloc;
@@ -599,7 +600,7 @@ async fn a_v0_inline_name_longer_than_its_record_is_refused() {
             block_v0.node[1].flags = NodeFlags::File.bits();
             block_v0.node[1].name_string[NODE_NAME_LIMIT] = length as u8;
             let converted = NodeBlock::convert_block_v0(repository.clone(), &state, block_v0).await;
-            refused.push(converted.is_err_and(|error| error.is_internal()));
+            refused.push(converted.is_err_and(|error| error.is_internal() && is_damaged(&error)));
         }
         assert_eq!(
             refused,

@@ -9,6 +9,8 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
+use lore_base::error::is_absent;
+use lore_base::error::is_damaged;
 use lore_base::types::Context;
 use lore_base::types::Hash;
 use lore_base::types::KeyType;
@@ -22,6 +24,7 @@ use crate::defragment::defragment_pipeline;
 use crate::defragment::defragment_pipeline_leaves;
 use crate::defragment::read_defragment;
 use crate::error::StorageError;
+use crate::errors::Damaged;
 use crate::errors::SlowDown;
 use crate::fragment_flags::FragmentFlags;
 use crate::hash;
@@ -40,7 +43,7 @@ use crate::types::Partition;
 /// Load a single raw fragment from store with retry backoff. How widely the store searches for it
 /// is the store's own business - see [`ImmutableStore::read_scope`]. The payload is returned as
 /// stored, with the content the store expanded where it checked the payload on receipt; nothing
-/// here hashes it. A store's answer that it does not hold the content ([`StoreError::is_absent`])
+/// here hashes it. A store's answer that it does not hold the content ([`is_absent`])
 /// is `AddressNotFound` at `address`.
 ///
 /// Not an `async fn`, which would hold a second copy of its arguments.
@@ -67,7 +70,7 @@ pub fn read_raw(
                 }) {
                 Ok(loaded) => return Ok(loaded),
                 Err(StoreError::SlowDown(_)) => {}
-                Err(err) if err.is_absent() => {
+                Err(err) if is_absent(&err) => {
                     return Err(StorageError::from(crate::errors::AddressNotFound::from(
                         address,
                     )));
@@ -239,7 +242,8 @@ enum LocalFailure {
     /// The store does not hold the address, the probe is off, or the key a resolve loads is
     /// unmapped or a tombstone.
     Missing,
-    /// The store failed to read the address, or the key a resolve loads.
+    /// The store failed to read the address, or the key a resolve loads, or the payload couldn't be
+    /// decoded for a reason other than its content, such as no memory for a decoder.
     Failed(StorageError),
     /// The held payload fails its size check or does not decompress, with that error.
     Corrupt(StorageError),
@@ -256,14 +260,14 @@ impl LocalFailure {
     /// The error a load answers for this failure with no remote in reach. A miss is
     /// `AddressNotFound` at `address`, and so are a failed read and a corrupt payload unless
     /// `strict` ([`ReadOptions::strict_local`]) asks for the read's error and an internal error
-    /// naming `address`. A payload this build cannot decode fails with its decode error, which a
-    /// miss would misreport.
+    /// naming `address`, which carries the payload's error as [`Damaged`]. A payload this build
+    /// cannot decode fails with its decode error, which a miss would misreport.
     fn error_without_remote(self, address: Address, strict: bool) -> StorageError {
         match self {
             Self::Fatal(err) | Self::DurableMigrated(err) => err,
             Self::Failed(err) if strict => err,
             Self::Corrupt(err) if strict => StorageError::internal_with_context(
-                err,
+                Damaged::caused_by(err),
                 &format!("loading what the local store holds for {}", address.hash),
             ),
             Self::Missing | Self::Failed(_) | Self::Corrupt(_) => {
@@ -277,7 +281,7 @@ impl LocalFailure {
 /// and decompress when `options.decompress` asks, taking the content the store expanded where it
 /// checked the payload. The payload is trusted as stored: nothing here hashes it. A payload the
 /// store answers `NotSupported` for is fatal, as a non-durable payload this build cannot decode is.
-/// A store's answer that it does not hold the address ([`StoreError::is_absent`]) is `Missing`, and
+/// A store's answer that it does not hold the address ([`is_absent`]) is `Missing`, and
 /// any other store failure is a failed read. A caller disables it via `options.local`: a
 /// remote-only handle, or a read that has probed already.
 ///
@@ -316,7 +320,11 @@ fn probe_local(
                     }
                     Err(err) => {
                         lore_base::lore_debug!("Fragment {} failed to load: {err}", address.hash);
-                        Err(LocalFailure::Corrupt(err))
+                        Err(if is_damaged(&err) {
+                            LocalFailure::Corrupt(err)
+                        } else {
+                            LocalFailure::Failed(err)
+                        })
                     }
                 }
             }
@@ -378,7 +386,7 @@ pub fn verify_receipt(
     let (fragment, content) = expand_payload(fragment, buffer)?;
     let content_hash = hash::hash_slice(content.as_ref());
     if content_hash != address.hash {
-        return Err(StorageError::internal(format!(
+        return Err(Damaged::internal(format!(
             "fragment hash mismatch, got {content_hash}"
         )));
     }
@@ -1011,11 +1019,11 @@ pub fn read(
 /// the store expanded it already; any other content is read as [`read`] reads it, into memory of
 /// its own, and copied in once. A payload that expands is read from the local store once. The root
 /// is loaded again ([`load_fragment`]) only for a miss, a failed read or a payload that does not
-/// expand, and that load probes the local store again for a held payload, for a failed read whose
-/// error `options.strict_local` asks for where the load has no remote in reach
-/// ([`remote_in_reach`]), or where a store of it may have landed since ([`stored_since`]). A
-/// payload the store answers `NotSupported` for fails the read, as it fails [`load_fragment`]. The
-/// zero hash names empty content and asks no store.
+/// expand, and that load probes the local store again for a held payload, or where a store of it
+/// may have landed since ([`stored_since`]). A failed read whose error `options.strict_local` asks
+/// for where the read has no remote in reach ([`strict_error_asked`]) fails the read, so a
+/// throttled one backs off once. A payload the store answers `NotSupported` for fails it too, as it
+/// fails [`load_fragment`]. The zero hash names empty content and asks no store.
 ///
 /// The contents of `slice` are unspecified when this fails.
 ///
@@ -1036,18 +1044,20 @@ pub fn read_into(
         }
         let landed = landed_before_probe(address, options);
         let (reprobe, expanded) = {
-            let (stored, strict_failure) = if options.local {
+            let stored = if options.local {
                 match read_raw(store.clone(), partition, address).await {
-                    Ok(loaded) => (Some(loaded), false),
-                    Err(err) if err.is_not_supported() => return Err(err),
-                    Err(err) => (
-                        None,
-                        !err.is_address_not_found()
-                            && strict_error_asked(remote_session.as_ref(), options),
-                    ),
+                    Ok(loaded) => Some(loaded),
+                    Err(err)
+                        if err.is_not_supported()
+                            || (!err.is_address_not_found()
+                                && strict_error_asked(remote_session.as_ref(), options)) =>
+                    {
+                        return Err(err);
+                    }
+                    Err(_) => None,
                 }
             } else {
-                (None, false)
+                None
             };
             if let Some(loaded) = &stored
                 && check_payload_sizes(&loaded.raw.0, loaded.raw.1.len()).is_ok()
@@ -1067,7 +1077,7 @@ pub fn read_into(
                 }
             }
             (
-                stored.is_some() || strict_failure,
+                stored.is_some(),
                 stored.and_then(|loaded| loaded.take(true).ok()),
             )
         };
@@ -1128,7 +1138,7 @@ fn fills_slice(slice: &mut [u8], len: usize) -> Result<bool, StorageError> {
     let capacity = slice.len();
     match len {
         0 => Ok(false),
-        len if len < capacity => Err(StorageError::internal(format!(
+        len if len < capacity => Err(Damaged::internal(format!(
             "unexpected size: slice {capacity} vs content {len}"
         ))),
         len => destination(slice, len).map(|_| true),
@@ -1183,7 +1193,7 @@ enum BufferPayload {
 /// describes, and probes the local store again through [`load_fragment`] only where one may have
 /// landed, fetching from the remote otherwise where one is in reach. A placement the store answers
 /// `SlowDown` is probed again through it as well, which retries, as is one that fails other than as
-/// a miss ([`StoreError::is_absent`]) where `options.strict_local` asks for its error and no remote
+/// a miss ([`is_absent`]) where `options.strict_local` asks for its error and no remote
 /// is in reach ([`remote_in_reach`]); one it answers `Oversized` or `NotSupported` fails the read,
 /// and one that fails for any other reason is a miss. That load is boxed, as only a miss or a
 /// failed placement takes it. A miss with no remote in reach is `AddressNotFound`, and a remote
@@ -1222,7 +1232,7 @@ fn content_payload_for_buffer(
                         address.hash
                     );
                     reprobe = err.is_slow_down()
-                        || (!err.is_absent()
+                        || (!is_absent(&err)
                             && strict_error_asked(remote_session.as_ref(), options));
                 }
             }
@@ -2791,7 +2801,7 @@ fn assembled(content: crate::CallerBuffer) -> Result<Bytes, StorageError> {
 /// so every range [`resolve_content_range`] answers for it lies within.
 fn cut_content(buffer: &Bytes, range: Range<usize>) -> Result<Bytes, StorageError> {
     if range.end > buffer.len() {
-        return Err(StorageError::internal(format!(
+        return Err(Damaged::internal(format!(
             "content range {range:?} reaches past the {} byte root",
             buffer.len()
         )));

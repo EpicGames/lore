@@ -31,8 +31,12 @@ use rand::random;
 use tonic::Request;
 
 use crate::notification::testing::MockNotificationSender;
+use crate::store::test_support::FAILED_READS;
 use crate::store::test_support::FailingLoadStore;
+use crate::store::test_support::seed_metadata;
+use crate::store::test_support::server_context;
 use crate::store::test_support::test_store_create;
+use crate::store::test_support::with_blob_fault;
 
 #[derive(Clone)]
 struct TestInstrumentProvider {}
@@ -478,6 +482,128 @@ async fn a_dropped_delete_settles_a_stopped_restore() {
                 .ok(),
             None,
             "the dropped delete settles the stopped restore"
+        );
+    }))
+    .await;
+}
+
+/// The answer to a delete of the live branch `branch` of `repository`, read through
+/// `immutable_store` and `mutable_store`. A notification fails the test.
+async fn delete_unnotified(
+    repository: RepositoryId,
+    branch: BranchId,
+    immutable_store: Arc<dyn lore_storage::ImmutableStore>,
+    mutable_store: Arc<dyn lore_storage::MutableStore>,
+) -> Result<(), tonic::Status> {
+    let mut request = Request::new(BranchDeleteRequest {
+        branch: branch.into(),
+    });
+    request.metadata_mut().insert_bin(
+        REPOSITORY_ID_KEY,
+        tonic::metadata::BinaryMetadataValue::from_bytes(repository.data()),
+    );
+    handler(
+        request,
+        &crate::util::test_support::allow_all_authorizer(),
+        immutable_store,
+        mutable_store,
+        Arc::new(MockNotificationSender::new()),
+        None,
+        &Arc::new(HookDispatcher::empty()),
+        &TestInstrumentProvider {},
+    )
+    .await
+    .map(drop)
+}
+
+/// A delete of a live branch whose metadata, or whose repository's, fails to read answers the
+/// failure rather than a deleted branch, and the branch stays live.
+///
+/// The clock is paused, so a throttled read's back-off passes at once.
+#[tokio::test(start_paused = true)]
+async fn a_delete_whose_metadata_read_fails_answers_the_failure_and_keeps_the_branch() {
+    for of_the_repository in [false, true] {
+        for (fault, code) in FAILED_READS {
+            let repository = random::<RepositoryId>();
+            let branch = BranchId::from(uuid::Uuid::now_v7());
+            let (immutable_store, mutable_store, execution) =
+                test_store_create().await.expect("Failed to create stores");
+
+            Box::pin(LORE_CONTEXT.scope(execution, async move {
+                let context = seed_metadata(
+                    immutable_store.clone(),
+                    mutable_store.clone(),
+                    repository,
+                    "the-repository",
+                )
+                .await;
+                create_test_branch(context.clone(), branch).await;
+                let blob = if of_the_repository {
+                    lore_revision::repository::metadata_hash(context.clone())
+                        .await
+                        .expect("the repository has metadata")
+                } else {
+                    branch::metadata_hash(context.clone(), branch)
+                        .await
+                        .expect("the branch has metadata")
+                };
+                let faulty = with_blob_fault(&immutable_store, repository, blob, fault).await;
+
+                let deleted = delete_unnotified(repository, branch, faulty, mutable_store).await;
+
+                assert_eq!(
+                    deleted.map_err(|status| status.code()),
+                    Err(code),
+                    "of the repository {of_the_repository}, {fault:?}"
+                );
+                assert_eq!(
+                    branch::load_name_to_id_local(context, "test-name")
+                        .await
+                        .ok(),
+                    Some(branch),
+                    "of the repository {of_the_repository}, {fault:?}"
+                );
+            }))
+            .await;
+        }
+    }
+}
+
+/// A delete of a live branch whose metadata key fails to load answers the failure, and the branch
+/// stays live.
+#[tokio::test]
+async fn a_delete_whose_metadata_key_fails_to_load_answers_the_failure() {
+    let repository = random::<RepositoryId>();
+    let branch = BranchId::from(uuid::Uuid::now_v7());
+    let (immutable_store, mutable_store, execution) =
+        test_store_create().await.expect("Failed to create stores");
+
+    Box::pin(LORE_CONTEXT.scope(execution, async move {
+        let context = server_context(immutable_store.clone(), mutable_store.clone(), repository);
+        create_test_branch(context.clone(), branch).await;
+        let (key, _) = branch::mutable_key(
+            lore_revision::repository::SALT_LORE,
+            branch::METADATA,
+            repository,
+            branch,
+        );
+        let failing = FailingLoadStore::for_key(
+            mutable_store,
+            key,
+            lore_storage::StoreError::internal("a load the test fails"),
+        );
+
+        let deleted = delete_unnotified(repository, branch, immutable_store, failing).await;
+
+        assert_eq!(
+            deleted.map_err(|status| status.code()),
+            Err(tonic::Code::Internal)
+        );
+        assert_eq!(
+            branch::load_name_to_id_local(context, "test-name")
+                .await
+                .ok(),
+            Some(branch)
         );
     }))
     .await;

@@ -8,9 +8,14 @@ use bytes::Bytes;
 #[cfg(debug_assertions)]
 use futures::FutureExt;
 use lore_base::error::Cancelled;
+use lore_base::error::Damaged;
 use lore_base::error::Disconnected;
 use lore_base::error::Maintenance;
 use lore_base::error::NotConnected;
+use lore_base::error::NotSupported;
+use lore_base::error::Oversized;
+use lore_base::error::is_absent;
+use lore_base::error::is_damaged;
 use lore_base::types::Address;
 use lore_base::types::Context;
 use lore_base::types::Hash;
@@ -34,6 +39,7 @@ use lore_revision::state::state_data_read_failure;
 use lore_revision::util::path::RelativePath;
 use lore_revision::util::path::RelativePathBuf;
 use lore_storage::hash;
+use lore_storage::test_util::ReadFault;
 use zerocopy::FromZeros;
 
 mod apply;
@@ -982,9 +988,9 @@ async fn a_node_block_read_the_store_fails_fails_with_the_stores_answer() {
 }
 
 /// A node block read the store fails as internal, through reads that report a failed local read,
-/// fails with the store's error, however many times the read asks the store, asking it twice in
-/// the current format and twice in the smaller one where no store may have landed meanwhile, and a
-/// read made once the store answers reads the block.
+/// fails with the store's error, asking it once in the current format and once in the smaller one
+/// where no store may have landed meanwhile, and a read made once the store answers reads the
+/// block.
 #[tokio::test]
 async fn a_node_block_read_the_store_fails_as_internal_fails_with_the_stores_error() {
     let backing = null_repository().await;
@@ -1011,8 +1017,8 @@ async fn a_node_block_read_the_store_fails_as_internal_fails_with_the_stores_err
     assert!(failed.is_internal(), "the store's error: {failed}");
     if let Some(gets) = gets {
         assert_eq!(
-            gets, 4,
-            "the strict read probes the store twice in the current format, then twice in the smaller"
+            gets, 2,
+            "the strict read asks the store once in the current format, then once in the smaller"
         );
     }
     store.answer(address.hash);
@@ -1048,9 +1054,9 @@ async fn a_name_table_collection_takes_a_v2_blocks_name_table() {
 }
 
 /// A collection of the name tables of node blocks whose block read the store fails, through reads
-/// that report a failed local read, fails with the store's error, however many times the read asks
-/// the store, probing it twice and reading no older format where no store may have landed
-/// meanwhile, and a collection made once the store answers reads the block.
+/// that report a failed local read, fails with the store's error, asking the store once and reading
+/// no older format where no store may have landed meanwhile, and a collection made once the store
+/// answers reads the block.
 #[tokio::test]
 async fn a_name_table_collection_the_store_fails_fails_with_the_stores_error() {
     LORE_CONTEXT
@@ -1078,8 +1084,8 @@ async fn a_name_table_collection_the_store_fails_fails_with_the_stores_error() {
             assert!(failed.is_disconnected(), "the store's error: {failed}");
             if let Some(gets) = gets {
                 assert_eq!(
-                    gets, 2,
-                    "the strict read probes the store twice, then gives up"
+                    gets, 1,
+                    "the strict read asks the store once, then gives up"
                 );
             }
             store.answer(address.hash);
@@ -6219,4 +6225,79 @@ fn a_state_data_read_failure_keeps_cancel_and_remote_availability() {
         let failure = state_data_read_failure(read);
         assert_eq!(failure.ffi_code(), code, "{failure:?}");
     }
+}
+
+/// Content under a revision's address that was read and can't be used as its state is told from a
+/// read that failed.
+#[test]
+fn a_state_data_read_failure_tells_damaged_content_from_a_failed_read() {
+    for (read, damaged) in [
+        (ImmutableError::internal("a read that failed"), false),
+        (Damaged::internal("a header with the wrong magic"), true),
+        (
+            ImmutableError::from(Oversized {
+                context: String::new(),
+            }),
+            true,
+        ),
+        (
+            ImmutableError::from(NotSupported {
+                operation: String::new(),
+            }),
+            true,
+        ),
+    ] {
+        let failure = state_data_read_failure(read);
+        assert!(failure.is_internal(), "{failure:?}");
+        assert_eq!(is_damaged(&failure), damaged, "{failure:?}");
+    }
+}
+
+/// A name table the store lacks, holds damaged, fails to read or is too overloaded to read fails
+/// its load as such, so that what needs the names can tell which.
+///
+/// The clock is paused, so a throttled read's back-off passes at once.
+#[tokio::test(start_paused = true)]
+async fn a_name_table_load_keeps_what_its_read_answered() {
+    let (immutable, mutable, execution) = test_store_create().await.expect("creating the stores");
+    Box::pin(LORE_CONTEXT.scope(execution, async move {
+        let context = |immutable| {
+            Arc::new(RepositoryContext::new_server_context(
+                immutable,
+                mutable.clone(),
+                RepositoryId::default(),
+                allow_all_repositories(),
+            ))
+        };
+        let empty_table = lore_revision::immutable::write(
+            context(immutable.clone()),
+            Context::default(),
+            bytes::Bytes::from(vec![0; 104]),
+            lore_storage::WriteOptions::default(),
+        )
+        .await
+        .expect("writing the name table");
+        for fault in [
+            ReadFault::Absent,
+            ReadFault::Failed,
+            ReadFault::Throttled,
+            ReadFault::Damaged,
+        ] {
+            let faulty = fault
+                .apply(immutable.clone(), RepositoryId::default(), empty_table)
+                .await;
+            let Err(failure) = NameTable::deserialize(context(faulty), empty_table.hash).await
+            else {
+                panic!("{fault:?}: the table loaded");
+            };
+            let told = match fault {
+                ReadFault::Absent => is_absent(&failure),
+                ReadFault::Throttled => failure.is_slow_down(),
+                ReadFault::Damaged => is_damaged(&failure),
+                ReadFault::Failed => failure.is_internal() && !is_damaged(&failure),
+            };
+            assert!(told, "{fault:?}: {failure:?}");
+        }
+    }))
+    .await;
 }

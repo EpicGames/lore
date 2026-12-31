@@ -9,6 +9,7 @@ use bytes::Bytes;
 use lore_aws::store::immutable_store::*;
 use lore_aws::store::object_metadata::PAYLOAD_FLAGS;
 use lore_aws::store::object_metadata::from_object_metadata;
+use lore_base::error::is_damaged;
 use lore_base::runtime::LORE_CONTEXT;
 use lore_base::types::Address;
 use lore_base::types::Context;
@@ -522,11 +523,12 @@ async fn get_refuses_an_object_with_no_metadata_when_no_legacy_table_is_configur
     let partition: Partition = random();
     preexisting_object(&fake, partition, address);
 
-    store(&fake)
+    let refused = store(&fake)
         .await
         .get(partition, address)
         .await
         .expect_err("without a legacy table configured there is nothing to fall back to");
+    assert!(is_damaged(&refused), "{refused:?}");
 }
 
 /// Metadata that is present but unreadable means a damaged object. Describing it from a
@@ -546,11 +548,79 @@ async fn get_does_not_fall_back_for_an_object_with_damaged_metadata() {
     fake.set_fragment_metadata_row(address.hash, fragment);
     fake.add_association(partition, address);
 
-    migrated_store(&fake)
-        .await
+    let store = migrated_store(&fake).await;
+    let read = store
+        .clone()
         .get(partition, address)
         .await
         .expect_err("a damaged object must not be described by a legacy row");
+    let described = store
+        .get_metadata(partition, address)
+        .await
+        .expect_err("a damaged object must not be described by a legacy row");
+    assert!(is_damaged(&read), "{read:?}");
+    assert!(is_damaged(&described), "{described:?}");
+}
+
+/// An object that holds fewer bytes than its fragment says is damaged, as is one without metadata
+/// that no legacy row describes, or that a row which doesn't decode does.
+#[tokio::test]
+async fn get_reports_an_object_that_was_read_and_cannot_be_used_as_damaged() {
+    let (fragment, payload) = representation(FragmentFlags::PayloadCompressedZstd, 64, 256);
+    let short = |fake: &Fake, hash| {
+        fake.put_object_with_fragment_metadata(hash, &payload[1..], fragment);
+    };
+    let undescribed = |fake: &Fake, hash| fake.put_object_without_metadata(hash, &payload);
+    let badly_described = |fake: &Fake, hash| {
+        fake.put_object_without_metadata(hash, &payload);
+        fake.set_damaged_metadata_row(hash, fragment);
+    };
+    type Put<'a> = &'a dyn Fn(&Fake, Hash);
+    let objects: [(&str, Put<'_>); 3] = [
+        ("short", &short),
+        ("undescribed", &undescribed),
+        ("badly described", &badly_described),
+    ];
+    for (object, put) in objects {
+        let fake = Fake::default();
+        let address = Address {
+            hash: random(),
+            context: random(),
+        };
+        let partition: Partition = random();
+        put(&fake, address.hash);
+        fake.add_association(partition, address);
+
+        let refused = migrated_store(&fake)
+            .await
+            .get(partition, address)
+            .await
+            .expect_err(object);
+
+        assert!(is_damaged(&refused), "{object}: {refused:?}");
+    }
+}
+
+/// Content whose state row was read and doesn't decode is damaged, not content the store doesn't
+/// hold.
+#[tokio::test]
+async fn a_state_row_that_does_not_decode_is_damaged() {
+    let fake = Fake::default();
+    let address = Address {
+        hash: random(),
+        context: random(),
+    };
+    let partition: Partition = random();
+    preexisting_object(&fake, partition, address);
+    fake.set_damaged_state(address.hash);
+
+    let described = store(&fake)
+        .await
+        .get_metadata(partition, address)
+        .await
+        .expect_err("the state row doesn't decode");
+
+    assert!(is_damaged(&described), "{described:?}");
 }
 
 mod separate_metadata_table {

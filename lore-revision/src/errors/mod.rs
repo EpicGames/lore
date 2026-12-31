@@ -16,6 +16,7 @@ pub(crate) use lore_base::error::BranchAlreadyExists;
 pub(crate) use lore_base::error::BranchNotFound;
 pub(crate) use lore_base::error::Cancelled;
 pub(crate) use lore_base::error::Conflict;
+pub(crate) use lore_base::error::Damaged;
 pub(crate) use lore_base::error::DeleteCurrent;
 pub(crate) use lore_base::error::DeleteDefault;
 pub(crate) use lore_base::error::DeleteProtected;
@@ -64,6 +65,8 @@ pub(crate) use lore_base::error::Unavailable;
 pub(crate) use lore_base::error::WouldBlock;
 pub(crate) use lore_base::error::WriteRequired;
 pub(crate) use lore_base::error::forward_refusal_or;
+pub(crate) use lore_base::error::is_absent;
+pub(crate) use lore_base::error::is_damaged;
 pub(crate) use lore_base::error::is_refusal;
 
 #[error_set]

@@ -19,6 +19,7 @@ use serde::Deserialize;
 
 use crate::Fragment;
 use crate::FragmentFlags;
+use crate::errors::Damaged;
 use crate::errors::InefficientCompression;
 use crate::errors::NotSupported;
 
@@ -658,6 +659,10 @@ fn zstd_decompress_ctx_queue() -> &'static crossbeam_queue::ArrayQueue<ZstdDCtx>
 
 #[lore_macro::test_pub]
 fn zstd_decompress_ctx() -> ZstdDCtx {
+    #[cfg(feature = "test-util")]
+    if crate::test_util::take_decoder_failure() {
+        return ZstdDCtx::none();
+    }
     let queue = zstd_decompress_ctx_queue();
     if let Some(ctx) = queue.pop() {
         return ctx;
@@ -713,7 +718,7 @@ fn decompress_into(
         || compressed.len() < fragment.size_payload as usize
         || decompressed.capacity() < fragment.size_content as usize
     {
-        return Err(FragmentError::internal("fragment has invalid sizes"));
+        return Err(Damaged::internal("fragment has invalid sizes"));
     }
     if (fragment.flags & FragmentFlags::PayloadCompressedLZ4) != 0 {
         lore_base::lore_trace!(
@@ -733,7 +738,7 @@ fn decompress_into(
         };
         if decompressed_size != fragment.size_content as i32 {
             lore_base::lore_debug!("LZ4 decompress failed: {}", decompressed_size);
-            return Err(FragmentError::internal("invalid compressed data"));
+            return Err(Damaged::internal("invalid compressed data"));
         }
     } else if (fragment.flags & FragmentFlags::PayloadCompressedOodle2) != 0 {
         #[cfg(feature = "oodle")]
@@ -774,7 +779,7 @@ fn decompress_into(
 
             if decompressed_size != fragment.size_content as isize {
                 lore_base::lore_debug!("Oodle decompress failed: {}", decompressed_size);
-                return Err(FragmentError::internal("invalid compressed data"));
+                return Err(Damaged::internal("invalid compressed data"));
             }
         }
         #[cfg(not(feature = "oodle"))]
@@ -812,7 +817,7 @@ fn decompress_into(
             || decompressed_size != fragment.size_content as usize
         {
             lore_base::lore_debug!("Zstd decompress failed: {}", decompressed_size);
-            return Err(FragmentError::internal("invalid compressed data"));
+            return Err(Damaged::internal("invalid compressed data"));
         }
     } else {
         return Err(FragmentError::from(NotSupported {
@@ -846,7 +851,7 @@ pub fn decompress_into_slice(
         || decompressed.len() < fragment.size_content as usize
         || compressed.len() < fragment.size_payload as usize
     {
-        return Err(FragmentError::internal("fragment has invalid sizes"));
+        return Err(Damaged::internal("fragment has invalid sizes"));
     }
     if (fragment.flags & FragmentFlags::PayloadCompressedLZ4) != 0 {
         lore_base::lore_trace!(
@@ -865,7 +870,7 @@ pub fn decompress_into_slice(
         };
         if decompressed_size != fragment.size_content as i32 {
             lore_base::lore_debug!("LZ4 decompress failed: {}", decompressed_size);
-            return Err(FragmentError::internal("invalid compressed data"));
+            return Err(Damaged::internal("invalid compressed data"));
         }
     } else if (fragment.flags & FragmentFlags::PayloadCompressedOodle2) != 0 {
         #[cfg(feature = "oodle")]
@@ -906,7 +911,7 @@ pub fn decompress_into_slice(
 
             if decompressed_size != fragment.size_content as isize {
                 lore_base::lore_debug!("Oodle decompress failed: {}", decompressed_size);
-                return Err(FragmentError::internal("invalid compressed data"));
+                return Err(Damaged::internal("invalid compressed data"));
             }
         }
         #[cfg(not(feature = "oodle"))]
@@ -944,7 +949,7 @@ pub fn decompress_into_slice(
             || decompressed_size != fragment.size_content as usize
         {
             lore_base::lore_debug!("Zstd decompress failed: {}", decompressed_size);
-            return Err(FragmentError::internal("invalid compressed data"));
+            return Err(Damaged::internal("invalid compressed data"));
         }
     } else {
         return Err(FragmentError::from(NotSupported {

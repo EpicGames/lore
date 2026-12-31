@@ -13,11 +13,19 @@ use lore_revision::repository::RepositoryContext;
 use lore_revision::state::allow_all_repositories;
 use lore_server::grpc::get_write_token;
 use lore_server::grpc::handlers::branch_list::*;
+use lore_storage::test_util::ReadFault;
 use lore_transport::grpc::REPOSITORY_ID_KEY;
 use rand::random;
+use tokio_stream::StreamExt;
 use tonic::Request;
 
+use crate::log_capture::CapturedLogs;
+use crate::store::test_support::check_a_failure_waits_for_the_reads_beside_it;
+use crate::store::test_support::damaged_records_logged;
+use crate::store::test_support::server_context;
 use crate::store::test_support::test_store_create;
+use crate::store::test_support::with_blob_fault;
+use crate::util::test_support::create_test_branch;
 
 #[tokio::test]
 async fn test_handle() {
@@ -341,4 +349,197 @@ async fn a_listing_that_gives_up_ends_the_call() {
             );
         })
         .await;
+}
+
+/// A branch whose latest revision fails to read fails the listing rather than be left out of it.
+#[tokio::test]
+async fn a_listing_whose_latest_read_fails_fails() {
+    let repository = lore_revision::lore::RepositoryId::from(random::<Context>());
+    let (immutable_store, mutable_store, execution) =
+        test_store_create().await.expect("Failed to create stores");
+    Box::pin(LORE_CONTEXT.scope(execution, async move {
+        let context = server_context(immutable_store.clone(), mutable_store.clone(), repository);
+        let feature = Context::from(uuid::Uuid::now_v7());
+        create_test_branch(context, feature).await;
+        let (latest, _) = branch::mutable_key(
+            lore_revision::repository::SALT_LORE,
+            branch::LATEST,
+            repository,
+            feature,
+        );
+        let failing = crate::store::test_support::FailingLoadStore::for_key(
+            mutable_store,
+            latest,
+            lore_storage::StoreError::internal("a load the test fails"),
+        );
+        let mut request = Request::new(BranchListRequest {});
+        request.metadata_mut().insert_bin(
+            REPOSITORY_ID_KEY,
+            tonic::metadata::BinaryMetadataValue::from_bytes(repository.data()),
+        );
+
+        let listed = handler(request, immutable_store, failing).await;
+
+        assert_eq!(
+            listed.map(drop).map_err(|status| status.code()),
+            Err(tonic::Code::Internal)
+        );
+    }))
+    .await;
+}
+
+/// What a listing of the default branch `main` and of `feature` answers, where one record reads as
+/// `fault` says: the metadata of `feature`, or of the repository where `of_the_repository`. The
+/// branches' names, sorted, or the code of the failure.
+async fn listed_with_fault(
+    fault: ReadFault,
+    of_the_repository: bool,
+) -> Result<Vec<String>, tonic::Code> {
+    let repository = lore_revision::lore::RepositoryId::from(random::<Context>());
+    let (immutable_store, mutable_store, execution) =
+        test_store_create().await.expect("Failed to create stores");
+    Box::pin(LORE_CONTEXT.scope(execution, async move {
+        let context = server_context(immutable_store.clone(), mutable_store.clone(), repository);
+        let write_token = get_write_token();
+        let create = |name: &'static str| {
+            branch::create(
+                context.clone(),
+                &write_token,
+                Context::from(uuid::Uuid::now_v7()),
+                name,
+                branch::default_category(),
+                "creator",
+                1,
+                vec![],
+                false,
+                false,
+            )
+        };
+        let main = create(branch::DEFAULT_DEFAULT_NAME)
+            .await
+            .expect("Could not create main branch");
+        let feature = create("feature")
+            .await
+            .expect("Could not create another branch");
+        let repository_metadata = lore_revision::repository::metadata_store(
+            context.clone(),
+            lore_revision::repository::RepositoryMetadata {
+                default_branch: main,
+                default_branch_name: branch::DEFAULT_DEFAULT_NAME.to_string(),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("Failed to store repository metadata");
+        lore_revision::repository::metadata_store_hash(context.clone(), repository_metadata)
+            .await
+            .expect("Failed to store repository metadata hash");
+        let blob = if of_the_repository {
+            repository_metadata
+        } else {
+            branch::metadata_hash(context, feature)
+                .await
+                .expect("the branch has metadata")
+        };
+        let faulty = with_blob_fault(&immutable_store, repository, blob, fault).await;
+
+        let mut request = Request::new(BranchListRequest {});
+        request.metadata_mut().insert_bin(
+            REPOSITORY_ID_KEY,
+            tonic::metadata::BinaryMetadataValue::from_bytes(repository.data()),
+        );
+        let response = handler(request, faulty, mutable_store)
+            .await
+            .map_err(|status| status.code())?;
+        let mut names: Vec<_> = response
+            .into_inner()
+            .branches
+            .into_iter()
+            .map(|branch| branch.name)
+            .collect();
+        names.sort();
+        Ok(names)
+    }))
+    .await
+}
+
+/// A listing for which the store fails to read a branch's metadata, or the repository's, which
+/// tells whether the default branch is listed, fails rather than answers without a branch.
+///
+/// The clock is paused, so a throttled read's back-off passes at once.
+#[tokio::test(start_paused = true)]
+async fn a_listing_whose_metadata_read_fails_fails() {
+    for of_the_repository in [false, true] {
+        for (fault, code) in [
+            (ReadFault::Failed, tonic::Code::Internal),
+            (ReadFault::Throttled, tonic::Code::ResourceExhausted),
+        ] {
+            assert_eq!(
+                listed_with_fault(fault, of_the_repository).await,
+                Err(code),
+                "of the repository {of_the_repository}, {fault:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_listing_waits_for_the_reads_it_started() {
+    let repository = lore_revision::lore::RepositoryId::from(random::<Context>());
+    let (immutable_store, mutable_store, execution) =
+        test_store_create().await.expect("Failed to create stores");
+    Box::pin(LORE_CONTEXT.scope(execution, async move {
+        let context = server_context(immutable_store.clone(), mutable_store.clone(), repository);
+        create_test_branch(context.clone(), Context::from(uuid::Uuid::now_v7())).await;
+        let mut keys = vec![];
+        let mut branches = branch::list(context).await.expect("the branches list");
+        while let Some(branch) = branches.next().await {
+            let branch = branch.expect("the listing gives every branch");
+            keys.push(
+                branch::mutable_key(
+                    lore_revision::repository::SALT_LORE,
+                    branch::METADATA,
+                    repository,
+                    branch,
+                )
+                .0,
+            );
+        }
+        let mut request = Request::new(BranchListRequest {});
+        request.metadata_mut().insert_bin(
+            REPOSITORY_ID_KEY,
+            tonic::metadata::BinaryMetadataValue::from_bytes(repository.data()),
+        );
+        check_a_failure_waits_for_the_reads_beside_it(mutable_store, keys[0], keys[1], |store| {
+            handler(request, immutable_store, store)
+        })
+        .await;
+    }))
+    .await;
+}
+
+/// A branch whose metadata is damaged is left out of the listing with a warning, and one whose
+/// metadata the store doesn't hold without one, beside every other branch. Damaged or absent
+/// repository metadata leaves no branch out.
+#[tokio::test]
+async fn a_damaged_or_absent_record_leaves_only_its_branch_out() {
+    let main = branch::DEFAULT_DEFAULT_NAME.to_string();
+    for (fault, warnings) in [(ReadFault::Damaged, 1), (ReadFault::Absent, 0)] {
+        for (of_the_repository, expected) in [
+            (false, vec![main.clone()]),
+            (true, vec!["feature".to_string(), main.clone()]),
+        ] {
+            let (logs, _guard) = CapturedLogs::start();
+            assert_eq!(
+                listed_with_fault(fault, of_the_repository).await,
+                Ok(expected),
+                "of the repository {of_the_repository}, {fault:?}"
+            );
+            assert_eq!(
+                damaged_records_logged(&logs),
+                warnings,
+                "of the repository {of_the_repository}, {fault:?}"
+            );
+        }
+    }
 }

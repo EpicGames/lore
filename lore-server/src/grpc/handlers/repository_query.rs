@@ -120,11 +120,13 @@ pub async fn repository_query_id(
     let metadata_hash = repository::metadata_hash(repository.clone())
         .await
         .forward_with::<RepositoryError, _>(|| {
-            format!("Repository {id} metadata hash not found")
+            format!("reading the metadata pointer of repository {id}")
         })?;
     let metadata = repository::metadata(repository.clone(), metadata_hash)
         .await
-        .forward_with::<RepositoryError, _>(|| format!("Repository {id} metadata not found"))?;
+        .forward_with::<RepositoryError, _>(|| {
+            format!("reading the metadata of repository {id}")
+        })?;
 
     check_name_binds_id(repository.clone(), &metadata.name, id).await?;
 
@@ -158,7 +160,9 @@ pub async fn repository_query_name(
     let metadata_hash = metadata_hash_or_remove_name(repository.clone(), name, id).await?;
     let metadata = repository::metadata(repository.clone(), metadata_hash)
         .await
-        .forward_with::<RepositoryError, _>(|| format!("Repository {name} metadata not found"))?;
+        .forward_with::<RepositoryError, _>(|| {
+            format!("reading the metadata of repository {name}")
+        })?;
 
     // Verify the metadata name matches the queried name — if not, the name -> ID mapping is stale
     if metadata.name != name {
@@ -243,8 +247,9 @@ pub(crate) async fn metadata_hash_or_remove_name(
         );
         remove_stale_name(repository, name, id).await;
     }
-    result
-        .forward_with::<RepositoryError, _>(|| format!("Repository {name} metadata hash not found"))
+    result.forward_with::<RepositoryError, _>(|| {
+        format!("reading the metadata pointer of repository {name}")
+    })
 }
 
 /// Removes the mapping of `name` while it maps to `id`. A mapping to another ID, or none, is kept. A

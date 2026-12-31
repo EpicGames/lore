@@ -10,12 +10,12 @@ use std::sync::Arc;
 use bitflags::bitflags;
 use bytes::BytesMut;
 use lore_base::types::FRAGMENT_SIZE_THRESHOLD;
-use lore_error_set::prelude::*;
 use zerocopy::FromBytes;
 use zerocopy::Immutable;
 use zerocopy::IntoBytes;
 
 use crate::immutable;
+use crate::immutable::ImmutableError;
 use crate::immutable::ReadFromImmutable;
 use crate::immutable::read_options_from_repository;
 use crate::lore::Address;
@@ -29,9 +29,6 @@ use crate::repository::RepositoryContext;
 const PRIME_TABLE: [usize; 8] = [
     3943, 33211, 210127, 548579, 1378673, 3222269, 8181421, 26196523,
 ];
-
-#[error_set]
-pub enum NameTableError {}
 
 bitflags! {
     #[repr(transparent)]
@@ -151,14 +148,13 @@ impl NameTable {
     pub async fn deserialize(
         repository: Arc<RepositoryContext>,
         hash: Hash,
-    ) -> Result<NameTable, NameTableError> {
+    ) -> Result<NameTable, ImmutableError> {
         let state = Box::pin(NameTableState::read_from_immutable(
             repository.clone(),
             Address::zero_context_hash(hash),
             read_options_from_repository(&repository).with_priority(),
         ))
-        .await
-        .forward_any::<NameTableError>("deserializing name table")?;
+        .await?;
 
         // For now bound the size of the name table, since it is deprecated and not in active use
         let mut entry_buffer = BytesMut::from(
@@ -170,8 +166,7 @@ impl NameTable {
                     .with_cache()
                     .with_priority(),
             )
-            .await
-            .forward_any::<NameTableError>("reading name table entry buffer")?,
+            .await?,
         );
 
         // Align entry buffer count to a prime
@@ -193,8 +188,7 @@ impl NameTable {
                     .with_cache()
                     .with_priority(),
             )
-            .await
-            .forward_any::<NameTableError>("reading name table data buffer")?,
+            .await?,
         );
 
         Ok(NameTable {

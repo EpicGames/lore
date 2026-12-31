@@ -257,3 +257,18 @@ pub async fn stores_holding(
     }
     (immutable, mutable)
 }
+
+/// A catalog that lists the same repositories to every caller.
+pub struct FixedCatalog(pub Vec<RepositoryId>);
+
+#[async_trait::async_trait]
+impl lore_server::authnz::repository_catalog::RepositoryCatalog for FixedCatalog {
+    async fn list_repositories(
+        &self,
+        _token: Option<&lore_server::authnz::repository_authorizer::VerifiedToken<'_>>,
+        _page_size: Option<u32>,
+        _page_token: Option<&str>,
+    ) -> Result<(Vec<RepositoryId>, Option<String>), tonic::Status> {
+        Ok((self.0.clone(), None))
+    }
+}

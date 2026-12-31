@@ -455,10 +455,11 @@ mod revision_by_number_local {
                 let (stores, counting) = counted_client_stores().await;
                 let start = write_line(&stores.writer, Hash::default(), 1, 1).await[0];
                 let strict_reader = stores.strict_reader();
+                let probing_reader = stores.probing_reader();
                 counting.fail_reads();
 
                 let strict = revision_by_number_local(&strict_reader, start, 1).await;
-                let lenient = revision_by_number_local(&stores.writer, start, 1).await;
+                let lenient = revision_by_number_local(&probing_reader, start, 1).await;
 
                 let error = strict.expect_err("a strict-local context fails a failed read");
                 assert!(caused_by::<Disconnected>(&error), "{error:?}");

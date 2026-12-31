@@ -15,6 +15,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use bytes::BytesMut;
 use lore_base::error::AddressNotFound;
+use lore_base::error::Damaged;
 use lore_base::error::SlowDown;
 use lore_base::types::Address;
 use lore_base::types::Context;
@@ -1696,13 +1697,13 @@ impl AwsImmutableStore {
                         %hash,
                         "Stored object carries no fragment metadata and no legacy row describes it"
                     );
-                    StoreError::internal("S3 object carries no fragment metadata")
+                    Damaged::internal::<StoreError>("S3 object carries no fragment metadata")
                 })?
             }
             Err(e) => {
                 warn!(%hash, "Stored object carries unusable fragment metadata: {e}");
                 return Err(StoreError::internal_with_context(
-                    e,
+                    Damaged::caused_by(e),
                     "S3 object fragment metadata unusable",
                 ));
             }
@@ -1741,8 +1742,11 @@ impl AwsImmutableStore {
         };
 
         let entry: FragmentStateEntry = from_item(av_map).map_err(|e| {
-            warn!("Failed to deserialize fragment state: {e:?}");
-            StoreError::from(AddressNotFound::from(Address::zero_context_hash(hash)))
+            warn!(%hash, "Failed to deserialize fragment state row: {e:?}");
+            StoreError::internal_with_context(
+                Damaged::caused_by(e),
+                "Fragment state row is unreadable",
+            )
         })?;
 
         Ok(Some(entry.state()))
@@ -1768,9 +1772,7 @@ impl AwsImmutableStore {
                 "Stored object carries no fragment metadata and no fragment metadata table is \
                  configured; treating it as damaged"
             );
-            return Err(StoreError::internal(
-                "S3 object carries no fragment metadata",
-            ));
+            return Err(Damaged::internal("S3 object carries no fragment metadata"));
         };
 
         let item = to_item(FragmentStateEntry::key(hash)).map_err(|e| {
@@ -1791,7 +1793,10 @@ impl AwsImmutableStore {
             .transpose()
             .map_err(|e| {
                 warn!(%hash, "Failed to deserialize fragment metadata row: {e:?}");
-                StoreError::internal_with_context(e, "Fragment metadata row is unreadable")
+                StoreError::internal_with_context(
+                    Damaged::caused_by(e),
+                    "Fragment metadata row is unreadable",
+                )
             })?;
 
         Ok(entry.and_then(|entry| entry.fragment))
@@ -1892,7 +1897,7 @@ impl AwsImmutableStore {
                 "Wrong number of bytes read from payload, expected {payload_size} but got {buffer_size}, from a total of {} bytes read",
                 s3_contents.read
             );
-            Err(StoreError::internal(format!(
+            Err(Damaged::internal(format!(
                 "Failed to load from immutable store, size mismatch (load {buffer_size}, expected {payload_size}) for get {hash}"
             )))
         }
@@ -1916,13 +1921,13 @@ impl AwsImmutableStore {
                         %hash,
                         "Stored object carries no fragment metadata and no legacy row describes it"
                     );
-                    StoreError::internal("S3 object carries no fragment metadata")
+                    Damaged::internal::<StoreError>("S3 object carries no fragment metadata")
                 })?
             }
             Err(e) => {
                 warn!(%hash, "Stored object carries unusable fragment metadata: {e}");
                 return Err(StoreError::internal_with_context(
-                    e,
+                    Damaged::caused_by(e),
                     "S3 object fragment metadata unusable",
                 ));
             }

@@ -1940,10 +1940,11 @@ fn first_missing_fragment(batch: &[Address], answers: &[StoreMatchResult]) -> Op
 /// The state of the second parent `state` names, or `None` when it names none.
 ///
 /// Only a merge revision names one, and both the revision number the merge takes and the
-/// fragments it is verified against come from that parent. A parent the store cannot
-/// answer for is reported as `FAILED_PRECONDITION` naming its address, as a missing
-/// fragment is. The address is the one the load asked for, since a state the store cannot
-/// answer for is reported as a plain absence carrying no address of its own.
+/// fragments it is verified against come from that parent. A parent the store doesn't
+/// hold is reported as `FAILED_PRECONDITION` naming its address, as a missing fragment
+/// is. The address is the one the load asked for, since a state the store doesn't hold is
+/// reported as a plain absence carrying no address of its own. A read that fails answers
+/// `RESOURCE_EXHAUSTED` where the store is overloaded and `INTERNAL` otherwise.
 async fn load_other_parent_state(
     repository: Arc<RepositoryContext>,
     state: &State,
@@ -1999,6 +2000,7 @@ async fn collect_new_addresses(
             .instrument(span!(Level::DEBUG, "collect_new_addresses"))
             .await
             .filter_cancelled()?
+            .filter_slow_down()?
             .warn_map_err(|err| {
                 if let Some(converted_error) = err.as_address_not_found() {
                     return address_not_found_status(
@@ -2083,8 +2085,10 @@ async fn collect_new_addresses(
 /// the tip of the line it merged.
 ///
 /// A missing fragment is reported as `FAILED_PRECONDITION` naming the address,
-/// whether the walk cannot read it or the store answers that it is absent.
-/// `NOT_FOUND` is left to name an absent branch, which a caller restores with a create.
+/// whether the walk or the check of what it collected finds that the store doesn't hold
+/// it. `NOT_FOUND` is left to name an absent branch, which a caller restores with a
+/// create. A read that fails answers `RESOURCE_EXHAUSTED` where the store is overloaded
+/// and `INTERNAL` otherwise.
 async fn verify_fragments(
     repository: Arc<RepositoryContext>,
     local_tier: Option<&Arc<dyn lore_storage::ImmutableStore>>,

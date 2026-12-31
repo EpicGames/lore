@@ -5,6 +5,7 @@ use std::sync::LazyLock;
 
 use async_trait::async_trait;
 use lore_base::error::AddressNotFound;
+use lore_base::error::Damaged;
 use lore_base::types::Address;
 use lore_base::types::Context;
 use lore_base::types::Hash;
@@ -269,7 +270,7 @@ impl AwsMutableStore {
         let item: MutableStoreEntry = from_item(av_map).map_err(|e| {
             warn!("Failed to deserialize dynamodb item into mutable store entry: {e:?}");
             StoreError::internal_with_context(
-                e,
+                Damaged::caused_by(e),
                 "failed to deserialize dynamodb item into mutable store entry",
             )
         })?;

@@ -688,7 +688,7 @@ pub fn archive(
             crate::test_util::branch_step(crate::test_util::BranchStep::ArchiveMetadataRead).await;
             if let Some(pending) = restoring(&metadata) {
                 let pending = pending.to_string();
-                record::settle::<Scopes>(
+                let settled = record::settle::<Scopes>(
                     repository.clone(),
                     id,
                     read,
@@ -698,6 +698,7 @@ pub fn archive(
                     current_metadata,
                 )
                 .await?;
+                record::Settled::check_release(settled)?;
                 continue;
             }
             let name = metadata.get_string(NAME).unwrap_or_default().to_string();
@@ -903,7 +904,7 @@ fn archived(
             crate::test_util::branch_step(crate::test_util::BranchStep::ArchivedMetadataRead).await;
             if let Some(pending) = restoring(&metadata) {
                 let pending = pending.to_string();
-                Box::pin(record::settle::<Scopes>(
+                let settled = Box::pin(record::settle::<Scopes>(
                     repository.clone(),
                     id,
                     read,
@@ -913,6 +914,7 @@ fn archived(
                     current_metadata,
                 ))
                 .await?;
+                record::Settled::check_release(settled)?;
                 continue;
             }
             if !is_archived(&metadata) {
@@ -1079,7 +1081,7 @@ fn claim_name(
                     return Err(exists(id));
                 }
                 let pending = pending.to_string();
-                record::settle::<Scopes>(
+                let settled = record::settle::<Scopes>(
                     repository.clone(),
                     id,
                     read,
@@ -1089,6 +1091,7 @@ fn claim_name(
                     current_metadata,
                 )
                 .await?;
+                record::Settled::check_release(settled)?;
                 yields = true;
                 continue;
             }

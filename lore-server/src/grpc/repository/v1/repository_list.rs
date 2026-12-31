@@ -9,7 +9,6 @@ use lore_base::runtime::LORE_CONTEXT;
 use lore_proto::lore::repository::v1::RepositoryListRequest;
 use lore_proto::lore::repository::v1::RepositoryListResponse;
 use lore_revision::lore::RepositoryId;
-use lore_revision::lore::execution_context;
 use lore_revision::repository;
 use lore_revision::repository::RepositoryContext;
 use lore_revision::runtime::CancellationCheck;
@@ -23,14 +22,16 @@ use tonic::Response;
 use tonic::Status;
 use tracing::Instrument;
 use tracing::debug;
+use tracing::warn;
 
 use super::record::build_repository;
 use crate::authnz::repository_authorizer::VerifiedTokenOwned;
 use crate::authnz::repository_catalog::RepositoryCatalog;
-use crate::grpc::FilterSlowDownExt;
 use crate::grpc::extract_correlation_id;
 use crate::grpc::get_user_id;
 use crate::grpc::get_verified_token;
+use crate::grpc::is_code_considered_server_error;
+use crate::grpc::listed_record;
 use crate::util::setup_execution;
 
 type ListStream =
@@ -75,39 +76,17 @@ pub async fn handler(
     let (tx, rx) = mpsc::channel::<Result<RepositoryListResponse, Status>>(16);
 
     lore_spawn!(
-        lore_base::task_local::scope(&LORE_CONTEXT, execution, async move {
-            let mut tasks: JoinSet<()> = JoinSet::new();
-            let cancellation = CancellationCheck::current();
-            for id in candidate_ids {
-                // Loads already started finish rather than being aborted part way.
-                if cancellation.check().is_err() || tx.is_closed() {
-                    break;
-                }
-                let immutable_store = immutable_store.clone();
-                let mutable_store = mutable_store.clone();
-                let creator_filter = creator_filter.clone();
-                let tx = tx.clone();
-                lore_spawn!(
-                    tasks,
-                    lore_base::task_local::scope(&LORE_CONTEXT, execution_context(), async move {
-                        let item = load_and_filter_repository(
-                            immutable_store,
-                            mutable_store,
-                            id,
-                            creator_filter,
-                        )
-                        .await;
-                        if let Some(item) = item
-                            && tx.send(item).await.is_err()
-                        {
-                            debug!("Repository list receiver dropped");
-                        }
-                    })
-                    .in_current_span(),
-                );
-            }
-            while let Some(_done) = tasks.join_next().await {}
-        })
+        lore_base::task_local::scope(
+            &LORE_CONTEXT,
+            execution,
+            stream_repositories(
+                candidate_ids,
+                immutable_store,
+                mutable_store,
+                creator_filter,
+                tx,
+            ),
+        )
         .in_current_span(),
     );
 
@@ -115,17 +94,96 @@ pub async fn handler(
     Ok(Response::new(Box::pin(recv_stream) as ListStream))
 }
 
-/// Build one repository record. A repository whose metadata cannot be read is
-/// skipped with `None`, since a partially-written repository should not fail
-/// the whole listing. A store asking the caller to back off is emitted onto
-/// the stream instead, so the client is told to retry rather than handed a
-/// listing with repositories silently missing from it.
+/// Sends the records of `ids` to `tx`, each loaded by a task of its own ([`send_repository`]). Once
+/// every load has ended, logs one warning for those that failed. A cancelled request, or a receiver
+/// that is gone, stops it from starting more, and the loads it started finish.
+///
+/// Not an `async fn`, which would hold a second copy of its arguments.
+#[allow(clippy::manual_async_fn)]
+fn stream_repositories(
+    ids: Vec<RepositoryId>,
+    immutable_store: Arc<dyn lore_storage::ImmutableStore>,
+    mutable_store: Arc<dyn lore_storage::MutableStore>,
+    creator_filter: Option<String>,
+    tx: mpsc::Sender<Result<RepositoryListResponse, Status>>,
+) -> impl Future<Output = ()> {
+    async move {
+        let mut tasks: JoinSet<Option<Status>> = JoinSet::new();
+        {
+            // Scoped to the loop, so the task doesn't hold it while the loads finish.
+            let cancellation = CancellationCheck::current();
+            for id in ids {
+                if cancellation.check().is_err() || tx.is_closed() {
+                    break;
+                }
+                lore_spawn!(
+                    tasks,
+                    send_repository(
+                        immutable_store.clone(),
+                        mutable_store.clone(),
+                        id,
+                        creator_filter.clone(),
+                        tx.clone(),
+                    )
+                    .in_current_span(),
+                );
+            }
+        }
+        let mut failed = 0_u32;
+        let mut first = None;
+        while let Some(done) = tasks.join_next().await {
+            if let Ok(Some(status)) = done {
+                failed += 1;
+                first.get_or_insert(status);
+            }
+        }
+        if let Some(status) = first {
+            warn!(failed, response = ?status, "Repository list failed");
+        }
+    }
+}
+
+/// Sends to `tx` what [`load_and_filter_repository`] answers for the repository `id`, or nothing
+/// where the listing leaves it out. Answers the status of a load that failed where the server is at
+/// fault ([`is_code_considered_server_error`]), for the listing to log.
+///
+/// Not an `async fn`, which would hold a second copy of its arguments.
+#[allow(clippy::manual_async_fn)]
+fn send_repository(
+    immutable_store: Arc<dyn lore_storage::ImmutableStore>,
+    mutable_store: Arc<dyn lore_storage::MutableStore>,
+    id: RepositoryId,
+    creator_filter: Option<String>,
+    tx: mpsc::Sender<Result<RepositoryListResponse, Status>>,
+) -> impl Future<Output = Option<Status>> {
+    async move {
+        let item = load_and_filter_repository(immutable_store, mutable_store, id, creator_filter)
+            .await
+            .transpose()?;
+        let permit = tx.reserve().await;
+        let failure = item
+            .as_ref()
+            .err()
+            .filter(|status| is_code_considered_server_error(&status.code()))
+            .cloned();
+        match permit {
+            Ok(permit) => permit.send(item),
+            Err(_closed) => debug!("Repository list receiver dropped"),
+        }
+        failure
+    }
+}
+
+/// Build one repository record. A repository whose metadata doesn't exist or is damaged is left out
+/// with `None` ([`listed_record`]), since a partially-written repository should not fail the whole
+/// listing. Metadata that fails to read answers its status, which ends the stream, so the client is
+/// not handed a listing with repositories silently missing from it.
 async fn load_and_filter_repository(
     immutable_store: Arc<dyn lore_storage::ImmutableStore>,
     mutable_store: Arc<dyn lore_storage::MutableStore>,
     id: RepositoryId,
     creator_filter: Option<String>,
-) -> Option<Result<RepositoryListResponse, Status>> {
+) -> Result<Option<RepositoryListResponse>, Status> {
     let repository = Arc::new(RepositoryContext::new_server_context(
         immutable_store,
         mutable_store,
@@ -133,36 +191,22 @@ async fn load_and_filter_repository(
         no_link_traversal(),
     ));
 
-    let metadata_hash = match repository::metadata_hash(repository.clone())
-        .await
-        .filter_slow_down()
-    {
-        Err(status) => return Some(Err(status)),
-        Ok(Ok(hash)) => hash,
-        Ok(Err(err)) => {
-            debug!(%id, %err, "Repository list: metadata hash unavailable, skipping");
-            return None;
-        }
+    let hash = repository::metadata_hash(repository.clone()).await;
+    let Some(metadata_hash) = listed_record(hash, "repository", id)? else {
+        return Ok(None);
     };
-    let metadata = match repository::metadata(repository.clone(), metadata_hash)
-        .await
-        .filter_slow_down()
-    {
-        Err(status) => return Some(Err(status)),
-        Ok(Ok(metadata)) => metadata,
-        Ok(Err(err)) => {
-            debug!(%id, %err, "Repository list: metadata blob unavailable, skipping");
-            return None;
-        }
+    let metadata = repository::metadata(repository, metadata_hash).await;
+    let Some(metadata) = listed_record(metadata, "repository", id)? else {
+        return Ok(None);
     };
 
     if let Some(filter) = creator_filter.as_ref()
         && metadata.creator.as_str() != filter.as_str()
     {
-        return None;
+        return Ok(None);
     }
 
-    Some(Ok(RepositoryListResponse {
+    Ok(Some(RepositoryListResponse {
         repository: Some(build_repository(id, &metadata, metadata_hash)),
     }))
 }

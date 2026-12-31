@@ -6,13 +6,20 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use lore_base::error::Damaged;
+use lore_base::error::Disconnected;
+use lore_base::error::InvalidPath;
 use lore_base::error::NotFound;
+use lore_base::error::Oversized;
 use lore_base::error::SlowDown;
+use lore_base::error::is_damaged;
 use lore_base::runtime::LORE_CONTEXT;
 use lore_base::types::Address;
 use lore_base::types::Context;
 use lore_base::types::Hash;
+use lore_error_set::FfiError;
 use lore_revision::branch;
+use lore_revision::link::LinkFlags;
 use lore_revision::lore::RepositoryId;
 use lore_revision::metadata::MetadataInherit;
 use lore_revision::node::*;
@@ -26,9 +33,14 @@ use lore_revision::state::AttributionFailures;
 use lore_revision::state::State;
 use lore_revision::state::StateError;
 use lore_revision::state::TreeWalk;
+use lore_revision::state::allow_all_repositories;
 use lore_revision::state::skip_linked_subtree;
 use lore_revision::util::path::RelativePath;
+use lore_storage::Fragment;
+use lore_storage::ImmutableStore;
 use lore_storage::hash::hash_string;
+use lore_storage::test_util::ReadFault;
+use lore_storage::test_util::accepting_unvalidated_puts;
 
 use super::instance::Edit;
 use super::instance::Instance;
@@ -970,23 +982,324 @@ async fn a_linked_subtree_that_fails_part_way_leaves_its_entries_unattributed() 
     .await;
 }
 
-/// A linked subtree that fails is skipped, and counted where the walk attributes, unless the store
-/// refused a read in it as `SlowDown`, which fails the walk uncounted.
+/// A linked subtree the store lacks or holds damaged is skipped, and counted where the walk
+/// attributes. Any other failure in it, such as a read the store refused as `SlowDown` or failed,
+/// fails the walk uncounted.
 #[test]
-fn a_linked_subtree_refused_as_slow_down_fails_the_walk() {
+fn a_linked_subtree_that_fails_to_read_fails_the_walk_and_an_unusable_one_is_skipped() {
     let (repository, revision) = (RepositoryId::default(), Hash::default());
     let mut failures = AttributionFailures::default();
-    let not_found = || StateError::from(NotFound);
-    assert!(skip_linked_subtree("", repository, revision, not_found(), None).is_ok());
-    assert!(
-        skip_linked_subtree("", repository, revision, not_found(), Some(&mut failures)).is_ok()
-    );
-    assert_eq!(failures.count, 1);
-
-    for counted in [None, Some(&mut failures)] {
-        let refused = StateError::from(SlowDown);
-        let skipped = skip_linked_subtree("", repository, revision, refused, counted);
-        assert!(skipped.is_err_and(|err| err.is_slow_down()));
+    let unusable: [fn() -> StateError; 4] = [
+        || StateError::from(NotFound),
+        || Damaged::internal("a corrupt header"),
+        || {
+            StateError::from(Oversized {
+                context: "a tree of too many blocks".into(),
+            })
+        },
+        || {
+            StateError::from(InvalidPath {
+                path: "vendor".into(),
+            })
+        },
+    ];
+    for err in unusable {
+        assert!(skip_linked_subtree("", repository, revision, err(), None).is_ok());
+        assert!(skip_linked_subtree("", repository, revision, err(), Some(&mut failures)).is_ok());
     }
-    assert_eq!(failures.count, 1);
+    assert_eq!(failures.count, unusable.len() as u32);
+
+    let failed: [fn() -> StateError; 3] = [
+        || StateError::from(SlowDown),
+        || StateError::internal("a read that failed"),
+        || StateError::from(Disconnected),
+    ];
+    for err in failed {
+        for counted in [None, Some(&mut failures)] {
+            let code = err().ffi_code();
+            let skipped = skip_linked_subtree("", repository, revision, err(), counted);
+            assert!(skipped.is_err_and(|err| err.ffi_code() == code));
+        }
+    }
+    assert_eq!(failures.count, unusable.len() as u32);
+}
+
+/// What a walk of a tree with a linked folder reads for that folder.
+#[derive(Clone, Copy, Debug)]
+enum LinkedRead {
+    /// The state of the linked revision.
+    State,
+    /// Its tree header.
+    Tree,
+    /// The addresses of its node blocks.
+    NodeBlocks,
+    /// Its first node block.
+    NodeBlock,
+    /// The name table of that block.
+    NameTable,
+    /// The link registry of the walked revision.
+    Registry,
+}
+
+/// The paths a walk lists, with whether each link among them tracks its parent's branch, of a
+/// revision holding `top.bin` and `vendor`, a tracking link to a repository holding `inner.bin`,
+/// where `read` answers as `fault` says, or content of the right size that is none of its kind for no
+/// fault.
+async fn walk_with_linked_fault(
+    read: LinkedRead,
+    fault: Option<ReadFault>,
+) -> Result<Vec<(String, bool)>, StateError> {
+    let (immutable, mutable, execution) = test_store_create().await.expect("creating the stores");
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let repository = in_memory::repository(immutable.clone(), mutable.clone());
+        let target_id: RepositoryId = Context::from(uuid::Uuid::now_v7()).into();
+        let target = repository.to_link_context(target_id).await;
+        let state = State::new();
+        let inner = file("inner.bin");
+        add(&state, target.clone(), ROOT_NODE, inner, "inner.bin").await;
+        let linked = commit(&target, &state, Hash::default(), branch_id()).await;
+        let linked_state = revision_state(&target, linked).await;
+        let linked_tree = linked_state
+            .tree(target.clone())
+            .await
+            .expect("the tree of the linked revision");
+
+        let state = State::new();
+        let top = file("top.bin");
+        add(&state, repository.clone(), ROOT_NODE, top, "top.bin").await;
+        let vendor = link("vendor", target_id, linked);
+        let node = add(&state, repository.clone(), ROOT_NODE, vendor, "vendor").await;
+        state
+            .link_add(
+                repository.clone(),
+                target_id,
+                Context::default(),
+                linked,
+                node,
+                LinkFlags::NoFlags,
+            )
+            .await
+            .expect("registering the link");
+        let revision = commit(&repository, &state, Hash::default(), branch_id()).await;
+        let registry = revision_state(&repository, revision).await.link_list_hash();
+
+        let (partition, hash) = match read {
+            LinkedRead::State => (target_id, linked),
+            LinkedRead::Tree => (target_id, linked_state.tree_hash()),
+            LinkedRead::NodeBlocks => (target_id, linked_tree.hash_node),
+            LinkedRead::NodeBlock => {
+                let blocks = lore_revision::immutable::read(
+                    target.clone(),
+                    Address::zero_context_hash(linked_tree.hash_node),
+                    None,
+                    lore_storage::ReadOptions::default(),
+                )
+                .await
+                .expect("the addresses of the node blocks");
+                (target_id, Hash::from(&blocks[..size_of::<Hash>()]))
+            }
+            LinkedRead::NameTable => {
+                let block = linked_state
+                    .block(target.clone(), 0)
+                    .await
+                    .expect("the first node block of the linked revision");
+                (target_id, block.name_table_hash())
+            }
+            LinkedRead::Registry => (repository.id, registry),
+        };
+        let address = Address::zero_context_hash(hash);
+        let faulty = match fault {
+            Some(fault) => fault.apply(immutable, partition, address).await,
+            None => garbled(immutable, partition, address).await,
+        };
+        let reader = RepositoryContext::new_server_context(
+            faulty,
+            mutable,
+            repository.id,
+            allow_all_repositories(),
+        );
+        let walked = tree(
+            Arc::new(reader),
+            revision,
+            RelativePath::default(),
+            0,
+            false,
+        )
+        .await?;
+        let mut paths: Vec<_> = walked
+            .paths
+            .iter()
+            .map(|entry| (entry.path.to_string(), entry.tracking))
+            .collect();
+        paths.sort();
+        Ok(paths)
+    }))
+    .await
+}
+
+/// `store`, with content of the size it holds at `address` in its place, of bytes that are no valid
+/// header.
+async fn garbled(
+    store: Arc<dyn ImmutableStore>,
+    partition: RepositoryId,
+    address: Address,
+) -> Arc<dyn ImmutableStore> {
+    let held = store
+        .clone()
+        .get(partition, address)
+        .await
+        .expect("the store holds the content to garble");
+    let size = held.fragment.size_content;
+    let plain = Fragment {
+        flags: 0,
+        size_payload: size as u32,
+        size_content: size,
+    };
+    let content = bytes::Bytes::from(vec![0xff; size as usize]);
+    accepting_unvalidated_puts(
+        store
+            .clone()
+            .put(partition, address, plain, Some(content), true),
+    )
+    .await
+    .expect("writing the garbled content");
+    store
+}
+
+/// A read of a linked folder that fails, of its state, its tree header, its node blocks or their
+/// names, or of the registry that says how it is linked, fails the walk with the store's error, so a
+/// walk that answers never leaves the folder out unsaid.
+#[tokio::test]
+async fn a_failed_read_of_a_linked_folder_fails_the_walk() {
+    for read in [
+        LinkedRead::State,
+        LinkedRead::Tree,
+        LinkedRead::NodeBlocks,
+        LinkedRead::NodeBlock,
+        LinkedRead::NameTable,
+        LinkedRead::Registry,
+    ] {
+        let walked = walk_with_linked_fault(read, Some(ReadFault::Failed)).await;
+        assert!(
+            walked
+                .as_ref()
+                .is_err_and(|err| err.is_internal() && !is_damaged(err)),
+            "{read:?}: {walked:?}"
+        );
+    }
+}
+
+/// A linked folder whose state, tree header, node blocks or their names the store lacks or holds
+/// damaged is listed without what is below it, beside the other entries. A registry that is lacking
+/// or damaged lists the folder as pinned, with what is below it.
+#[tokio::test]
+async fn an_absent_or_damaged_linked_folder_is_listed_empty() {
+    let top = ("top.bin".to_string(), false);
+    let inner = ("vendor/inner.bin".to_string(), false);
+    let vendor = |tracking| ("vendor".to_string(), tracking);
+    for fault in [Some(ReadFault::Absent), Some(ReadFault::Damaged), None] {
+        for read in [
+            LinkedRead::State,
+            LinkedRead::Tree,
+            LinkedRead::NodeBlocks,
+            LinkedRead::NodeBlock,
+            LinkedRead::NameTable,
+        ] {
+            let walked = walk_with_linked_fault(read, fault).await;
+            assert_eq!(
+                walked.expect("the walk answers"),
+                [top.clone(), vendor(true)],
+                "{read:?} {fault:?}"
+            );
+        }
+        let walked = walk_with_linked_fault(LinkedRead::Registry, fault).await;
+        assert_eq!(
+            walked.expect("the walk answers"),
+            [top.clone(), vendor(false), inner.clone()],
+            "{fault:?}"
+        );
+    }
+}
+
+/// A damaged link registry lists every link of its revision as pinned, and is noted once, for the
+/// one warning a walk logs of it.
+#[tokio::test]
+async fn a_damaged_registry_is_noted_once_for_all_its_links() {
+    let (immutable, mutable, execution) = test_store_create().await.expect("creating the stores");
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let repository = in_memory::repository(immutable.clone(), mutable.clone());
+        let target_id: RepositoryId = Context::from(uuid::Uuid::now_v7()).into();
+        let target = repository.to_link_context(target_id).await;
+        let linked = commit(&target, &State::new(), Hash::default(), branch_id()).await;
+        let state = State::new();
+        for name in ["first", "second"] {
+            let node = link(name, target_id, linked);
+            let node = add(&state, repository.clone(), ROOT_NODE, node, name).await;
+            state
+                .link_add(
+                    repository.clone(),
+                    target_id,
+                    Context::default(),
+                    linked,
+                    node,
+                    LinkFlags::NoFlags,
+                )
+                .await
+                .expect("registering the link");
+        }
+        let revision = commit(&repository, &state, Hash::default(), branch_id()).await;
+        let registry = revision_state(&repository, revision).await.link_list_hash();
+        let address = Address::zero_context_hash(registry);
+        let damaged = ReadFault::Damaged
+            .apply(immutable, repository.id, address)
+            .await;
+        let reader = Arc::new(RepositoryContext::new_server_context(
+            damaged,
+            mutable,
+            repository.id,
+            allow_all_repositories(),
+        ));
+
+        let walked = walk(&reader, revision, 0, false).await;
+
+        assert_eq!(walked.paths.len(), 2);
+        assert!(walked.paths.iter().all(|entry| !entry.tracking));
+        assert_eq!(walked.damaged_registries, [(repository.id, revision)]);
+    }))
+    .await;
+}
+
+/// A link to content that isn't a revision, as damaged content under its address would be, whether
+/// of a revision's size or larger, is listed without what is below it.
+#[tokio::test]
+async fn a_link_to_content_that_is_no_revision_is_listed_empty() {
+    let (immutable, mutable, execution) = test_store_create().await.expect("creating the stores");
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let repository = in_memory::repository(immutable, mutable);
+        let target_id: RepositoryId = Context::from(uuid::Uuid::now_v7()).into();
+        let target = repository.to_link_context(target_id).await;
+        let larger = lore_revision::immutable::write(
+            target.clone(),
+            Context::default(),
+            bytes::Bytes::from(vec![1; 4096]),
+            lore_storage::WriteOptions::default(),
+        )
+        .await
+        .expect("writing content larger than a state");
+        for no_state in [
+            lore_revision::test_util::write_not_a_state(&target).await,
+            larger.hash,
+        ] {
+            let state = State::new();
+            let vendor = link("vendor", target_id, no_state);
+            add(&state, repository.clone(), ROOT_NODE, vendor, "vendor").await;
+            let revision = commit(&repository, &state, Hash::default(), branch_id()).await;
+
+            let walked = walk(&repository, revision, 0, false).await;
+
+            assert_eq!(walked.paths.len(), 1);
+            assert_eq!(walked.paths[0].path.as_str(), "vendor");
+        }
+    }))
+    .await;
 }

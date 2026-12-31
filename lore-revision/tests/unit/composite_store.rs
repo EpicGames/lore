@@ -5754,6 +5754,112 @@ mod durable_delay {
         }
     }
 
+    /// How a `get` no store answers fails, by what the durable store and the replica answered.
+    mod get_no_store_answers {
+        use super::*;
+
+        /// The error of a `get` of content no store holds, over a durable store and a read replica
+        /// answering as `durable` and `replica` say.
+        async fn failure(durable: Reads, replica: Reads) -> StoreError {
+            let (_, address, _) = generate_random();
+            let repository: Partition = random::<RepositoryId>();
+            let durable: Arc<dyn ImmutableStore> =
+                Arc::new(CountingStore::with_reads(make_store().await, durable));
+            let replica: Arc<dyn ImmutableStore> =
+                Arc::new(CountingStore::with_reads(make_store().await, replica));
+            let composite = CompositeStoreBuilder::default()
+                .with_local("local".to_string(), make_store().await)
+                .expect("local should work")
+                .with_durable("durable".to_string(), durable)
+                .expect("durable should work")
+                .with_replica("replica".to_string(), replica, true, false)
+                .with_durable_delay(Duration::ZERO)
+                .build()
+                .expect("build should work");
+            Arc::new(composite)
+                .get(repository, address)
+                .await
+                .map(drop)
+                .expect_err("no store answers the get")
+        }
+
+        /// A durable store that fails the read fails the `get` with its error, whatever a replica
+        /// that lacks the content or fails too answers, so its failure never reads as content no
+        /// store holds.
+        #[tokio::test]
+        async fn a_failed_durable_read_fails_the_get() {
+            LORE_CONTEXT
+                .scope(setup_test_execution(), async {
+                    for replica in [Reads::Miss, Reads::Fail] {
+                        let failed = failure(Reads::Fail, replica).await;
+                        assert!(failed.is_internal(), "{failed:?}");
+                    }
+                })
+                .await;
+        }
+
+        /// A store that asks for a slow down, durable or replica, beside a durable store that
+        /// throttles or fails the read, fails the `get` with `SlowDown`, which a retry can clear.
+        #[tokio::test]
+        async fn a_throttled_read_fails_the_get_with_slow_down() {
+            LORE_CONTEXT
+                .scope(setup_test_execution(), async {
+                    for (durable, replica) in [
+                        (Reads::SlowDown, Reads::Miss),
+                        (Reads::Fail, Reads::SlowDown),
+                    ] {
+                        let failed = failure(durable, replica).await;
+                        assert!(failed.is_slow_down(), "{failed:?}");
+                    }
+                })
+                .await;
+        }
+
+        /// A durable store's answer that it lacks the content is the `get`'s, whatever a replica
+        /// that fails or asks for a slow down answers.
+        #[tokio::test]
+        async fn a_durable_miss_is_the_answer_beside_a_failed_replica() {
+            LORE_CONTEXT
+                .scope(setup_test_execution(), async {
+                    for replica in [Reads::Fail, Reads::SlowDown] {
+                        let missed = failure(Reads::Miss, replica).await;
+                        assert!(missed.is_address_not_found(), "{missed:?}");
+                    }
+                })
+                .await;
+        }
+
+        /// A replica that holds the content answers a `get` whose durable read fails.
+        #[tokio::test]
+        async fn a_replica_answers_beside_a_failed_durable_read() {
+            LORE_CONTEXT
+                .scope(setup_test_execution(), async {
+                    let (fragment, address, payload) = generate_random();
+                    let repository: Partition = random::<RepositoryId>();
+                    let holder = make_store().await;
+                    holder
+                        .clone()
+                        .put(repository, address, fragment, Some(payload.clone()), false)
+                        .await
+                        .expect("put to the replica");
+                    let failing: Arc<dyn ImmutableStore> =
+                        Arc::new(CountingStore::with_reads(make_store().await, Reads::Fail));
+                    let composite =
+                        build_composite_with_read_replicas(failing, vec![holder], Duration::ZERO)
+                            .await;
+
+                    let (_, answered) = composite
+                        .get(repository, address)
+                        .await
+                        .and_then(StoreGetData::into_payload)
+                        .expect("the replica answers");
+
+                    assert_eq!(answered, payload);
+                })
+                .await;
+        }
+    }
+
     mod get_metadata {
         use super::*;
 

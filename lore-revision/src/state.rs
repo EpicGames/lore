@@ -142,6 +142,7 @@ use crate::change;
 use crate::change::FileAction;
 use crate::change::NodeChange;
 use crate::change::NodeChangeState;
+use crate::errors::Damaged;
 use crate::errors::InvalidArguments;
 use crate::errors::InvalidNodeHierarchy;
 use crate::errors::LinkNotFound;
@@ -151,6 +152,8 @@ use crate::errors::NotFound;
 use crate::errors::Oversized;
 use crate::errors::SlowDown;
 use crate::errors::StateErrors;
+use crate::errors::is_absent;
+use crate::errors::is_damaged;
 use crate::filter::Filter;
 use crate::filter::FilterMode;
 use crate::filter::FilterPath;
@@ -2074,7 +2077,7 @@ fn push_named_child(children: &mut Vec<StateNamedNode>, child: StateNamedNode) {
 /// The failure a read of a revision's state data reports: a missing address or payload is
 /// [`NotFound`]; a cancel, a slow-down, the remote's refusal of the caller, and a remote that is
 /// disconnected, not connected or in maintenance keep their variants; any other failure is
-/// `Internal`.
+/// `Internal`, which [`is_damaged`] tells where the content was read and can't be used.
 #[lore_macro::test_pub]
 fn state_data_read_failure(err: ImmutableError) -> StateError {
     match err {
@@ -2091,6 +2094,9 @@ fn state_data_read_failure(err: ImmutableError) -> StateError {
         ImmutableError::Disconnected(traced) => StateError::Disconnected(traced),
         ImmutableError::NotConnected(traced) => StateError::NotConnected(traced),
         ImmutableError::Maintenance(traced) => StateError::Maintenance(traced),
+        err if is_damaged(&err) => {
+            StateError::internal_with_context(Damaged::caused_by(err), "Failed to read state data")
+        }
         err => StateError::internal_with_context(err, "Failed to read state data"),
     }
 }
@@ -2587,15 +2593,15 @@ impl State {
             };
 
             if !data.has_state_magic() {
-                Err(StateError::internal("Corrupt header"))
+                Err(Damaged::internal("Corrupt header"))
             } else if data.format == 0 || data.format > StateFormat::LinkMergeState as u32 {
                 if data.format > StateFormat::LinkMergeState as u32 && data.format < 0xFFF {
-                    Err(StateError::internal(format!(
+                    Err(Damaged::internal(format!(
                         "Upgrade format: {}",
                         data.format
                     )))
                 } else {
-                    Err(StateError::internal(format!(
+                    Err(Damaged::internal(format!(
                         "Invalid format: {}",
                         data.format
                     )))
@@ -3640,7 +3646,7 @@ impl State {
             (tree.block_count as usize, tree.hash_node)
         };
         if block_index >= block_count {
-            return Err(StateError::internal(format!(
+            return Err(Damaged::internal(format!(
                 "Invalid block index: {block_index}"
             )));
         }
@@ -3730,7 +3736,7 @@ impl State {
 
         let block_hash = block_hash_bytes.as_type_slice::<Hash>();
         if block_index >= block_hash.len() {
-            return Err(StateError::internal(format!(
+            return Err(Damaged::internal(format!(
                 "Invalid block index: {block_index}"
             )));
         }
@@ -6970,9 +6976,9 @@ impl State {
                 #[cfg(feature = "state-hooks")]
                 drop(waiting);
                 if tree.magic != TREE_MAGIC {
-                    return Err(StateError::internal("Tree corrupt header"));
+                    return Err(Damaged::internal("Tree corrupt header"));
                 } else if tree.format == 0 || tree.format > TreeFormat::Initial as u32 {
-                    return Err(StateError::internal(format!(
+                    return Err(Damaged::internal(format!(
                         "Tree invalid format: {}",
                         tree.format
                     )));
@@ -8587,7 +8593,8 @@ pub struct AttributedRevision {
 #[derive(Default)]
 pub struct AttributionFailures {
     pub count: u32,
-    pub error: Option<StateError>,
+    /// Boxed, as few walks have one.
+    pub error: Option<Box<StateError>>,
 }
 
 impl AttributionFailures {
@@ -8595,7 +8602,7 @@ impl AttributionFailures {
     pub fn failed(&mut self, err: StateError) {
         self.count = self.count.saturating_add(1);
         if self.error.is_none() {
-            self.error = Some(err);
+            self.error = Some(Box::new(err));
         }
     }
 
@@ -8619,6 +8626,7 @@ pub struct RepositorySpan {
 
 /// The entries of a tree walk, the repositories they are in, and with attribution the revisions
 /// they name and what attribution could not read.
+#[lore_macro::test_pub]
 #[derive(Default)]
 pub struct TreeWalk {
     pub paths: Vec<TreePath>,
@@ -8631,6 +8639,9 @@ pub struct TreeWalk {
     pub attribution_failures: AttributionFailures,
     /// The index of each revision in `revisions`, by repository and revision, while the walk runs.
     indices: HashMap<(RepositoryId, Hash), u32>,
+    /// The revisions whose link registry the walk found damaged, each logged once, though every link
+    /// of a revision reads it.
+    damaged_registries: Vec<(RepositoryId, Hash)>,
 }
 
 impl TreeWalk {
@@ -8871,8 +8882,8 @@ pub async fn gather_tree_paths(
         include_last_revision,
     )
     .await?;
-    // A linked subtree that fails to read is skipped, so the walk checks once more before it
-    // reports a complete tree.
+    // A linked subtree the store holds no usable copy of is skipped, so the walk checks once more
+    // before it reports a complete tree.
     check_cancelled()?;
     walk.indices = HashMap::new();
     Ok(walk)
@@ -8984,9 +8995,12 @@ async fn enumerate_children(
     Box::pin((*attribution).finish(walk)).await
 }
 
-/// Skips the linked subtree at `revision` of `repository` that failed with `err`: logs the failure,
-/// at debug level for what is not found, and counts it in `failures` where given. A read refused
-/// as `SlowDown`, and a cancelled walk, are returned instead, to fail the walk.
+/// Skips the linked subtree at `revision` of `repository` that failed with `err` where the store
+/// holds no usable subtree there: one that doesn't exist ([`is_absent`]), logged at debug level, one
+/// that is damaged ([`is_damaged`]), or a link to a node that isn't a directory, each logged as a
+/// warning. Counts it in `failures` where given. Any other failure, such as a read that failed or
+/// was refused as `SlowDown`, and a cancelled walk, are returned, to fail the walk, with the link in
+/// their trace.
 #[lore_macro::test_pub]
 fn skip_linked_subtree(
     prefix: &str,
@@ -8995,14 +9009,14 @@ fn skip_linked_subtree(
     err: StateError,
     failures: Option<&mut AttributionFailures>,
 ) -> Result<(), StateError> {
-    match err {
-        _ if err.is_slow_down_or_cancelled() => return Err(err),
-        _ if is_absent(&err) => {
-            lore_debug!("{prefix} at {repository} @ {revision}: {err}");
-        }
-        _ => {
-            lore_warn!("{prefix} at {repository} @ {revision}: {err}");
-        }
+    if is_absent(&err) {
+        lore_debug!("{prefix} at {repository} @ {revision}: {err}");
+    } else if is_damaged(&err) || err.is_invalid_path() {
+        lore_warn!("{prefix} at {repository} @ {revision}: {err}");
+    } else {
+        return Err(err).forward_with::<StateError, _>(|| {
+            format!("listing what the link to {repository} @ {revision} holds")
+        });
     }
     if let Some(failures) = failures {
         failures.failed(err);
@@ -9010,16 +9024,29 @@ fn skip_linked_subtree(
     Ok(())
 }
 
-/// Whether `err` says what was read is not there.
-fn is_absent(err: &StateError) -> bool {
-    matches!(
-        err,
-        StateErrors::NotFound(_)
-            | StateErrors::NodeNotFound(_)
-            | StateErrors::LinkNotFound(_)
-            | StateErrors::RevisionNotFound(_)
-            | StateErrors::AddressNotFound(_)
-    )
+/// Whether a link of `revision` in `repository` tracks its parent's branch, from what its lookup in
+/// the link registry `found`. A reference the registry doesn't hold, or a damaged registry, logged
+/// as [`TreeWalk::damaged_registries`] says, reads as pinned; a registry that failed to read fails.
+fn tracks_parent(
+    found: Result<LinkReference, StateError>,
+    repository: RepositoryId,
+    revision: Hash,
+    walk: &mut TreeWalk,
+) -> Result<bool, StateError> {
+    match found {
+        Ok(link) => Ok(link.is_tracking()),
+        Err(err) if is_absent(&err) => Ok(false),
+        Err(err) if is_damaged(&err) => {
+            if !walk.damaged_registries.contains(&(repository, revision)) {
+                walk.damaged_registries.push((repository, revision));
+                lore_warn!(
+                    "Listing the links of {repository} @ {revision} as pinned, as their registry is damaged: {err}"
+                );
+            }
+            Ok(false)
+        }
+        Err(err) => Err(err),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -9069,17 +9096,11 @@ async fn gather_tree_paths_node(
     } else {
         NodeFlags::NoFlags
     };
-    // An unresolvable link reference falls back to pinned.
     let tracking = if node.is_link() {
-        let link = node.linked_node();
-        match state
-            .link_find(repository.clone(), link.repository, node_id)
-            .await
-        {
-            Ok(link_ref) => link_ref.is_tracking(),
-            Err(err) if err.is_slow_down() => return Err(err),
-            Err(_) => false,
-        }
+        let found = state
+            .link_find(repository.clone(), node.linked_node().repository, node_id)
+            .await;
+        tracks_parent(found, repository.id, state.revision(), walk)?
     } else {
         false
     };
@@ -15491,7 +15512,7 @@ fn describe_collected<'a>(
         };
         let described = match described {
             Ok(described) => Some(described).filter(|d| d.match_made != StoreMatch::MatchNone),
-            Err(err) if err.is_absent() => None,
+            Err(err) if is_absent(&err) => None,
             Err(err) => return Err(err).forward_any("describing a fragment to collect"),
         };
         if let Some(described) = described {

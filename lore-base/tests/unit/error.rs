@@ -493,3 +493,86 @@ mod refusal {
         assert!(error.is_file_not_found(), "{error:?}");
     }
 }
+
+/// What the failure of a read says of what was read: that it doesn't exist, that it can't be used,
+/// or neither, that the read failed.
+mod failed_read {
+    use lore_base::error::*;
+    use lore_error_set::prelude::*;
+
+    #[error_set]
+    enum Read {
+        AddressNotFound,
+        InvalidNodeHierarchy,
+        NotConnected,
+        NotSupported,
+        Oversized,
+        PayloadNotFound,
+        SlowDown,
+    }
+
+    #[error_set]
+    enum Lookup {
+        AddressNotFound,
+        BranchNotFound,
+        InvalidNodeHierarchy,
+        NotConnected,
+        NotSupported,
+        Oversized,
+        PayloadNotFound,
+        RepositoryNotFound,
+        SlowDown,
+    }
+
+    #[test]
+    fn a_failed_read_is_neither_absent_nor_damaged() {
+        let absent = [
+            Read::from(PayloadNotFound { hash: [0; 32] }),
+            Read::from(AddressNotFound::from(lore_base::types::Address::default())),
+        ];
+        let damaged = [
+            Damaged::internal("a header with the wrong magic"),
+            Read::from(Oversized {
+                context: String::new(),
+            }),
+            Read::from(NotSupported {
+                operation: String::new(),
+            }),
+            Read::from(InvalidNodeHierarchy {
+                node: 1,
+                expected_parent: 0,
+                actual_parent: 2,
+            }),
+        ];
+        let failed = [
+            Read::internal("the disk failed"),
+            Read::from(SlowDown),
+            Read::from(NotConnected {
+                reason: String::new(),
+            }),
+        ];
+        for (reads, is) in [
+            (&absent[..], (true, false)),
+            (&damaged[..], (false, true)),
+            (&failed[..], (false, false)),
+        ] {
+            for read in reads {
+                assert_eq!((is_absent(read), is_damaged(read)), is, "{read:?}");
+            }
+        }
+    }
+
+    /// Damage is told from a failed read after an error is forwarded to the caller's set, and after
+    /// it becomes the source of another internal error.
+    #[test]
+    fn damage_is_known_through_the_sets_that_carry_it() {
+        let read = || Damaged::internal::<Read>("a payload that doesn't decompress");
+        let forwarded = Err::<(), _>(read())
+            .forward::<Lookup>("reading the metadata")
+            .expect_err("the read failed");
+        let wrapped = Lookup::internal_with_context(read(), "looking the branch up");
+
+        assert!(is_damaged(&forwarded), "{forwarded:?}");
+        assert!(is_damaged(&wrapped), "{wrapped:?}");
+    }
+}

@@ -65,6 +65,8 @@ use lore_server::grpc::revision::v1::branch_create::*;
 use lore_server::hooks::HookDispatcher;
 use lore_server::hooks::HookPoint;
 use lore_storage::StoreError;
+use lore_storage::test_util::HookedImmutableStore;
+use lore_storage::test_util::ImmutableCall;
 use lore_telemetry::InstrumentProvider;
 use lore_transport::grpc::REPOSITORY_ID_KEY;
 use mockall::predicate::eq;
@@ -73,10 +75,14 @@ use rand::random;
 use tonic::Request;
 
 use crate::notification::testing::MockNotificationSender;
+use crate::store::test_support::FAILED_READS;
 use crate::store::test_support::FailingLoadStore;
+use crate::store::test_support::server_context;
 use crate::store::test_support::test_store_create;
+use crate::store::test_support::with_blob_fault;
 use crate::util::hook_recorder::Seen;
 use crate::util::hook_recorder::recording_dispatcher;
+use crate::util::test_support::create_test_branch;
 
 #[derive(Clone)]
 struct TestInstrumentProvider {}
@@ -513,6 +519,103 @@ mod direct_handling {
             .expect_err("the metadata read fails");
 
             assert_eq!(err.code(), tonic::Code::Internal, "got {err:?}");
+        }))
+        .await;
+    }
+
+    /// A create off a personal branch whose metadata fails to read answers the failure and creates
+    /// no branch, as whether the parent is personal isn't known. It names the default scope, so
+    /// nothing before that check reads the parent.
+    ///
+    /// The clock is paused, so a throttled read's back-off passes at once.
+    #[tokio::test(start_paused = true)]
+    async fn a_create_whose_parent_fails_to_read_creates_no_branch() {
+        for (fault, code) in FAILED_READS {
+            let repository = random::<RepositoryId>();
+            let parent = BranchId::from(uuid::Uuid::now_v7());
+            let (immutable_store, mutable_store, execution) =
+                test_store_create().await.expect("Failed to create stores");
+
+            Box::pin(LORE_CONTEXT.scope(execution, async move {
+                let context =
+                    server_context(immutable_store.clone(), mutable_store.clone(), repository);
+                let revision = create_test_branch(context.clone(), parent).await;
+                let metadata = branch::metadata_hash(context.clone(), parent)
+                    .await
+                    .expect("the parent has metadata");
+                let mut request = create_request(repository, "off-a-personal-branch");
+                request.get_mut().stack = vec![lore_proto::lore::model::v1::BranchPoint {
+                    branch_id: parent.into(),
+                    revision_signature: revision.into(),
+                }];
+                let scope = lore_revision::scope::default_scope_id(repository);
+                request.get_mut().scope = Some(scope.into());
+
+                let status = handler(
+                    request,
+                    &crate::util::test_support::allow_all_authorizer(),
+                    with_blob_fault(&immutable_store, repository, metadata, fault).await,
+                    mutable_store,
+                    Arc::new(MockNotificationSender::new()),
+                    &None, /* no forwarded requests */
+                    &Arc::new(HookDispatcher::empty()),
+                    &TestInstrumentProvider {},
+                )
+                .await
+                .expect_err("the parent can't be read");
+
+                assert_eq!(status.code(), code, "{fault:?}: {status:?}");
+                let created = branch::load_name_to_id_local(context, "off-a-personal-branch").await;
+                assert!(
+                    created.as_ref().is_err_and(|err| err.is_branch_not_found()),
+                    "{fault:?}: {created:?}"
+                );
+            }))
+            .await;
+        }
+    }
+
+    /// A create whose read of the branch it created is throttled answers `INTERNAL`, never the
+    /// retryable `RESOURCE_EXHAUSTED`: a repeat could only find the branch there.
+    ///
+    /// The clock is paused, so the throttled read's back-off passes at once.
+    #[tokio::test(start_paused = true)]
+    async fn a_throttled_read_after_the_create_is_not_retryable() {
+        let repository = random::<RepositoryId>();
+        let (immutable_store, mutable_store, execution) =
+            test_store_create().await.expect("Failed to create stores");
+        let mut notification_sender = MockNotificationSender::new();
+        notification_sender
+            .expect_branch_created()
+            .return_once(|_, _| ());
+
+        Box::pin(LORE_CONTEXT.scope(execution, async move {
+            let context =
+                server_context(immutable_store.clone(), mutable_store.clone(), repository);
+            let throttled = HookedImmutableStore::wrap(immutable_store, |call, _, _| {
+                if call == ImmutableCall::Get {
+                    return Err(StoreError::from(SlowDown));
+                }
+                Ok(())
+            });
+
+            let status = handler(
+                create_request(repository, "created"),
+                &crate::util::test_support::allow_all_authorizer(),
+                throttled,
+                mutable_store,
+                Arc::new(notification_sender),
+                &None, /* no forwarded requests */
+                &Arc::new(HookDispatcher::empty()),
+                &TestInstrumentProvider {},
+            )
+            .await
+            .expect_err("the read of the created branch is throttled");
+
+            assert_eq!(status.code(), tonic::Code::Internal, "{status:?}");
+            branch::load_name_to_id_local(context, "created")
+                .await
+                .expect("the branch is created");
         }))
         .await;
     }

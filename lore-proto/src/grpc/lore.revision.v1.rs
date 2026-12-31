@@ -388,7 +388,8 @@ pub struct RevisionListResponse {
     pub items: ::prost::alloc::vec::Vec<crate::lore::model::v1::RevisionItem>,
     /// Cursor (signature) to feed back as `start.signature` to fetch
     /// the page of revisions newer than this one. Unset when no further
-    /// newer revisions exist.
+    /// newer revisions exist, and when the server's record of which branch
+    /// holds them is damaged or missing.
     #[prost(bytes = "bytes", optional, tag = "2")]
     pub signature_forward: ::core::option::Option<::prost::bytes::Bytes>,
     /// Cursor (signature) to feed back as `start.signature` to fetch

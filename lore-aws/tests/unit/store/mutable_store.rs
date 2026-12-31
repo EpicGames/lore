@@ -29,6 +29,7 @@ use lore_aws::store::mutable_store::CompareAndSwapCondition;
 use lore_aws::store::mutable_store::DynamoDbMutableStoreSettings;
 use lore_aws::store::mutable_store::ListQuery;
 use lore_aws::store::mutable_store::MutableStoreEntry;
+use lore_base::error::is_damaged;
 use lore_base::runtime::LORE_CONTEXT;
 use lore_base::types::Context;
 use lore_base::types::Hash;
@@ -624,6 +625,40 @@ async fn a_listing_skips_zero_values_and_rows_it_cannot_decode() {
             assert_eq!(listed, vec![(listed_key, value)]);
         })
         .await;
+}
+
+/// A load of a row that was read and doesn't decode fails as damaged, so that a listing can go on
+/// without its record.
+#[tokio::test]
+async fn a_load_of_a_row_that_does_not_decode_is_damaged() {
+    let mut undecodable = Item::new();
+    undecodable.insert(
+        ByteStr::from_static("key"),
+        AttributeValue::string("not a hash"),
+    );
+    let mut dynamodb_mock = MockDynamoDb::default();
+    dynamodb_mock
+        .expect_get_item()
+        .times(1)
+        .return_once(move |_, _, _| {
+            Ok(GetItemOutput {
+                item: Some(undecodable),
+                ..GetItemOutput::default()
+            })
+        });
+
+    let loaded = LORE_CONTEXT
+        .scope(
+            crate::store::setup_execution("test".to_string()),
+            Arc::new(initialize_mutable_store(dynamodb_mock)).load(
+                random::<Context>().into(),
+                random::<Hash>(),
+                KeyType::RepositoryMetadata,
+            ),
+        )
+        .await;
+
+    assert!(loaded.as_ref().is_err_and(is_damaged), "{loaded:?}");
 }
 
 /// A key stored under each typed key type falls in the key range `list` asks the table for, and is

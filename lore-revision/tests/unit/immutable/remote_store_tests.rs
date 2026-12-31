@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use lore_base::error::NotAuthenticated;
 use lore_base::error::NotAuthorized;
+use lore_base::error::NotSupported;
 use lore_base::types::Address;
 use lore_base::types::Hash;
 use lore_base::types::HealResult;
@@ -540,6 +541,38 @@ async fn a_mutable_load_the_remote_refuses_fails_with_the_refusal() {
 
     assert!(
         loaded.as_ref().is_err_and(|err| err.is_not_authorized()),
+        "got {loaded:?}"
+    );
+}
+
+/// A mutable load the remote refuses as unsupported fails as an internal error, not as
+/// `NotSupported`, which a listing takes for a damaged record and goes on without.
+#[tokio::test]
+async fn a_mutable_load_the_remote_does_not_support_is_an_internal_failure() {
+    let source = context_with_state(RemoteState::Offline).await;
+    let remote = serving_remote(
+        &source,
+        Serving {
+            refusal: Some(ProtocolError::from(NotSupported {
+                operation: String::from("mutable load"),
+            })),
+            ..Serving::default()
+        },
+    );
+    let store = Arc::new(RemoteMutableStore::with_connection(
+        source.id,
+        Connection::detached(vec![remote]),
+    ));
+
+    let loaded = under_execution_context(|| {
+        store
+            .clone()
+            .load(source.id, Hash::from([0x78; 32]), KeyType::Resolve)
+    })
+    .await;
+
+    assert!(
+        loaded.as_ref().is_err_and(|err| err.is_internal()),
         "got {loaded:?}"
     );
 }

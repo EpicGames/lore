@@ -338,11 +338,25 @@ impl Fake {
         self.lock().state.insert(hash.data().to_vec(), item);
     }
 
+    /// [`Self::set_state`], with a row that doesn't decode.
+    pub(crate) fn set_damaged_state(&self, hash: Hash) {
+        let mut item = to_item(FragmentStateEntry::new(hash, FragmentState::Stored)).unwrap();
+        item.insert(ByteStr::from_static("hash"), AttributeValue::number(1u32));
+        self.lock().state.insert(hash.data().to_vec(), item);
+    }
+
     /// Write a row in the shape used before fragments moved onto the object: no `state`, and a
     /// whole flattened fragment whose `flags` also carry the obliteration bits.
     pub(crate) fn set_fragment_metadata_row(&self, hash: Hash, fragment: Fragment) {
         let item = legacy_metadata_item(hash, fragment);
 
+        self.lock().state.insert(hash.data().to_vec(), item);
+    }
+
+    /// [`Self::set_fragment_metadata_row`], with a row that doesn't decode.
+    pub(crate) fn set_damaged_metadata_row(&self, hash: Hash, fragment: Fragment) {
+        let mut item = legacy_metadata_item(hash, fragment);
+        item.insert(ByteStr::from_static("hash"), AttributeValue::number(1u32));
         self.lock().state.insert(hash.data().to_vec(), item);
     }
 

@@ -438,15 +438,12 @@ pub(super) fn strict_view(
     mutable: &Arc<dyn lore_storage::MutableStore>,
     repository: RepositoryId,
 ) -> Arc<RepositoryContext> {
-    Arc::new(
-        RepositoryContext::new_server_context(
-            immutable.clone(),
-            mutable.clone(),
-            repository,
-            no_link_traversal(),
-        )
-        .strict_local_reads(),
-    )
+    Arc::new(RepositoryContext::new_server_context(
+        immutable.clone(),
+        mutable.clone(),
+        repository,
+        no_link_traversal(),
+    ))
 }
 
 /// The metadata of `branch`, refused with `NOT_FOUND` where the repository has no such branch, and

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 use std::sync::Arc;
 
+use lore_base::lore_drain_tasks;
 use lore_base::lore_spawn;
 use lore_base::runtime::LORE_CONTEXT;
 use lore_base::types::BranchMetadata;
@@ -29,6 +30,7 @@ use crate::grpc::ServerResultExt;
 use crate::grpc::extract_correlation_id;
 use crate::grpc::get_repository;
 use crate::grpc::get_user_id;
+use crate::grpc::listed_record;
 use crate::util::setup_execution;
 
 #[tracing::instrument(name = "BranchList::handle", skip_all)]
@@ -58,6 +60,9 @@ pub async fn handler(
     .await
 }
 
+/// Lists the live branches of `repository`, and its default branch even where no name maps to it. A
+/// branch whose metadata doesn't exist or is damaged is left out ([`listed_record`]), and a read
+/// that fails, of a branch or of the repository's metadata, fails the listing.
 async fn branch_list_handler(
     repository: Arc<RepositoryContext>,
 ) -> Result<Response<BranchListResponse>, Status> {
@@ -78,23 +83,21 @@ async fn branch_list_handler(
     spawn_metadata_reads(&repository, branch_list, &mut branch_meta_tasks).await?;
 
     let mut branches: Vec<lore_proto::Branch> = vec![];
-    while let Some(task_result) = branch_meta_tasks.join_next().await {
-        if let Ok(branch_metadata) = task_result
-            .warn_map_err(|err| Status::internal(format!("Failed branch metadata task: {err:?}")))
-            && let Ok(metadata) = branch_metadata.filter_slow_down()?
-        {
-            branches.push(metadata.into());
-        }
-    }
+    lore_drain_tasks!(
+        branch_meta_tasks,
+        Status::internal("Failed branch metadata task"),
+        |listed: Option<BranchMetadata>| branches.extend(listed.map(lore_proto::Branch::from))
+    )?;
 
     // Ensure the default branch is included in the response. If missing,
     // recreate the branch name-to-id mutable key and include its metadata.
-    if let Ok(metadata_hash) = repository::metadata_hash(repository.clone())
-        .await
-        .filter_slow_down()?
-        && let Ok(repo_metadata) = repository::metadata(repository.clone(), metadata_hash)
-            .await
-            .filter_slow_down()?
+    let metadata_hash = repository::metadata_hash(repository.clone()).await;
+    if let Some(metadata_hash) = listed_record(metadata_hash, "repository", repository.id)?
+        && let Some(repo_metadata) = listed_record(
+            repository::metadata(repository.clone(), metadata_hash).await,
+            "repository",
+            repository.id,
+        )?
     {
         let default_branch = repo_metadata.default_branch;
         if !default_branch.is_zero()
@@ -109,17 +112,8 @@ async fn branch_list_handler(
             )
             .await;
 
-            if let Ok(metadata) =
-                branch::metadata_stacked_in_debug(repository.clone(), default_branch)
-                    .await
-                    .filter_slow_down()?
-                && let Ok(branch_meta) =
-                    branch::branch_metadata(repository.clone(), default_branch, &metadata)
-                        .await
-                        .filter_slow_down()?
-            {
-                branches.push(branch_meta.into());
-            }
+            let listed = list_branch(repository, default_branch).await?;
+            branches.extend(listed.map(lore_proto::Branch::from));
         }
     }
 
@@ -137,7 +131,7 @@ async fn branch_list_handler(
 async fn spawn_metadata_reads(
     repository: &Arc<RepositoryContext>,
     mut branch_list: impl Stream<Item = Result<BranchId, BranchError>> + Unpin,
-    tasks: &mut JoinSet<Result<BranchMetadata, BranchError>>,
+    tasks: &mut JoinSet<Result<Option<BranchMetadata>, Status>>,
 ) -> Result<(), Status> {
     let listed = loop {
         let branch = match branch_list.next().await {
@@ -147,19 +141,7 @@ async fn spawn_metadata_reads(
         };
         let repository = repository.clone();
         let span = info_span!("retrieve_metadata", %branch);
-        lore_spawn!(
-            tasks,
-            async move {
-                let metadata = branch::metadata_stacked_in_debug(repository.clone(), branch)
-                    .await
-                    .inspect_err(|err| warn!(?err, "Failed to retrieve branch metadata"))?;
-
-                branch::branch_metadata(repository.clone(), branch, &metadata)
-                    .await
-                    .inspect_err(|err| warn!(?err, "Failed to resolve branch metadata"))
-            }
-            .instrument(span)
-        );
+        lore_spawn!(tasks, list_branch(repository, branch).instrument(span));
     };
     if listed.is_err() {
         while tasks.join_next().await.is_some() {}
@@ -167,6 +149,24 @@ async fn spawn_metadata_reads(
     listed
         .filter_slow_down()?
         .warn_map_err(|err| Status::internal(format!("Failed to list every branch: {err}")))
+}
+
+/// The descriptive fields of `branch` and its latest revision, or `None` where the listing leaves
+/// the branch out ([`listed_record`]).
+///
+/// Not an `async fn`, which would hold a second copy of its arguments.
+#[allow(clippy::manual_async_fn)]
+fn list_branch(
+    repository: Arc<RepositoryContext>,
+    branch: BranchId,
+) -> impl Future<Output = Result<Option<BranchMetadata>, Status>> {
+    async move {
+        let read = match branch::metadata_stacked_in_debug(repository.clone(), branch).await {
+            Ok(metadata) => branch::branch_metadata(repository, branch, &metadata).await,
+            Err(err) => Err(err),
+        };
+        listed_record(read, "branch", branch)
+    }
 }
 
 /// Claims `name` for `default_branch`, the default branch the listing found missing, unless another

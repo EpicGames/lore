@@ -80,7 +80,9 @@ pub trait MutableStore: Send + Sync {
     /// Returns the mutable value stored for `key` with the type `key_type` within `partition`.
     ///
     /// Returns `StoreError::AddressNotFound` when the key holds zero.
-    /// Other errors indicate store inconsistency or inability to perform the load.
+    /// Other errors indicate store inconsistency or inability to perform the load. One
+    /// [`is_damaged`](lore_base::error::is_damaged) tells says that the value was read and can't be
+    /// used, which a listing leaves out, so a store answers none of those for a load that failed.
     async fn load(
         self: Arc<Self>,
         partition: Partition,

@@ -39,7 +39,10 @@ use tonic::Request;
 use tonic::metadata::MetadataValue;
 use tonic::transport::server::TcpConnectInfo;
 
+use crate::store::test_support::FAILED_READS;
+use crate::store::test_support::server_context;
 use crate::store::test_support::test_store_create;
+use crate::store::test_support::with_blob_fault;
 
 async fn create_test_branch(repository: &Arc<RepositoryContext>) -> BranchId {
     let branch_id = BranchId::from(uuid::Uuid::now_v7());
@@ -990,6 +993,76 @@ mod push {
             assert!(error.is_address_not_found(), "{error:?}");
         }))
         .await;
+    }
+
+    /// What a push of a merge holding a file reads of the merge and its parent.
+    #[derive(Clone, Copy, Debug)]
+    enum PushRead {
+        /// The state of the merge.
+        Incoming,
+        /// The state of its other parent.
+        OtherParent,
+        /// The node block addresses of the merge, which collecting its fragments reads.
+        NodeBlocks,
+    }
+
+    /// A push for which the store fails to read the pushed revision, its other parent or its tree
+    /// answers the failure, never `NOT_FOUND`, which would have the client create the branch again,
+    /// nor a missing fragment, which would have it send fragments the server holds.
+    ///
+    /// The clock is paused, so a throttled read's back-off passes at once.
+    #[tokio::test(start_paused = true)]
+    async fn a_push_whose_read_fails_answers_the_failure() {
+        for read in [
+            PushRead::Incoming,
+            PushRead::OtherParent,
+            PushRead::NodeBlocks,
+        ] {
+            for (fault, code) in FAILED_READS {
+                let repository_id = random::<RepositoryId>();
+                let (store, mutable_store, execution) =
+                    test_store_create().await.expect("Failed to create stores");
+
+                Box::pin(LORE_CONTEXT.scope(execution, async move {
+                    let context =
+                        server_context(store.clone(), mutable_store.clone(), repository_id);
+                    let branch = create_test_branch(&context).await;
+                    let other =
+                        serialize_revision(&context, branch, Hash::default(), Hash::default(), 1)
+                            .await;
+                    let merge = serialize_merge_with_a_file(
+                        &context,
+                        branch,
+                        Hash::default(),
+                        other.revision(),
+                    )
+                    .await;
+                    let hash = match read {
+                        PushRead::Incoming => merge.revision(),
+                        PushRead::OtherParent => other.revision(),
+                        PushRead::NodeBlocks => {
+                            let tree = merge.tree(context.clone()).await;
+                            tree.expect("the tree of the merge").hash_node
+                        }
+                    };
+                    let faulty = with_blob_fault(&store, repository_id, hash, fault).await;
+
+                    let pushed = push_revision(
+                        &server_context(faulty, mutable_store, repository_id),
+                        branch,
+                        merge.revision(),
+                    )
+                    .await;
+
+                    assert_eq!(
+                        pushed.map(drop).map_err(|status| status.code()),
+                        Err(code),
+                        "{read:?} {fault:?}"
+                    );
+                }))
+                .await;
+            }
+        }
     }
 
     /// A merge is verified against its second parent as well as its first, so a

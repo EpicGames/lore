@@ -251,8 +251,9 @@ fn remote_session<'a>(
 }
 
 /// `err` as an internal failure where the remote refused the connection or the request as
-/// unsupported. A read takes an internal failure as a miss, as it takes a remote it cannot reach,
-/// and fails on `NotSupported`, which it takes as a payload this build cannot decode.
+/// unsupported. A read takes `NotSupported` as a payload this build cannot decode, which a listing
+/// leaves out as damaged, and an internal failure as it takes a remote it cannot reach: as a miss,
+/// unless its context reads strictly.
 fn unsupported_as_internal(err: StoreError) -> StoreError {
     if err.is_not_supported() {
         return StoreError::internal_with_context(err, "remote refused the request as unsupported");
@@ -586,20 +587,27 @@ impl store::MutableStore for RemoteMutableStore {
         key
     }
 
+    /// A remote that refuses the load as unsupported fails it as internal
+    /// ([`unsupported_as_internal`]).
     async fn load(
         self: Arc<Self>,
         partition: Partition,
         key: Hash,
         key_type: KeyType,
     ) -> Result<Hash, StoreError> {
-        let session = self.session(partition).await?;
+        let session = self
+            .session(partition)
+            .await
+            .map_err(unsupported_as_internal)?;
         match session.mutable_load(&key, key_type).await {
             Err(err @ ProtocolError::NotFound(_)) => Err(missing_on_remote(
                 Address::zero_context_hash(key),
                 err,
                 "key missing on remote",
             )),
-            loaded => loaded.forward("Remote mutable load failed"),
+            loaded => loaded
+                .forward("Remote mutable load failed")
+                .map_err(unsupported_as_internal),
         }
     }
 

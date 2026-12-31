@@ -72,6 +72,7 @@ struct ThreadPoints {
     failed_syncs: Cell<usize>,
     failed_stats: Cell<usize>,
     failed_opens: Cell<usize>,
+    failed_decoders: Cell<usize>,
     transiently_failed_opens: Cell<usize>,
     transient_open_failure_hook: RefCell<Option<Box<dyn FnOnce()>>>,
     failed_directory_stats: Cell<usize>,
@@ -342,6 +343,17 @@ pub fn fail_packfile_opens(count: usize) {
 /// Whether this packfile open fails, as [`fail_packfile_opens`] asked.
 pub(crate) fn take_packfile_open_failure() -> bool {
     take_failure(|points| &points.failed_opens)
+}
+
+/// Makes the next `count` zstd decoders this thread takes unavailable, as when no memory is left for
+/// one.
+pub fn fail_decoders(count: usize) {
+    points(|points| points.failed_decoders.set(count));
+}
+
+/// Whether this thread gets no zstd decoder, as [`fail_decoders`] asked.
+pub(crate) fn take_decoder_failure() -> bool {
+    take_failure(|points| &points.failed_decoders)
 }
 
 /// Makes the next `count` attempts on this thread at opening a packfile fail transiently, as on
@@ -1418,6 +1430,66 @@ impl MutableStore for HookedStore {
             flushed();
         }
         Ok(())
+    }
+}
+
+/// What a store answers a read of one content address in a test of failing reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReadFault {
+    /// The read fails with an internal error.
+    Failed,
+    /// Every try of the read answers `SlowDown`.
+    Throttled,
+    /// The store holds a payload a byte shorter than the content its fragment claims.
+    Damaged,
+    /// The store doesn't hold the content.
+    Absent,
+}
+
+impl ReadFault {
+    /// `store`, its reads of `address` in `partition` answering as `self` says. Damaged content is
+    /// written over the content `store` holds there.
+    pub async fn apply(
+        self,
+        store: Arc<dyn ImmutableStore>,
+        partition: Partition,
+        address: Address,
+    ) -> Arc<dyn ImmutableStore> {
+        let failure = match self {
+            Self::Failed => StoreError::internal("a read the test fails"),
+            Self::Throttled => StoreError::from(lore_base::error::SlowDown),
+            Self::Absent => StoreError::from(lore_base::error::AddressNotFound::from(address)),
+            Self::Damaged => {
+                let held = store
+                    .clone()
+                    .get(partition, address)
+                    .await
+                    .expect("the store holds the content to damage");
+                let size_content = held.fragment.size_content;
+                let short = Bytes::from(vec![0xff; size_content as usize - 1]);
+                let claiming_more = Fragment {
+                    flags: 0,
+                    size_payload: short.len() as u32,
+                    size_content,
+                };
+                accepting_unvalidated_puts(store.clone().put(
+                    partition,
+                    address,
+                    claiming_more,
+                    Some(short),
+                    true,
+                ))
+                .await
+                .expect("writing the damaged payload");
+                return store;
+            }
+        };
+        HookedImmutableStore::wrap(store, move |call, read_partition, read| {
+            if call == ImmutableCall::Get && (read_partition, read) == (partition, address) {
+                return Err(failure.clone());
+            }
+            Ok(())
+        })
     }
 }
 

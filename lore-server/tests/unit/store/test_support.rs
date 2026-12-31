@@ -19,6 +19,7 @@ use lore_storage::StoreGetData;
 use lore_storage::StoreObliterateStats;
 use lore_storage::immutable_store::CopyBehavior;
 use lore_storage::local::immutable_store::ImmutableStoreCreateOptions;
+use lore_storage::test_util::ReadFault;
 
 /// An `ImmutableStore` that returns `SlowDown` on every operation.
 pub struct SlowDownImmutableStore;
@@ -1564,4 +1565,72 @@ impl lore_storage::MutableStore for MovingSwapStore {
     async fn flush(self: Arc<Self>, options: FlushOptions) -> Result<(), StoreError> {
         self.inner.clone().flush(options).await
     }
+}
+
+/// Each way a store fails the read of one record that a call can't do without, and the code the
+/// call answers.
+pub const FAILED_READS: [(ReadFault, tonic::Code); 3] = [
+    (ReadFault::Failed, tonic::Code::Internal),
+    (ReadFault::Throttled, tonic::Code::ResourceExhausted),
+    (ReadFault::Damaged, tonic::Code::Internal),
+];
+
+/// `immutable_store`, its reads of the blob `hash` names in repository `id` answering as `fault`
+/// says.
+pub async fn with_blob_fault(
+    immutable_store: &Arc<dyn ImmutableStore>,
+    id: lore_revision::lore::RepositoryId,
+    hash: lore_base::types::Hash,
+    fault: ReadFault,
+) -> Arc<dyn ImmutableStore> {
+    fault
+        .apply(
+            immutable_store.clone(),
+            id,
+            Address::zero_context_hash(hash),
+        )
+        .await
+}
+
+/// How many warnings in `logs` say that a listing left a damaged record out.
+pub fn damaged_records_logged(logs: &crate::log_capture::CapturedLogs) -> usize {
+    logs.lines()
+        .iter()
+        .filter(|line| {
+            line["level"] == "WARN"
+                && line["fields"]["message"] == "Listing without a damaged record"
+        })
+        .count()
+}
+
+/// Checks that `list`, a call whose reads run beside each other, fails where the load of `failing`
+/// fails only once its load of `held` has ended. It's given `mutable_store` with the one failing,
+/// and the other held until the check lets it go on.
+///
+/// Runs on a paused clock, which moves on only once every task waits.
+pub async fn check_a_failure_waits_for_the_reads_beside_it<T, F>(
+    mutable_store: Arc<dyn lore_storage::MutableStore>,
+    failing: lore_base::types::Hash,
+    held: lore_base::types::Hash,
+    list: impl FnOnce(Arc<dyn lore_storage::MutableStore>) -> F,
+) where
+    F: Future<Output = Result<T, tonic::Status>>,
+{
+    let gated = GatedLoadStore::passing_first(mutable_store, [held], 0);
+    let store = FailingLoadStore::for_key(
+        gated.clone(),
+        failing,
+        StoreError::internal("a load the test fails"),
+    );
+    let mut listing = std::pin::pin!(list(store));
+    let waited = tokio::time::timeout(std::time::Duration::from_secs(1), &mut listing).await;
+    assert!(
+        waited.is_err(),
+        "the call ended before the read it left running"
+    );
+
+    gated.open();
+    let answered = listing.await.map(drop).map_err(|status| status.code());
+
+    assert_eq!(answered, Err(tonic::Code::Internal));
 }

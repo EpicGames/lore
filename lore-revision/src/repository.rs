@@ -882,7 +882,8 @@ pub struct RepositoryContext {
     holds_its_sessions: bool,
     /// The endpoint the session pool is resolved through in place of the connection, if set.
     endpoint: Option<Arc<RemoteEndpoint>>,
-    /// Set by [`Self::reading_remote_only()`] and [`Self::strict_local_reads()`].
+    /// Set by [`Self::new_server_context()`], [`Self::reading_remote_only()`] and
+    /// [`Self::strict_local_reads()`].
     pub(crate) local_reads: LocalReads,
     /// Set by [`Self::with_remote_trust`]; `None` leaves the trust of the remote to the call's
     /// globals.
@@ -1600,7 +1601,9 @@ impl RepositoryContext {
 
     /// Create a server-side repository context without filesystem provider.
     ///
-    /// Server contexts don't need filesystem access as they operate on stores directly.
+    /// Server contexts don't need filesystem access as they operate on stores directly. They tell a
+    /// failed read from content the store doesn't hold ([`Self::strict_local_reads`]), and so do
+    /// the contexts made from them.
     pub fn new_server_context(
         immutable_store: Arc<dyn ImmutableStore>,
         mutable_store: Arc<dyn MutableStore>,
@@ -1628,7 +1631,7 @@ impl RepositoryContext {
             session_pool: Default::default(),
             holds_its_sessions: false,
             endpoint: None,
-            local_reads: LocalReads::Probe,
+            local_reads: LocalReads::Strict,
             remote_trust: None,
             lazy_session: Default::default(),
         }
@@ -6081,15 +6084,21 @@ pub async fn metadata_swap_hash(
 }
 
 /// The repository's name, description, default branch and creation, read from the repository
-/// metadata blob `metadata` names, as [`RepositoryMetadata::from_metadata`] reads them.
+/// metadata blob `metadata` names, as [`RepositoryMetadata::from_metadata`] reads them. A blob that
+/// lacks one it requires, or holds it as something else, fails as [`Damaged`].
 pub async fn metadata(
     repository: Arc<RepositoryContext>,
     metadata: Hash,
 ) -> Result<RepositoryMetadata, RepositoryError> {
     let metadata = Metadata::deserialize(repository, metadata)
         .await
-        .forward::<RepositoryError>("Repository not found")?;
-    RepositoryMetadata::from_metadata(&metadata)
+        .forward::<RepositoryError>("reading the repository metadata")?;
+    RepositoryMetadata::from_metadata(&metadata).map_err(|err| {
+        RepositoryError::internal_with_context(
+            Damaged::caused_by(err),
+            "the repository metadata lacks a value it requires",
+        )
+    })
 }
 
 impl RepositoryMetadata {
@@ -6273,7 +6282,7 @@ pub async fn id_from_name(
         .read_mutable_store()
         .load(RepositoryId::default(), key, key_type)
         .await
-        .forward::<RepositoryError>("Repository not found")?;
+        .forward::<RepositoryError>("looking the repository's name up")?;
     Ok(RepositoryId::from(id.to_context()))
 }
 

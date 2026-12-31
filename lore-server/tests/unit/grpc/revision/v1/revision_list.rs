@@ -2577,7 +2577,14 @@ fn strategy_header(
 }
 
 mod handler_on_child_branch {
+    use lore_storage::StoreError;
+    use lore_storage::test_util::HookedImmutableStore;
+    use lore_storage::test_util::ImmutableCall;
+    use lore_storage::test_util::ReadFault;
+
     use super::*;
+    use crate::store::test_support::server_context;
+    use crate::store::test_support::with_blob_fault;
 
     /// Parent branch `main` holds revisions 1..=250. The child branches from
     /// revision `branch_point` and gets `child_count` revisions of its own.
@@ -2610,6 +2617,34 @@ mod handler_on_child_branch {
 
         fn parent_signature(&self, number: u64) -> Hash {
             self.parent_signatures[250 - number as usize]
+        }
+
+        fn context(&self) -> Arc<RepositoryContext> {
+            server_context(
+                self.immutable_store.clone(),
+                self.mutable_store.clone(),
+                self.repository,
+            )
+        }
+
+        /// The newer cursor of the page `number` names on the child over `immutable_store`, or the
+        /// code the call fails with.
+        async fn forward_from(
+            &self,
+            number: u64,
+            immutable_store: Arc<dyn lore_storage::ImmutableStore>,
+        ) -> Result<Option<bytes::Bytes>, tonic::Code> {
+            handler(
+                make_request_identifier(self.repository, self.child, number),
+                immutable_store,
+                self.mutable_store.clone(),
+                DEFAULT_HISTORY_STEP_SIZE,
+                lore_server::grpc::server::RevisionListAcceleration::default(),
+                &make_instruments(),
+            )
+            .await
+            .map(|page| page.into_inner().signature_forward)
+            .map_err(|status| status.code())
         }
     }
 
@@ -2730,6 +2765,64 @@ mod handler_on_child_branch {
             assert_eq!(
                 Hash::from(response.signature_forward.expect("forward cursor").as_ref()),
                 first_signature,
+            );
+        })
+        .await;
+    }
+
+    /// The page that ends at the branch point, which the ancestor's cached list serves, has its
+    /// newer page on the child. A read of the ancestry that says so and fails, of the child's
+    /// metadata or of the branch point's state, fails the call, and damaged or absent metadata
+    /// answers the page without its newer cursor: never with the ancestor's next revision.
+    ///
+    /// The clock is paused, so a throttled read's back-off passes at once.
+    #[tokio::test(start_paused = true)]
+    async fn an_ancestry_that_fails_to_read_never_points_forward_into_the_ancestor() {
+        use tonic::Code;
+        let metadata_faults = [
+            (ReadFault::Failed, Err(Code::Internal)),
+            (ReadFault::Throttled, Err(Code::ResourceExhausted)),
+            (ReadFault::Damaged, Ok(None)),
+            (ReadFault::Absent, Ok(None)),
+        ];
+        for (fault, expected) in metadata_faults {
+            with_fixture(150, 10, |fixture| async move {
+                let metadata = branch::metadata_hash(fixture.context(), fixture.child)
+                    .await
+                    .expect("the child has metadata");
+                let faulty = with_blob_fault(
+                    &fixture.immutable_store,
+                    fixture.repository,
+                    metadata,
+                    fault,
+                )
+                .await;
+                assert_eq!(
+                    fixture.forward_from(150, faulty).await,
+                    expected,
+                    "{fault:?}"
+                );
+            })
+            .await;
+        }
+        with_fixture(150, 10, |fixture| async move {
+            let branch_point = fixture.parent_signature(150);
+            let failed = std::sync::atomic::AtomicBool::new(false);
+            let failing_once = HookedImmutableStore::wrap(
+                fixture.immutable_store.clone(),
+                move |call, _, address| {
+                    if call == ImmutableCall::Get
+                        && address.hash == branch_point
+                        && !failed.swap(true, std::sync::atomic::Ordering::Relaxed)
+                    {
+                        return Err(StoreError::internal("a read the test fails"));
+                    }
+                    Ok(())
+                },
+            );
+            assert_eq!(
+                fixture.forward_from(150, failing_once).await,
+                Err(Code::Internal)
             );
         })
         .await;
@@ -2998,9 +3091,12 @@ mod by_skipped_number {
     use lore_storage::test_util::HookedImmutableStore;
     use lore_storage::test_util::HookedStore;
     use lore_storage::test_util::ImmutableCall;
+    use lore_storage::test_util::ReadFault;
     use lore_storage::test_util::StoreCall;
 
     use super::*;
+    use crate::log_capture::CapturedLogs;
+    use crate::store::test_support::with_blob_fault;
 
     const LIST_CACHE_OFF: RevisionListAcceleration = RevisionListAcceleration {
         step_keys: true,
@@ -3695,69 +3791,171 @@ mod by_skipped_number {
         .await;
     }
 
-    /// A state the immutable store keeps asking the caller to slow down for
-    /// reads as missing on a server, where no remote is in reach. A walk
-    /// that needs it fails the request as internal, and one that does not
-    /// answers the page: never `NotFound` or another page.
+    /// The immutable store of `line`, whose reads of its revision `number` fail
+    /// with `failure`.
+    fn failing_state(
+        line: &Line,
+        number: u64,
+        failure: StoreError,
+    ) -> Arc<dyn lore_storage::ImmutableStore> {
+        let failing = line.line[&number];
+        HookedImmutableStore::wrap(line.immutable_store.clone(), move |call, _, address| {
+            if call == ImmutableCall::Get && address.hash == failing {
+                return Err(failure.clone());
+            }
+            Ok(())
+        })
+    }
+
+    /// A state the store fails to read, or asks the caller to slow down for,
+    /// fails a walk that needs it with that failure: never `NotFound` or
+    /// another page.
     ///
     /// The clock is paused, so the store's back-off between retries passes at once.
     #[tokio::test(start_paused = true)]
-    async fn a_state_the_store_slows_down_for_fails_only_the_walk_that_needs_it() {
-        let slowed = |line: &Line, number: u64| -> Arc<dyn lore_storage::ImmutableStore> {
-            let slowed = line.line[&number];
-            HookedImmutableStore::wrap(line.immutable_store.clone(), move |call, _, address| {
-                if call == ImmutableCall::Get && address.hash == slowed {
-                    return Err(StoreError::from(lore_base::error::SlowDown));
+    async fn a_state_that_fails_to_read_fails_the_walk_that_needs_it() {
+        for (failure, code) in [
+            (
+                StoreError::internal("failing a state"),
+                tonic::Code::Internal,
+            ),
+            (
+                StoreError::from(lore_base::error::SlowDown),
+                tonic::Code::ResourceExhausted,
+            ),
+        ] {
+            let failure = &failure;
+            with_jump(150, 399, 5, |line| async move {
+                for (case, acceleration, number) in [
+                    ("the skip pointer's revision", LIST_CACHE_OFF, 150),
+                    ("the walk from latest", SETTINGS[3], 402),
+                ] {
+                    let status = line
+                        .call_on(
+                            250,
+                            acceleration,
+                            failing_state(&line, number, failure.clone()),
+                            line.mutable_store.clone(),
+                        )
+                        .await
+                        .expect_err(case);
+                    assert_eq!(status.code(), code, "{case}");
                 }
-                Ok(())
             })
-        };
-        with_jump(150, 399, 5, |line| async move {
-            for (case, acceleration, number) in [
-                ("the skip pointer's revision", LIST_CACHE_OFF, 150),
-                ("the walk from latest", SETTINGS[3], 402),
-            ] {
+            .await;
+            with_jump(99, 104, 145, |line| async move {
                 let status = line
                     .call_on(
-                        250,
-                        acceleration,
-                        slowed(&line, number),
+                        102,
+                        LIST_CACHE_OFF,
+                        failing_state(&line, 150, failure.clone()),
                         line.mutable_store.clone(),
                     )
                     .await
-                    .expect_err(case);
-                assert_eq!(status.code(), tonic::Code::Internal, "{case}");
-            }
+                    .expect_err("the walk down from the skip pointer");
+                assert_eq!(status.code(), code);
+            })
+            .await;
+        }
+    }
+
+    /// A state that the walk to the newer page fails to read, here that of the
+    /// skip pointer it starts from, fails the request, and the log names what
+    /// failed it.
+    #[tokio::test]
+    async fn a_failed_walk_to_the_newer_page_logs_its_cause() {
+        with_jump(150, 399, 5, |line| async move {
+            let failing = failing_state(&line, 100, StoreError::internal("failing a state"));
+            let (logs, _guard) = CapturedLogs::start();
+
+            let status = handler(
+                make_request_signature(line.repository, line.line[&50]),
+                failing,
+                line.mutable_store.clone(),
+                DEFAULT_HISTORY_STEP_SIZE,
+                LIST_CACHE_OFF,
+                &make_instruments(),
+            )
+            .await
+            .expect_err("the walk to the newer page");
+
+            assert_eq!(status.code(), tonic::Code::Internal);
+            assert!(
+                logs.lines().iter().any(|line| line["level"] == "WARN"
+                    && line["fields"]["error"]
+                        .as_str()
+                        .is_some_and(|error| error.contains("failing a state"))),
+                "{:?}",
+                logs.lines()
+            );
         })
         .await;
-        with_jump(99, 104, 145, |line| async move {
+    }
+
+    /// A backfill of the list cache that fails to read a state leaves the page
+    /// to the walk down from the skip pointer, which needs no state of the
+    /// backfill. One the store asks to slow down fails the request with
+    /// `RESOURCE_EXHAUSTED`, as any throttled read of it does.
+    #[tokio::test(start_paused = true)]
+    async fn a_backfill_that_fails_to_read_a_state_fails_the_request_only_when_throttled() {
+        with_jump(99, 104, 245, |line| async move {
+            line.remove_segment(200).await;
+            let failing = failing_state(&line, 250, StoreError::internal("failing a state"));
+            let response = line
+                .call_on(102, SETTINGS[0], failing, line.mutable_store.clone())
+                .await
+                .expect("the walk down from the skip pointer answers");
+            assert_eq!(line.assert_answers(102, &response.into_inner()), run(99, 1));
+            assert!(!line.segment_cached(200).await);
+
+            let slowed = StoreError::from(lore_base::error::SlowDown);
             let status = line
                 .call_on(
                     102,
-                    LIST_CACHE_OFF,
-                    slowed(&line, 150),
-                    line.mutable_store.clone(),
-                )
-                .await
-                .expect_err("the walk down from the skip pointer");
-            assert_eq!(status.code(), tonic::Code::Internal);
-        })
-        .await;
-        with_jump(99, 104, 245, |line| async move {
-            line.remove_segment(200).await;
-            let response = line
-                .call_on(
-                    102,
                     SETTINGS[0],
-                    slowed(&line, 250),
+                    failing_state(&line, 250, slowed),
                     line.mutable_store.clone(),
                 )
                 .await
-                .expect("the walk down from the skip pointer needs no state of the backfill");
-            assert_eq!(line.assert_answers(102, &response.into_inner()), run(99, 1));
-            assert!(!line.segment_cached(200).await);
+                .expect_err("the backfill is throttled");
+            assert_eq!(status.code(), tonic::Code::ResourceExhausted);
         })
         .await;
+    }
+
+    /// Metadata of a page's first revision that fails to read, which names the
+    /// branch the newer page is on, fails the request rather than answers a
+    /// page without its newer cursor. Metadata that is damaged, or that the
+    /// store doesn't hold, answers the page without it.
+    #[tokio::test(start_paused = true)]
+    async fn a_page_whose_metadata_fails_to_read_never_lacks_its_newer_cursor_unsaid() {
+        for (fault, expected) in [
+            (ReadFault::Failed, Err(tonic::Code::Internal)),
+            (ReadFault::Throttled, Err(tonic::Code::ResourceExhausted)),
+            (ReadFault::Damaged, Ok(None)),
+            (ReadFault::Absent, Ok(None)),
+        ] {
+            with_jump(150, 399, 5, |line| async move {
+                let page = line
+                    .call(150, SETTINGS[3])
+                    .await
+                    .expect("the page lists")
+                    .into_inner();
+                assert!(page.signature_forward.is_some(), "the page has a newer one");
+                let metadata = Hash::from(page.items[0].metadata.as_ref());
+                let faulty =
+                    with_blob_fault(&line.immutable_store, line.repository, metadata, fault).await;
+
+                let answered = line
+                    .call_on(150, SETTINGS[3], faulty, line.mutable_store.clone())
+                    .await
+                    .map(|page| page.into_inner().signature_forward)
+                    .map_err(|status| status.code());
+
+                assert_eq!(answered, expected, "{fault:?}");
+            })
+            .await;
+        }
     }
 
     /// Sealing is best effort: a store that refuses every write still

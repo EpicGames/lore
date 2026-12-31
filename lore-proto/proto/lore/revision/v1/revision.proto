@@ -223,7 +223,8 @@ message RevisionListResponse {
   repeated lore.model.v1.RevisionItem items = 1;
   // Cursor (signature) to feed back as `start.signature` to fetch
   // the page of revisions newer than this one. Unset when no further
-  // newer revisions exist.
+  // newer revisions exist, and when the server's record of which branch
+  // holds them is damaged or missing.
   optional bytes signature_forward = 2;
   // Cursor (signature) to feed back as `start.signature` to fetch
   // the page of revisions older than this one. Unset when no further

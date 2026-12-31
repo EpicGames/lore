@@ -354,11 +354,10 @@ pub(crate) async fn store_cached_list(
 
 /// Walk `parent_self` from `anchor_hash`, pushing each visited revision in
 /// walk order. Stops when (a) a revision with number `<= stop_below` is
-/// pushed, (b) the parent chain reaches the root (zero hash), (c) the walk
-/// exceeds `max_items`, or (d) a state deserialization fails. Cases (a) and
-/// (b) set `reached_terminator = true`, signalling that the lowest segment
-/// touched is fully traversed. A store asking the caller to back off, or a
-/// cancelled read, aborts the walk instead of reporting a partial traversal.
+/// pushed, (b) the parent chain reaches the root (zero hash), or (c) the walk
+/// exceeds `max_items`. Cases (a) and (b) set `reached_terminator = true`,
+/// signalling that the lowest segment touched is fully traversed. A state that
+/// fails to read fails the walk with the read's error.
 pub(crate) async fn walk_segment_revisions(
     repository: &Arc<RepositoryContext>,
     anchor_hash: Hash,
@@ -374,11 +373,7 @@ pub(crate) async fn walk_segment_revisions(
             reached_terminator = true;
             break;
         }
-        let state = match State::deserialize(repository.clone(), hash).await {
-            Ok(state) => state,
-            Err(err) if err.is_slow_down_or_cancelled() => return Err(err),
-            Err(_) => break,
-        };
+        let state = State::deserialize(repository.clone(), hash).await?;
         let number = state.revision_number();
         items.push(branch::CachedRevisionItem {
             number,

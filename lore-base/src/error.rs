@@ -62,11 +62,13 @@
 use std::borrow::Cow;
 use std::convert::Infallible;
 use std::fmt;
+use std::sync::Arc;
 
 use lore_error_set::ErrorSet;
 use lore_error_set::FfiError;
 use lore_error_set::ForwardAny;
 use lore_error_set::Has;
+use lore_error_set::Internal;
 use thiserror::Error;
 
 /// Scopes `#[ffi_code(N)]` to this module.
@@ -547,6 +549,71 @@ fn format_available_plugins(plugins: &[String]) -> String {
     } else {
         plugins.join(", ")
     }
+}
+
+/// Whether `error`, the failure of a read, says that the record or the content read doesn't exist,
+/// as opposed to a read that failed.
+pub fn is_absent<E: FfiError>(error: &E) -> bool {
+    matches!(
+        error.ffi_code(),
+        NotFound::FFI_CODE
+            | AddressNotFound::FFI_CODE
+            | PayloadNotFound::FFI_CODE
+            | NodeNotFound::FFI_CODE
+            | LinkNotFound::FFI_CODE
+            | BranchNotFound::FFI_CODE
+            | RevisionNotFound::FFI_CODE
+            | RepositoryNotFound::FFI_CODE
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Damaged content
+//
+// The content of one record that was read and can't be used. It takes no code.
+// ---------------------------------------------------------------------------
+
+/// Stored content that was read and can't be used: a payload whose sizes disagree with its fragment
+/// or that doesn't decompress, or content that doesn't hold what it is read as. An error set
+/// carries it as the source of its internal error, where [`is_damaged`] finds it, so a consumer of
+/// the C API reads an internal error.
+#[derive(Debug, Error)]
+pub enum Damaged {
+    /// What a check of the content found.
+    #[error("{0}")]
+    Found(Cow<'static, str>),
+    /// The error that reading or decoding the content ended with.
+    #[error(transparent)]
+    Error(Box<dyn std::error::Error + Send + Sync>),
+}
+
+impl Damaged {
+    /// The internal error of an error set for damaged content, for what a check `found`. It
+    /// allocates what [`Internal::msg`] does, and nothing for a literal's text.
+    #[track_caller]
+    pub fn internal<Set: From<Internal>>(found: impl Into<Cow<'static, str>>) -> Set {
+        Set::from(Internal::new(Arc::new(Self::Found(found.into()))))
+    }
+
+    /// Damaged content, for the `error` that reading or decoding it ended with, which an error set
+    /// takes as the source of an internal error with a context of its own.
+    pub fn caused_by(error: impl std::error::Error + Send + Sync + 'static) -> Self {
+        Self::Error(Box::new(error))
+    }
+}
+
+/// Whether `error`, the failure of a read, says that the store holds what was read and it can't be
+/// used, as opposed to a read that failed: `error` carries [`Damaged`], or is [`Oversized`] for
+/// content larger than what it is read as, [`NotSupported`] for content in a form this build
+/// doesn't read, or [`InvalidNodeHierarchy`] for nodes that don't make a tree.
+pub fn is_damaged<E: FfiError + std::error::Error + 'static>(error: &E) -> bool {
+    let error_code = error.ffi_code();
+    let error: &(dyn std::error::Error + 'static) = error;
+    matches!(
+        error_code,
+        Oversized::FFI_CODE | NotSupported::FFI_CODE | InvalidNodeHierarchy::FFI_CODE
+    ) || std::iter::successors(Some(error), |error| error.source())
+        .any(<dyn std::error::Error>::is::<Damaged>)
 }
 
 // ---------------------------------------------------------------------------

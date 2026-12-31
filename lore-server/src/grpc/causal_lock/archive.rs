@@ -4,6 +4,7 @@
 
 use std::sync::Arc;
 
+use lore_base::error::is_absent;
 use lore_revision::branch;
 use lore_revision::branch::BranchError;
 use lore_revision::lock::causal::HeldFilter;
@@ -13,6 +14,7 @@ use lore_revision::metadata::Metadata;
 use lore_revision::repository::RepositoryContext;
 use tokio_stream::StreamExt;
 use tonic::Status;
+use tracing::warn;
 
 use super::acquire::read_status;
 use crate::grpc::lock_service::handle_lock_error;
@@ -20,15 +22,17 @@ use crate::lock::causal::CausalStore;
 
 /// Refuses with `FAILED_PRECONDITION` to archive `branch` while it holds a lock or a reservation in
 /// `causal`, which its holder releases or concludes, or an `Owner` or `Admin` force-releases. A
-/// server without a causal lock store, a branch without metadata, and a branch an archive would
-/// find archived already ([`awaits_archive`]) refuse nothing, so an archive sent again answers as
-/// the first did whatever the lock store answers. The archive's own refusals win, answered as
-/// `refused` maps them: a protected branch or one without a branch point is refused before the lock
-/// store is asked ([`branch::refuse_unarchivable`], from the metadata held, no read), and the
-/// repository's default branch where the store finds a lock or fails ([`branch::refuse_default`],
-/// two reads, only on that path, its future boxed: a cold path), so the path where the branch holds
-/// no lock reads nothing more. A restore or a rename that lands between that check and the archive
-/// can leave a branch archived with no listing of its locks.
+/// server without a causal lock store, a branch whose metadata, or the pointer to it, the store
+/// doesn't hold, which the archive answers for, and a branch an archive would find archived already
+/// ([`awaits_archive`]) refuse nothing, so an archive sent again answers as the first did whatever
+/// the lock store answers. The archive's own refusals win, answered as `refused` maps them: a
+/// protected branch or one without a branch point is refused before the lock store is asked
+/// ([`branch::refuse_unarchivable`], from the metadata held, no read), and the repository's default
+/// branch where the store finds a lock or fails ([`branch::refuse_default`], two reads, only on that
+/// path, its future boxed: a cold path), so the path where the branch holds no lock reads nothing
+/// more. Where those reads fail, the lock store's answer stands, and the failure is logged. A
+/// restore or a rename that lands between that check and the archive can leave a branch archived
+/// with no listing of its locks.
 ///
 /// Reads the branch's metadata where the caller hasn't passed it as `metadata`, and its scope from
 /// it, then lists the branch's locks in the store's index of held locks, which stops at the first
@@ -57,7 +61,7 @@ pub(crate) async fn refuse_while_locked(
                 read = metadata;
                 &read
             }
-            Err(error) if error.is_branch_not_found() => return Ok(()),
+            Err(error) if is_absent(&error) => return Ok(()),
             Err(error) => return Err(read_status(&error)),
         },
     };
@@ -83,10 +87,14 @@ pub(crate) async fn refuse_while_locked(
         },
         Err(error) => handle_lock_error(&error),
     };
-    Box::pin(branch::refuse_default(&repository, branch, metadata))
-        .await
-        .map_err(|error| refused(branch, error))?;
-    Err(refusal)
+    match Box::pin(branch::refuse_default(&repository, branch, metadata)).await {
+        Err(error) if error.is_delete_default() => Err(refused(branch, error)),
+        Err(error) => {
+            warn!(?error, %branch, "Failed to read whether the branch is the default one");
+            Err(refusal)
+        }
+        Ok(()) => Err(refusal),
+    }
 }
 
 /// Whether an archive of `branch`, whose metadata is `metadata`, has anything to do: a restore it

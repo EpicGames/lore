@@ -1292,7 +1292,8 @@ pub(crate) async fn resolve_remote_latest(
 }
 
 /// The latest revision of `branch` in the local store, or zero where the branch has metadata but no
-/// latest. A refusal of the caller and a cancel of the call fail the read.
+/// latest. A read that fails, a refusal of the caller and a cancel of the call among them, fails,
+/// but a value the local store lacks and the remote doesn't answer for reads as absent.
 pub async fn load_latest(
     repository: Arc<RepositoryContext>,
     branch: BranchId,
@@ -1306,8 +1307,8 @@ pub async fn load_latest(
             // In case no revision is yet pushed return a zero hash
             match metadata_hash(repository, branch).await {
                 Ok(_metadata) => Ok(Hash::default()),
-                Err(failed) if refused_or_cancelled(&failed) => Err(failed),
-                Err(_) => Err(err),
+                Err(failed) if is_absent(&failed) => Err(err),
+                Err(failed) => Err(failed),
             }
         }
         Err(err) => Err(err),
@@ -1983,13 +1984,33 @@ async fn resolve_default(
     })
 }
 
-pub async fn load_metadata(
+/// The branch metadata blob `hash` names, read through `repository`. Where no remote is in reach, a
+/// failed or corrupt local read fails with its own error in every context, and only a blob the
+/// store doesn't hold is `AddressNotFound`.
+///
+/// Returns the read's future with the error mapped onto its output, without a future of its own.
+#[inline]
+pub fn load_metadata(
     repository: Arc<RepositoryContext>,
     hash: Hash,
-) -> Result<Metadata, BranchError> {
-    Metadata::deserialize(repository, hash)
-        .await
-        .forward::<BranchError>("Failed to deserialize branch metadata")
+) -> impl Future<Output = Result<Metadata, BranchError>> {
+    futures::FutureExt::map(strict_metadata(repository, hash), |read| {
+        read.forward::<BranchError>("Failed to deserialize branch metadata")
+    })
+}
+
+/// The metadata blob `hash` names, a branch's or the repository's, as [`load_metadata`] reads it.
+///
+/// Returns the read's future, without a future of its own.
+#[inline]
+fn strict_metadata(
+    repository: Arc<RepositoryContext>,
+    hash: Hash,
+) -> impl Future<Output = Result<Metadata, MetadataError>> {
+    let options = immutable::read_options_from_repository(&repository)
+        .with_cache()
+        .with_strict_local();
+    Metadata::deserialize_with(repository, hash, options)
 }
 
 /// The metadata of `branch`, read through `repository` from the local store alone: the value of its
@@ -2698,6 +2719,9 @@ pub struct CreatedBranch {
 /// A name that isn't valid, or a zero `branch`, fails with [`InvalidArguments`] before anything is
 /// written. In step 3, a parent that is zero, the branch itself, or a personal branch, or a zero
 /// parent revision on a branch other than the default branch, fails with [`InvalidArguments`] too.
+/// A parent whose metadata fails to read fails the create with the read's error, while one that
+/// has none is taken as it is, and so is one whose metadata pointer the local store lacks and the
+/// remote doesn't answer.
 #[allow(clippy::too_many_arguments)]
 pub async fn create_at(
     repository: Arc<RepositoryContext>,
@@ -2766,21 +2790,21 @@ pub async fn create_at(
                     }));
                 }
 
-                if let Ok(parent_metadata) =
-                    branch::metadata(repository.clone(), parent.branch).await
-                {
-                    let parent_category =
-                        branch::category(&parent_metadata).unwrap_or(branch::default_category());
-                    if parent_category == branch::personal_category() {
-                        lore_error!("Branch cannot have a personal branch as parent");
-                        return Err(BranchError::from(InvalidArguments {
-                            reason: format!("the parent branch {} is personal", parent.branch),
-                        }));
+                match branch::metadata(repository, parent.branch).await {
+                    Ok(parent_metadata) => {
+                        let parent_category = branch::category(&parent_metadata)
+                            .unwrap_or(branch::default_category());
+                        if parent_category == branch::personal_category() {
+                            lore_error!("Branch cannot have a personal branch as parent");
+                            return Err(BranchError::from(InvalidArguments {
+                                reason: format!("the parent branch {} is personal", parent.branch),
+                            }));
+                        }
                     }
-                } else {
-                    lore_warn!(
+                    Err(err) if is_absent(&err) => lore_warn!(
                         "Could not get branch metadata to check for branch category, parent does not exist"
-                    );
+                    ),
+                    Err(err) => return Err(err),
                 }
             }
 
@@ -3294,7 +3318,7 @@ fn check_restore(
             }
             if !dry_run {
                 let pending = pending.to_string();
-                settle_pending_restore(
+                let settled = settle_pending_restore(
                     repository.clone(),
                     branch,
                     read,
@@ -3303,6 +3327,7 @@ fn check_restore(
                     &pending,
                 )
                 .await?;
+                record::Settled::check_release(settled)?;
                 return Ok(RestoreCheck::Settled);
             }
             freed = Some(pending.to_string());
@@ -3479,7 +3504,7 @@ fn settle_pending_restore<'a>(
     read_locally: bool,
     metadata: Metadata,
     pending: &'a str,
-) -> impl Future<Output = Result<Option<(Hash, bool)>, BranchError>> + 'a {
+) -> impl Future<Output = Result<Option<record::Settled<BranchError>>, BranchError>> + 'a {
     record::settle::<Branches>(
         repository,
         branch,
@@ -3573,11 +3598,12 @@ async fn settle_local_restore(
             }
             return Ok(read);
         };
-        if let Some((settled, _released)) =
+        if let Some(settled) =
             settle_pending_restore(repository.clone(), branch, read, true, metadata, &pending)
                 .await?
         {
-            return Ok(settled);
+            settled.released?;
+            return Ok(settled.metadata);
         }
         read = match mutable_load(repository.clone(), METADATA, branch).await {
             Ok(read) => read,
@@ -5604,15 +5630,15 @@ pub async fn archives_locally(
 }
 
 /// Archives `branch` with [`archive_record`]. Refuses a protected branch, the default branch and a
-/// branch without a branch point. Checks no current anchor and sends no event. The name in the
-/// branch's metadata must map to the branch, as [`load_name_to_id`] looks it up, and otherwise the
-/// branch is archived already. A remote that refuses the lookup, or a failed read of the branch's
-/// metadata, of the name's mapping or of the derived id's latest or metadata, fails the archive
-/// with that error. A branch whose local store maps its name to nothing, and whose name the
-/// remote's mapping or the id derived from the name maps to it, is archived again: the lookup
-/// caches that mapping and the remote's metadata. Metadata that says the branch is archived while
-/// its name maps to it, as an older version's restore or an archive that stopped between its swap
-/// and its release leaves it, is archived the same way.
+/// branch without a branch point, and fails where the metadata those checks read fails to read.
+/// Checks no current anchor and sends no event. The name in the branch's metadata must map to the
+/// branch, as [`load_name_to_id`] looks it up, and otherwise the branch is archived already. A
+/// remote that refuses the lookup, or a failed read of the name's mapping or of the derived id's
+/// latest or metadata, fails the archive with that error. A branch whose local store maps its name
+/// to nothing, and whose name the remote's mapping or the id derived from the name maps to it, is
+/// archived again: the lookup caches that mapping and the remote's metadata. Metadata that says the
+/// branch is archived while its name maps to it, as an older version's restore or an archive that
+/// stopped between its swap and its release leaves it, is archived the same way.
 ///
 /// Metadata that records a restore in progress, or one that stopped ([`RESTORING`]), is settled
 /// ([`settle_pending_restore`]): the archive swaps the record out and releases the name it names,
@@ -5633,7 +5659,9 @@ pub async fn archives_locally(
 /// Once a settle has released a claim, a read that fails, other than as refused or cancelled, counts
 /// as the name mapping to the branch. A lookup that fails after a settle released the last name that
 /// mapped to the branch answers [`Archived::Now`] where nothing changed the metadata since
-/// ([`reads_as_unmapped`]). Otherwise it fails the archive with its error.
+/// ([`reads_as_unmapped`]). Otherwise it fails the archive with its error. A call the store throttles
+/// once a settle has swapped the record out fails the archive as internal ([`not_to_retry`]).
+/// Whether the branch is the default one is read once, before any settle.
 ///
 /// Returns the archive's future with its answer, without a future of its own.
 pub fn archive_local(
@@ -5643,6 +5671,17 @@ pub fn archive_local(
     futures::FutureExt::map(archive_loop(repository, branch, false), |archived| {
         archived.map(|(archived, _, _)| archived)
     })
+}
+
+/// The error of an archive that a call which failed with `err` ends after a settle wrote: an internal
+/// error for one the store throttled, and `err` for any other. An archive sent again can find that
+/// the restore's claim was the last name of the branch, and answer [`Archived::Already`].
+fn not_to_retry(err: BranchError) -> BranchError {
+    if err.is_slow_down() {
+        BranchError::internal_with_context(err, "archiving a branch whose restore was settled")
+    } else {
+        err
+    }
 }
 
 /// What the settles of an archive left of the names that mapped to its branch.
@@ -5672,6 +5711,16 @@ impl SettledNames {
             }
         } else {
             self
+        }
+    }
+
+    /// The error of an archive that fails with `err`: `err` itself, or, once it settled a restore,
+    /// what [`not_to_retry`] makes of it.
+    fn failure(self, err: BranchError) -> BranchError {
+        if self == Self::Unsettled {
+            err
+        } else {
+            not_to_retry(err)
         }
     }
 
@@ -5709,7 +5758,12 @@ fn archive_loop(
         let archived = loop {
             let (read_locally, branch_metadata) = {
                 let (found, read_locally, branch_metadata) =
-                    archivable_metadata(&repository, branch).await?;
+                    archivable_metadata(&repository, branch)
+                        .await
+                        .map_err(|err| names.failure(err))?;
+                if read.is_zero() {
+                    refuse_default(&repository, branch, &branch_metadata).await?;
+                }
                 if found != read {
                     names = names.changed();
                 }
@@ -5717,20 +5771,25 @@ fn archive_loop(
                 (read_locally, branch_metadata)
             };
             let branch_name = name(&branch_metadata).unwrap_or_default().to_string();
+            if branch_name.is_empty() {
+                return Err(BranchError::from(BranchNotFound {
+                    branch: branch.to_string(),
+                }));
+            }
             #[cfg(feature = "test-util")]
             crate::test_util::branch_step(crate::test_util::BranchStep::ArchiveMetadataRead).await;
             if restoring(&branch_metadata).is_some() {
                 let held = match local_name_mapping(repository.clone(), &branch_name).await {
                     Ok(held) => held == branch,
                     Err(err) if names.released() && !refused_or_cancelled(&err) => true,
-                    Err(err) => return Err(err),
+                    Err(err) => return Err(names.failure(err)),
                 };
                 if discards {
                     break (Archived::Now, branch_name, read_locally);
                 }
                 let pending = restoring(&branch_metadata).unwrap_or_default().to_string();
                 let own_name_held = held && !fold_eq(&pending, &branch_name);
-                if let Some((written, released)) = settle_pending_restore(
+                if let Some(settled) = settle_pending_restore(
                     repository.clone(),
                     branch,
                     read,
@@ -5738,10 +5797,11 @@ fn archive_loop(
                     branch_metadata,
                     &pending,
                 )
-                .await?
+                .await
+                .map_err(|err| names.failure(err))?
                 {
-                    read = written;
-                    names = if released || names.released() {
+                    read = settled.metadata;
+                    names = if settled.released.map_err(not_to_retry)? || names.released() {
                         SettledNames::Released { own_name_held }
                     } else {
                         SettledNames::Unclaimed
@@ -5761,7 +5821,7 @@ fn archive_loop(
                 match load_name_to_id_located(repository.clone(), &branch_name).await {
                     Ok((held, from_remote)) => (held == branch, from_remote),
                     Err(err) if reads_as_unmapped(&err, names.all_released()) => (false, false),
-                    Err(err) => return Err(err),
+                    Err(err) => return Err(names.failure(err)),
                 };
             if !mapped {
                 if names.released() {
@@ -5797,7 +5857,7 @@ fn archive_loop(
                     );
                     names = names.changed();
                 }
-                Err(err) => return Err(err),
+                Err(err) => return Err(names.failure(err)),
             }
         };
         Ok(archived)
@@ -5844,29 +5904,42 @@ pub fn refuse_unarchivable(branch: BranchId, metadata: &Metadata) -> Result<(), 
 
 /// Refuses, as [`archive_local`] does, to archive `branch`, whose metadata is `metadata`, where it
 /// is the repository's default branch ([`DeleteDefault`]). Reads the repository's metadata pointer
-/// and its blob; a failed read refuses nothing, as the archive's check doesn't.
+/// and its blob, and fails where either fails to read. A repository without metadata, or whose
+/// metadata the store doesn't hold or names no default branch, refuses nothing, and nor does one
+/// whose pointer the local store lacks and the remote doesn't answer.
 pub async fn refuse_default(
     repository: &Arc<RepositoryContext>,
     branch: BranchId,
     metadata: &Metadata,
 ) -> Result<(), BranchError> {
-    if let Ok(repository_metadata) = repository::metadata_hash(repository.clone()).await
-        && let Ok(repository_metadata) =
-            repository::metadata(repository.clone(), repository_metadata).await
-        && repository_metadata.default_branch == branch
-    {
-        return Err(BranchError::from(DeleteDefault {
+    let repository_metadata = match repository::metadata_hash(repository.clone()).await {
+        Ok(hash) => strict_metadata(repository.clone(), hash)
+            .await
+            .forward::<BranchError>("reading the repository metadata"),
+        Err(err) => Err(err).forward::<BranchError>("reading the repository metadata pointer"),
+    };
+    let default_branch = match repository_metadata {
+        Ok(repository_metadata) => repository_metadata.get_context(repository::DEFAULT_BRANCH),
+        Err(err) if is_absent(&err) => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    match default_branch {
+        Ok(default_branch) if default_branch == branch => Err(BranchError::from(DeleteDefault {
             branch: refused_name(branch, metadata),
-        }));
+        })),
+        Err(err) if !err.is_file_not_found() => {
+            Err(err).forward::<BranchError>("reading the repository's default branch")
+        }
+        _ => Ok(()),
     }
-    Ok(())
 }
 
 /// The metadata of `branch`, as [`load_local_or_remote`] reads it, with its hash and whether the
-/// read was local, where [`archive_local`] may archive the branch. A protected branch and one
-/// without a branch point are refused ([`refuse_unarchivable`]), then the default branch
-/// ([`refuse_default`]). A branch without metadata, or whose metadata holds no name, fails with
-/// [`BranchNotFound`] naming the branch, and a failed read of the metadata with its own error.
+/// read was local, where the metadata lets [`archive_local`] archive the branch. A protected branch
+/// and one without a branch point are refused ([`refuse_unarchivable`]). A branch without metadata
+/// fails with [`BranchNotFound`] naming the branch, as does one whose metadata pointer the local
+/// store lacks and the remote doesn't answer. A failed read of the metadata fails with its own
+/// error, and metadata the store doesn't hold with `AddressNotFound`.
 async fn archivable_metadata(
     repository: &Arc<RepositoryContext>,
     branch: BranchId,
@@ -5875,12 +5948,6 @@ async fn archivable_metadata(
         load_local_or_remote(repository.clone(), BranchValue::Metadata, branch).await?;
     let branch_metadata = load_metadata(repository.clone(), read).await?;
     refuse_unarchivable(branch, &branch_metadata)?;
-    refuse_default(repository, branch, &branch_metadata).await?;
-    if name(&branch_metadata).unwrap_or_default().is_empty() {
-        return Err(BranchError::from(BranchNotFound {
-            branch: branch.to_string(),
-        }));
-    }
     Ok((read, read_locally, branch_metadata))
 }
 

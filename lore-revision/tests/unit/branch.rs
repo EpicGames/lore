@@ -15,6 +15,7 @@ use lore_base::error::BranchNotFound;
 use lore_base::error::Cancelled;
 use lore_base::error::Disconnected;
 use lore_base::error::NotAuthorized;
+use lore_base::error::SlowDown;
 use lore_base::lore_spawn;
 use lore_base::lore_spawn_blocking;
 use lore_base::runtime::LORE_CONTEXT;
@@ -40,6 +41,7 @@ use lore_revision::node::NodeFlags;
 use lore_revision::node::ROOT_NODE;
 use lore_revision::relay::EventDispatcher;
 use lore_revision::repository::BranchSwitchOptions;
+use lore_revision::repository::LocalReads;
 use lore_revision::repository::RepositoryContext;
 use lore_revision::repository::SALT_LORE;
 use lore_revision::revision;
@@ -73,6 +75,7 @@ use lore_storage::test_util::Answered;
 use lore_storage::test_util::HookedImmutableStore;
 use lore_storage::test_util::HookedStore;
 use lore_storage::test_util::ImmutableCall;
+use lore_storage::test_util::ReadFault;
 use lore_storage::test_util::StoreCall;
 use lore_storage::test_util::answered;
 
@@ -5975,6 +5978,101 @@ async fn an_archive_whose_lookup_fails_after_its_settle_still_answers_what_it_ar
     .await;
 }
 
+/// An archive that settled a stopped restore isn't to be retried: the restore's claim can be the last
+/// name of the branch, and an archive sent again then answers that the branch is archived already.
+/// So a call the store throttles after the settle's swap, in the settle's own release or after it,
+/// fails the archive as internal. The check for the default branch, made before the settle, isn't
+/// made again.
+#[tokio::test]
+async fn an_archive_throttled_after_its_settle_is_not_to_be_retried() {
+    Box::pin(with_execution(async {
+        for (call, key_type, number, own_name_held, archives) in [
+            (StoreCall::Load, KeyType::BranchMetadata, 1, false, false),
+            (
+                StoreCall::CompareAndSwap,
+                KeyType::BranchId,
+                0,
+                false,
+                false,
+            ),
+            (StoreCall::Load, KeyType::BranchMetadata, 2, false, false),
+            (StoreCall::Load, KeyType::BranchId, 1, true, false),
+            (
+                StoreCall::CompareAndSwap,
+                KeyType::BranchMetadata,
+                1,
+                true,
+                false,
+            ),
+            (StoreCall::Load, KeyType::RepositoryMetadata, 1, false, true),
+        ] {
+            let case = format!("{call:?} {number} of {key_type:?}");
+            let armed = Arc::new(AtomicBool::new(false));
+            let calls = AtomicUsize::new(0);
+            let throttles = armed.clone();
+            let repository = hooked_repository(move |made, _key, of| {
+                if (made, of) == (call, key_type)
+                    && throttles.load(Ordering::SeqCst)
+                    && calls.fetch_add(1, Ordering::SeqCst) == number
+                {
+                    return Err(StoreError::from(SlowDown));
+                }
+                Ok(())
+            })
+            .await;
+            Start::Stopped.prepare(&repository).await;
+            if own_name_held {
+                claim_name(
+                    repository.clone(),
+                    OLD,
+                    BranchId::default(),
+                    branch_id(RACED),
+                )
+                .await
+                .expect("an unclaimed name is claimed");
+            }
+            armed.store(true, Ordering::SeqCst);
+
+            let archived = archive_local(repository.clone(), branch_id(RACED)).await;
+
+            if archives {
+                assert_eq!(archived.ok(), Some(Archived::Now), "{case}");
+            } else {
+                assert!(
+                    archived.as_ref().is_err_and(BranchError::is_internal),
+                    "{case}: got {archived:?}"
+                );
+            }
+        }
+    }))
+    .await;
+}
+
+/// An archive the store throttles before its settle's swap changed nothing, and is to be retried.
+#[tokio::test]
+async fn an_archive_throttled_before_its_settle_is_to_be_retried() {
+    Box::pin(with_execution(async {
+        for key_type in [KeyType::BranchMetadata, KeyType::RepositoryMetadata] {
+            let armed = Arc::new(AtomicBool::new(false));
+            let slow_down = || StoreError::from(SlowDown);
+            let first_load = failing_numbered_loads(key_type, armed.clone(), 0..1, slow_down);
+            let repository = hooked_repository(first_load).await;
+            Start::Stopped.prepare(&repository).await;
+            armed.store(true, Ordering::SeqCst);
+
+            let archived = archive_local(repository.clone(), branch_id(RACED)).await;
+            let retried = archive_local(repository.clone(), branch_id(RACED)).await;
+
+            assert!(
+                archived.as_ref().is_err_and(BranchError::is_slow_down),
+                "{key_type:?}: got {archived:?}"
+            );
+            assert_eq!(retried.ok(), Some(Archived::Now), "{key_type:?}");
+        }
+    }))
+    .await;
+}
+
 /// The writes another writer makes after a call of the archive: the call and the type of its key,
 /// then each key with its value and type, or with `None` for the value it held before the last one.
 type LaterWrites = (StoreCall, KeyType, Vec<(Hash, Option<Hash>, KeyType)>);
@@ -8836,4 +8934,399 @@ async fn a_merge_into_refuses_a_target_this_branch_has_not_merged() {
             }
         })
         .await;
+}
+
+/// A context over the stores of `repository`, with no remote, whose local reads are `local_reads`
+/// and whose reads of the blob `hash` names answer as `fault` says.
+async fn with_blob_fault(
+    repository: &Arc<RepositoryContext>,
+    hash: Hash,
+    fault: ReadFault,
+    local_reads: LocalReads,
+) -> Arc<RepositoryContext> {
+    let immutable = fault
+        .apply(
+            repository.immutable_store(),
+            repository.id,
+            Address::zero_context_hash(hash),
+        )
+        .await;
+    let mut context = RepositoryContext::new_null_context(
+        immutable,
+        repository
+            .try_mutable_store_arc()
+            .expect("a null context holds a write token"),
+        allow_all_repositories(),
+    );
+    context.local_reads = local_reads;
+    Arc::new(context)
+}
+
+/// A client's context over the stores of `repository`, whose local store lacks the blob `hash` names
+/// and whose remote can't be reached.
+async fn with_blob_at_an_unreachable_remote(
+    repository: &Arc<RepositoryContext>,
+    hash: Hash,
+) -> Arc<RepositoryContext> {
+    let immutable = ReadFault::Absent
+        .apply(
+            repository.immutable_store(),
+            repository.id,
+            Address::zero_context_hash(hash),
+        )
+        .await;
+    Arc::new(
+        RepositoryContext::new_with_state(
+            None,
+            immutable,
+            repository
+                .try_mutable_store_arc()
+                .expect("a null context holds a write token"),
+            repository.id,
+            lore_revision::instance::InstanceId::default(),
+            lore_revision::repository::RemoteState::Failed(ProtocolError::from(Disconnected)),
+            Arc::default(),
+            None,
+        )
+        .with_write_token(in_memory::token()),
+    )
+}
+
+/// Each of `cases` with the local reads of a server's context, then with those of a client's.
+fn with_each_local_reads<T: Copy>(
+    cases: impl IntoIterator<Item = T>,
+) -> impl Iterator<Item = (T, LocalReads)> {
+    cases
+        .into_iter()
+        .flat_map(|case| [(case, LocalReads::Strict), (case, LocalReads::Probe)])
+}
+
+/// A context over the stores of `repository`, whose loads of the keys `fails` takes fail with an
+/// internal error.
+fn with_failing_loads(
+    repository: &Arc<RepositoryContext>,
+    fails: impl Fn(Hash, KeyType) -> bool + Send + Sync + 'static,
+) -> Arc<RepositoryContext> {
+    Arc::new(RepositoryContext::new_null_context(
+        repository.immutable_store(),
+        HookedStore::wrap(
+            repository
+                .try_mutable_store_arc()
+                .expect("a null context holds a write token"),
+            move |call, key, key_type| {
+                if call == StoreCall::Load && fails(key, key_type) {
+                    return Err(StoreError::internal("a load the test fails"));
+                }
+                Ok(())
+            },
+            None,
+        ),
+        allow_all_repositories(),
+    ))
+}
+
+/// An archive of a live branch whose metadata key or blob fails to read, or whose blob is damaged,
+/// fails with that error rather than as a branch that doesn't exist, and the branch stays live. One
+/// whose blob the store lacks fails as `AddressNotFound`.
+#[tokio::test]
+async fn an_archive_whose_branch_metadata_fails_to_read_fails_with_the_reads_error() {
+    Box::pin(with_execution(async {
+        for (fault, local_reads) in with_each_local_reads([
+            None,
+            Some(ReadFault::Failed),
+            Some(ReadFault::Damaged),
+            Some(ReadFault::Absent),
+        ]) {
+            let repository = null_repository().await;
+            create_on(
+                &repository,
+                branch_id(2),
+                "feature",
+                vec![branch_point(9, 9)],
+            )
+            .await
+            .expect("the branch is created");
+            let metadata = metadata_hash(repository.clone(), branch_id(2))
+                .await
+                .expect("the branch has metadata");
+            let reader = match fault {
+                None => with_failing_loads(&repository, |_, key_type| {
+                    key_type == KeyType::BranchMetadata
+                }),
+                Some(fault) => with_blob_fault(&repository, metadata, fault, local_reads).await,
+            };
+
+            let archived = archive_local(reader, branch_id(2)).await;
+
+            let absent = fault == Some(ReadFault::Absent);
+            assert!(
+                archived.as_ref().is_err_and(|err| if absent {
+                    err.is_address_not_found()
+                } else {
+                    err.is_internal()
+                }),
+                "{fault:?}, {local_reads:?}: got {archived:?}"
+            );
+            assert_eq!(
+                mapped(&repository, "feature").await,
+                Some(branch_id(2)),
+                "{fault:?}"
+            );
+        }
+    }))
+    .await;
+}
+
+/// An archive of the default branch, one with a branch point, is refused as `DeleteDefault`. Where
+/// the repository's metadata key or blob fails to read, or its blob is damaged, the archive fails
+/// with that error, and the branch stays live. Where the store lacks the blob, the repository names
+/// no default branch, and the branch archives.
+#[tokio::test]
+async fn an_archive_whose_default_branch_read_fails_archives_nothing() {
+    use lore_revision::repository;
+
+    Box::pin(with_execution(async {
+        for ((shape, fault), local_reads) in with_each_local_reads([
+            ("a failing key", None),
+            ("a failing blob", Some(ReadFault::Failed)),
+            ("a damaged blob", Some(ReadFault::Damaged)),
+            ("a missing blob", Some(ReadFault::Absent)),
+        ]) {
+            let repository = null_repository().await;
+            create_on(&repository, branch_id(2), "trunk", vec![branch_point(9, 9)])
+                .await
+                .expect("the branch is created");
+            let metadata = repository::metadata_store(
+                repository.clone(),
+                repository::RepositoryMetadata {
+                    default_branch: branch_id(2),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("the repository metadata is written");
+            repository::metadata_store_hash(repository.clone(), metadata)
+                .await
+                .expect("the repository metadata key is written");
+            let reader = match fault {
+                None => with_failing_loads(&repository, |_, key_type| {
+                    key_type == KeyType::RepositoryMetadata
+                }),
+                Some(fault) => with_blob_fault(&repository, metadata, fault, local_reads).await,
+            };
+
+            if fault != Some(ReadFault::Damaged) {
+                let refused = archive_local(repository.clone(), branch_id(2)).await;
+                assert!(
+                    refused.as_ref().is_err_and(BranchError::is_delete_default),
+                    "{shape}: got {refused:?}"
+                );
+            }
+            let archived = archive_local(reader, branch_id(2)).await;
+
+            if fault == Some(ReadFault::Absent) {
+                assert_eq!(archived.ok(), Some(Archived::Now), "{shape}");
+                assert_eq!(mapped(&repository, "trunk").await, None, "{shape}");
+            } else {
+                assert!(
+                    archived.as_ref().is_err_and(BranchError::is_internal),
+                    "{shape}, {local_reads:?}: got {archived:?}"
+                );
+                assert_eq!(
+                    mapped(&repository, "trunk").await,
+                    Some(branch_id(2)),
+                    "{shape}"
+                );
+            }
+        }
+    }))
+    .await;
+}
+
+/// What the repository's metadata says of its default branch decides whether a branch with a branch
+/// point archives: metadata that names it refuses the archive, whatever else it lacks, metadata
+/// that names none refuses nothing, and a value that isn't a branch fails the archive.
+#[tokio::test]
+async fn an_archive_reads_only_the_default_branch_of_the_repository_metadata() {
+    use lore_revision::repository;
+
+    Box::pin(with_execution(async {
+        for (default_branch, archives) in [
+            (Some(&branch_id(2).data()[..]), false),
+            (Some(&b"not a branch"[..]), false),
+            (None, true),
+        ] {
+            let repository = null_repository().await;
+            create_on(&repository, branch_id(2), "trunk", vec![branch_point(9, 9)])
+                .await
+                .expect("the branch is created");
+            let mut metadata = lore_revision::metadata::Metadata::new();
+            metadata
+                .set_string(repository::DESCRIPTION, "no name")
+                .expect("setting the description");
+            if let Some(value) = default_branch {
+                metadata
+                    .set_binary(repository::DEFAULT_BRANCH, value)
+                    .expect("setting the default branch");
+            }
+            let metadata = metadata
+                .serialize(repository.clone())
+                .await
+                .expect("the repository metadata is written");
+            repository::metadata_store_hash(repository.clone(), metadata)
+                .await
+                .expect("the repository metadata key is written");
+
+            let archived = archive_local(repository.clone(), branch_id(2)).await;
+
+            assert_eq!(
+                archived.is_ok(),
+                archives,
+                "{default_branch:?}: {archived:?}"
+            );
+            if let Err(refused) = archived {
+                let named = default_branch == Some(branch_id(2).data());
+                assert_eq!(refused.is_delete_default(), named, "{refused:?}");
+            }
+            assert_eq!(mapped(&repository, "trunk").await.is_none(), archives);
+        }
+    }))
+    .await;
+}
+
+/// A create off a personal branch whose metadata key or blob fails to read, or whose blob is
+/// damaged, fails with that error and creates nothing, as whether the parent is personal isn't
+/// known. A parent whose blob the store lacks is taken as it is.
+#[tokio::test]
+async fn a_create_whose_parent_metadata_fails_to_read_creates_nothing() {
+    Box::pin(with_execution(async {
+        for (fault, local_reads) in with_each_local_reads([
+            None,
+            Some(ReadFault::Failed),
+            Some(ReadFault::Damaged),
+            Some(ReadFault::Absent),
+        ]) {
+            let repository = null_repository().await;
+            create(
+                repository.clone(),
+                &in_memory::token(),
+                branch_id(1),
+                "personal",
+                personal_category(),
+                "creator",
+                1,
+                Vec::new(),
+                false,
+                false,
+            )
+            .await
+            .expect("the personal branch is created");
+            let metadata = metadata_hash(repository.clone(), branch_id(1))
+                .await
+                .expect("the parent has metadata");
+            let reader = match fault {
+                None => {
+                    let parent_key =
+                        mutable_key(SALT_LORE, METADATA, repository.id, branch_id(1)).0;
+                    with_failing_loads(&repository, move |key, _| key == parent_key)
+                }
+                Some(fault) => with_blob_fault(&repository, metadata, fault, local_reads).await,
+            };
+
+            let stack = vec![branch_point(1, 1)];
+            let created = create_on(&reader, branch_id(2), CLAIMED_NAME, stack).await;
+
+            if fault == Some(ReadFault::Absent) {
+                assert_eq!(created.ok(), Some(branch_id(2)));
+                continue;
+            }
+            assert!(
+                created.as_ref().is_err_and(BranchError::is_internal),
+                "{fault:?}, {local_reads:?}: got {created:?}"
+            );
+            assert_eq!(mapped(&repository, CLAIMED_NAME).await, None, "{fault:?}");
+            assert_eq!(
+                mutable_value(repository.clone(), METADATA, branch_id(2))
+                    .await
+                    .ok(),
+                Some(None),
+                "{fault:?}"
+            );
+        }
+    }))
+    .await;
+}
+
+/// An archive and a create whose check needs metadata the local store lacks fail as the remote
+/// does where it can't be reached, and change nothing.
+#[tokio::test]
+async fn a_check_whose_metadata_an_unreachable_remote_holds_fails() {
+    use lore_revision::repository;
+
+    Box::pin(with_execution(async {
+        let repository = null_repository().await;
+        create_on(&repository, branch_id(2), "trunk", vec![branch_point(9, 9)])
+            .await
+            .expect("the branch is created");
+        let of_repository = repository::metadata_store(
+            repository.clone(),
+            repository::RepositoryMetadata {
+                default_branch: branch_id(2),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("the repository metadata is written");
+        repository::metadata_store_hash(repository.clone(), of_repository)
+            .await
+            .expect("the repository metadata key is written");
+        let of_branch = metadata_hash(repository.clone(), branch_id(2))
+            .await
+            .expect("the branch has metadata");
+
+        for lacking in [of_repository, of_branch] {
+            let reader = with_blob_at_an_unreachable_remote(&repository, lacking).await;
+            let archived = archive_local(reader, branch_id(2)).await;
+            assert!(
+                archived.as_ref().is_err_and(|err| err.is_disconnected()),
+                "{archived:?}"
+            );
+            assert_eq!(mapped(&repository, "trunk").await, Some(branch_id(2)));
+        }
+
+        let reader = with_blob_at_an_unreachable_remote(&repository, of_branch).await;
+        let stack = vec![branch_point(2, 1)];
+        let created = create_on(&reader, branch_id(3), CLAIMED_NAME, stack).await;
+        assert!(
+            created.as_ref().is_err_and(|err| err.is_disconnected()),
+            "{created:?}"
+        );
+        assert_eq!(mapped(&repository, CLAIMED_NAME).await, None);
+    }))
+    .await;
+}
+
+/// The latest revision of a branch that has none is zero where the branch has metadata, and fails
+/// where the read that tells whether it does fails, rather than as a branch that doesn't exist.
+#[tokio::test]
+async fn a_missing_latest_whose_metadata_key_fails_to_read_fails() {
+    Box::pin(with_execution(async {
+        let repository = null_repository().await;
+        create_on(&repository, branch_id(2), "empty", Vec::new())
+            .await
+            .expect("the branch is created");
+
+        let latest = load_latest(repository.clone(), branch_id(2)).await;
+        let failing = with_failing_loads(&repository, |_, key_type| {
+            key_type == KeyType::BranchMetadata
+        });
+        let failed = load_latest(failing, branch_id(2)).await;
+
+        assert_eq!(latest.ok(), Some(Hash::default()));
+        assert!(
+            failed.as_ref().is_err_and(BranchError::is_internal),
+            "got {failed:?}"
+        );
+    }))
+    .await;
 }

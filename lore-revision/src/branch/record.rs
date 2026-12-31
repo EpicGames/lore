@@ -344,6 +344,23 @@ pub async fn release_unrecorded_claim<R: NamedRecord>(
     }
 }
 
+/// What a [`settle`] whose swap landed did.
+pub struct Settled<E> {
+    /// The hash of the metadata its swap wrote.
+    pub metadata: Hash,
+    /// Whether its release took the claimed name from the record, or the error the release ended
+    /// with.
+    pub released: Result<bool, E>,
+}
+
+impl<E> Settled<E> {
+    /// Fails with the error of a [`settle`]'s release, where it failed. A settle whose swap didn't land
+    /// released nothing, and passes.
+    pub fn check_release(settled: Option<Self>) -> Result<(), E> {
+        settled.map_or(Ok(()), |settled| settled.released.map(drop))
+    }
+}
+
 /// Settles the claim of `pending` that `metadata`, the metadata of `id` a read found as `read`,
 /// records ([`RESTORING`]): it swaps the metadata from the value [`expected`] answers for `read`
 /// to one that names `pending` as [`RELEASED`] in place of the record, with the claim's generation,
@@ -351,9 +368,9 @@ pub async fn release_unrecorded_claim<R: NamedRecord>(
 /// and [`RESTORED`] for a live one, which fails the claim's final swap, then releases `pending`
 /// from the record while the metadata still marks it ([`unmarked`](super::unmarked)), unless the
 /// metadata `current_metadata` reads again keeps it ([`release_unless`]). A metadata
-/// key that holds another value is left as it is, and answers `None`; a settled claim answers the
-/// hash its swap wrote, and whether its release took `pending` from the record. A write that fails
-/// otherwise fails.
+/// key that holds another value is left as it is, and answers `None`; a settled claim answers what
+/// it did, a release that failed included. A write that fails before the swap lands fails the
+/// settle.
 ///
 /// The swap comes first, so the claim can't finish once its name is released, and it moves the
 /// time on, so no later record of a claim makes the metadata the settled claim swaps from again.
@@ -369,7 +386,7 @@ pub async fn settle<R: NamedRecord>(
     mut metadata: Metadata,
     pending: &str,
     current_metadata: impl AsyncFnOnce(Arc<RepositoryContext>, Context) -> Result<Metadata, R::Error>,
-) -> Result<Option<(Hash, bool)>, R::Error> {
+) -> Result<Option<Settled<R::Error>>, R::Error> {
     let generation = R::generation(&metadata, Claimed::Restoring);
     metadata.remove_key(RESTORING);
     R::set_generation(&mut metadata, Claimed::Restoring, None)?;
@@ -401,8 +418,11 @@ pub async fn settle<R: NamedRecord>(
         generation,
         current_metadata,
     )
-    .await?;
-    Ok(Some((settled, released)))
+    .await;
+    Ok(Some(Settled {
+        metadata: settled,
+        released,
+    }))
 }
 
 /// The value a swap of the metadata key of `id` from `read`, the hash a read of the metadata

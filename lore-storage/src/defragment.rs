@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use lore_base::cancellation::CancellationCheck;
+use lore_base::error::is_absent;
 use lore_base::runtime::DetachingJoinSet;
 use lore_error_set::prelude::*;
 use lore_io::IoDriver;
@@ -30,6 +31,7 @@ use crate::concurrency::fragment_limiter;
 use crate::concurrency::fragment_permit_count;
 use crate::error::StorageError;
 use crate::errors::AddressNotFound;
+use crate::errors::Damaged;
 use crate::errors::InvalidArguments;
 use crate::fragment_flags::FragmentFlags;
 use crate::hash;
@@ -238,12 +240,12 @@ pub fn entry_window(
         level_end
     };
     let size = end.checked_sub(start).ok_or_else(|| {
-        StorageError::internal(
+        Damaged::internal::<StorageError>(
             "fragment list offset_content is not strictly increasing inside content window",
         )
     })?;
     if size == 0 {
-        return Err(StorageError::internal("fragment list chunk has zero size"));
+        return Err(Damaged::internal("fragment list chunk has zero size"));
     }
     Ok(start..end)
 }
@@ -894,7 +896,7 @@ async fn describe(
                     != 0,
         }),
         Ok(_) => Err(StorageError::from(AddressNotFound::from(address))),
-        Err(err) if err.is_absent() => Err(StorageError::from(AddressNotFound::from(address))),
+        Err(err) if is_absent(&err) => Err(StorageError::from(AddressNotFound::from(address))),
         Err(err) => Err(err.forward("describing a fragment of the content checked")),
     }
 }
@@ -2929,20 +2931,18 @@ pub async fn read_defragment(
     );
 
     if depth > 16 {
-        return Err(StorageError::internal(
-            "defragment recursion depth exceeded",
-        ));
+        return Err(Damaged::internal("defragment recursion depth exceeded"));
     }
 
     let payload_size = fragment.size_payload as usize;
     if source_buffer.len() < payload_size {
-        return Err(StorageError::internal("insufficient buffer"));
+        return Err(Damaged::internal("insufficient buffer"));
     }
 
     let source_buffer = source_buffer.to_aligned::<FragmentReference>();
     let fragment_list = source_buffer.as_type_slice::<FragmentReference>();
     if fragment_list.is_empty() {
-        return Err(StorageError::internal(format!(
+        return Err(Damaged::internal(format!(
             "Defragmenting malformed fragment list, size {} is too small",
             source_buffer.len()
         )));
@@ -2953,7 +2953,7 @@ pub async fn read_defragment(
     let offset = range
         .start
         .checked_add(fragment_list[0].offset_content as usize)
-        .ok_or_else(|| StorageError::internal("fragment offset overflow"))?;
+        .ok_or_else(|| Damaged::internal::<StorageError>("fragment offset overflow"))?;
     if range.len() > target.len() {
         range.end = range.start + target.len();
     }
@@ -2961,7 +2961,9 @@ pub async fn read_defragment(
     let level_end = fragment_list[0]
         .offset_content
         .checked_add(fragment.size_content)
-        .ok_or_else(|| StorageError::internal("fragment list content window overflows"))?;
+        .ok_or_else(|| {
+            Damaged::internal::<StorageError>("fragment list content window overflows")
+        })?;
     let window = offset as u64..(offset + range.len()) as u64;
     let scan = scan_entries(fragment_list, level_end, &window)?;
     if scan.holes {
@@ -3033,7 +3035,7 @@ pub async fn read_defragment(
         }
     }
     if result.is_ok() && target_end != 0 {
-        result = Err(StorageError::internal(format!(
+        result = Err(Damaged::internal(format!(
             "Defragmenting malformed fragment list, {target_end} bytes of the range are in no entry"
         )));
     }
@@ -3155,7 +3157,7 @@ fn read_defragment_subread(
         } else {
             let available = target.len();
             let Some(leaf) = buffer.get(range.clone()) else {
-                return Err(StorageError::internal(format!(
+                return Err(Damaged::internal(format!(
                     "unexpected size: buffer {} vs range {range:?}",
                     buffer.len()
                 )));
@@ -3183,7 +3185,7 @@ fn refuse_entries_larger_than_a_leaf(
         let entry = entry_window(fragment_list, index, level_end)?;
         let size = entry.end - entry.start;
         if size > crate::FRAGMENT_SIZE_THRESHOLD as u64 && !fragment_list[index].is_hole() {
-            return Err(StorageError::internal(format!(
+            return Err(Damaged::internal(format!(
                 "fragment list entry {index} of a list of leaves spans {size} bytes, more than a fragment"
             )));
         }
@@ -3197,7 +3199,7 @@ fn refuse_list(leaf: bool, fragment: &Fragment) -> Result<(), StorageError> {
     if leaf
         && (fragment.flags & FragmentFlags::PayloadFragmented) == FragmentFlags::PayloadFragmented
     {
-        return Err(StorageError::internal(
+        return Err(Damaged::internal(
             "expected leaf fragment but the list holding a hole names a fragment list",
         ));
     }

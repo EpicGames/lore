@@ -212,11 +212,13 @@ pub(super) async fn repository_load_metadata(
     let metadata_hash = repository::metadata_hash(repository.clone())
         .await
         .forward_with::<RepositoryError, _>(|| {
-            format!("Repository {id} metadata hash not found")
+            format!("reading the metadata pointer of repository {id}")
         })?;
     let metadata = repository::metadata(repository, metadata_hash)
         .await
-        .forward_with::<RepositoryError, _>(|| format!("Repository {id} metadata not found"))?;
+        .forward_with::<RepositoryError, _>(|| {
+            format!("reading the metadata of repository {id}")
+        })?;
     Ok((metadata, metadata_hash))
 }
 
@@ -247,7 +249,9 @@ pub(super) async fn repository_load_name(
     let metadata_hash = metadata_hash_or_remove_name(repository.clone(), name, id).await?;
     let metadata = repository::metadata(repository.clone(), metadata_hash)
         .await
-        .forward_with::<RepositoryError, _>(|| format!("Repository {name} metadata not found"))?;
+        .forward_with::<RepositoryError, _>(|| {
+            format!("reading the metadata of repository {name}")
+        })?;
 
     if metadata.name != name {
         warn!(

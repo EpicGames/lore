@@ -8,7 +8,9 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use bytes::Bytes;
+use lore_base::error::is_damaged;
 use lore_base::test_util::TempDir;
+use lore_base::types::FragmentReference;
 use lore_base::types::KeyType;
 use lore_storage::Address;
 use lore_storage::CallerBuffer;
@@ -19,6 +21,7 @@ use lore_storage::Hash;
 use lore_storage::Partition;
 use lore_storage::error::StorageError;
 use lore_storage::errors::Disconnected;
+use lore_storage::errors::SlowDown;
 use lore_storage::fragment_flags::FragmentFlags;
 use lore_storage::hash;
 use lore_storage::immutable_store::CopyBehavior;
@@ -33,6 +36,7 @@ use lore_storage::store_types::PayloadRead;
 use lore_storage::write::try_acquire_in_flight;
 use lore_transport::ProtocolError;
 use lore_transport::StorageSession;
+use zerocopy::IntoBytes;
 
 use crate::store_fixture::stand_in_session;
 
@@ -6173,6 +6177,106 @@ async fn strict_local_reports_a_failed_local_read() {
     }
 }
 
+/// A `strict_local` read into caller memory with no remote in reach asks a store that fails the read
+/// once, so a throttled read backs off once, and its error doesn't read as damaged content.
+///
+/// The clock is paused, so the back-off passes at once.
+#[tokio::test(start_paused = true)]
+async fn strict_local_reads_a_failing_root_into_memory_once() {
+    let mapped = MappedContent::new(0x71).await;
+    mapped.hold(mapped.fragment, mapped.content.clone()).await;
+    let strict = ReadOptions::default().with_strict_local();
+    let probes = async |failure: StoreError| {
+        let (store, counts) = CountingReadStore::failing(mapped.store.clone(), failure);
+        let read = read_into_memory(store, mapped.at, false, strict, None).await;
+        (read.expect_err("the store fails the read"), counts.probes())
+    };
+    let one_ladder = {
+        let (store, counts) =
+            CountingReadStore::failing(mapped.store.clone(), StoreError::from(SlowDown));
+        let (partition, address, _) = mapped.at;
+        read_raw(store, partition, address)
+            .await
+            .expect_err("the store throttles the read");
+        counts.probes()
+    };
+
+    let (failed, once) = probes(StoreError::internal("a read the test fails")).await;
+    let (throttled, backed_off) = probes(StoreError::from(SlowDown)).await;
+
+    assert!(failed.is_internal() && !is_damaged(&failed), "{failed:?}");
+    assert_eq!(once, 1);
+    assert!(throttled.is_slow_down(), "{throttled:?}");
+    assert_eq!(backed_off, one_ladder);
+}
+
+/// A `strict_local` read of a fragment list whose entries don't cover the content it claims, or
+/// that names a leaf of another size, answers an internal error that reads as damaged content.
+#[tokio::test]
+async fn strict_local_reports_a_malformed_fragment_list_as_damaged() {
+    let (_dir, store) = make_test_store().await;
+    let partition = Partition::from([0x72; 16]);
+    let context = Context::from([0x72; 16]);
+    let leaf = Bytes::from(vec![7u8; 64]);
+    let leaf_address = Address {
+        hash: hash::hash_slice(&leaf),
+        context,
+    };
+    let leaf_fragment = Fragment {
+        flags: 0,
+        size_payload: 64,
+        size_content: 64,
+    };
+    store
+        .clone()
+        .put(partition, leaf_address, leaf_fragment, Some(leaf), true)
+        .await
+        .expect("store the leaf");
+    for (label, offsets, size_content) in [
+        ("offsets that don't increase", [64u64, 64], 128u64),
+        ("a leaf shorter than its entry", [0, 100], 164),
+    ] {
+        let list: Vec<FragmentReference> = offsets
+            .into_iter()
+            .map(|offset_content| FragmentReference {
+                hash: leaf_address.hash,
+                offset_content,
+            })
+            .collect();
+        let payload = Bytes::copy_from_slice(list.as_bytes());
+        let address = Address {
+            hash: hash::hash_slice(&payload),
+            context,
+        };
+        let fragment = Fragment {
+            flags: FragmentFlags::PayloadFragmented.bits(),
+            size_payload: payload.len() as u32,
+            size_content,
+        };
+        store
+            .clone()
+            .put(partition, address, fragment, Some(payload), true)
+            .await
+            .expect("store the list");
+
+        let read = read(
+            store.clone(),
+            partition,
+            address,
+            None,
+            ReadOptions::default().with_strict_local(),
+            None,
+        )
+        .await
+        .map(drop);
+
+        assert!(
+            matches!(&read, Err(err @ StorageError::Internal(_)) if is_damaged(err)),
+            "{label}: {read:?}"
+        );
+    }
+}
+
 /// A `strict_local` resolve with no remote in reach answers a local load of its key that fails
 /// with the store's error, where any other resolve answers `AddressNotFound`.
 #[tokio::test]
@@ -6436,8 +6540,8 @@ async fn strict_local_reports_a_store_not_found_as_address_not_found() {
 }
 
 /// A `strict_local` read with no remote in reach answers a local payload that does not load, its
-/// sizes disagreeing or it not decoding, with an internal error, where any other read answers
-/// `AddressNotFound`.
+/// sizes disagreeing or it not decoding, with an internal error that reads as damaged content, where
+/// any other read answers `AddressNotFound`.
 #[tokio::test]
 async fn strict_local_reports_a_corrupt_fragment() {
     for (seed, (label, broken)) in [0x6bu8, 0x6c].into_iter().zip(broken_copies(4096)) {
@@ -6449,7 +6553,7 @@ async fn strict_local_reports_a_corrupt_fragment() {
             .await
         {
             assert!(
-                matches!(outcome, Err(StorageError::Internal(_))),
+                matches!(&outcome, Err(err @ StorageError::Internal(_)) if is_damaged(err)),
                 "{label}, {read}: {outcome:?}"
             );
         }
@@ -6465,7 +6569,38 @@ async fn strict_local_reports_a_corrupt_fragment() {
     }
 }
 
-/// A fetched payload that fails receipt is refused and never reaches the local store.
+/// A `strict_local` read of a payload that would decode, where no decoder can be had, answers an
+/// internal error that doesn't read as damaged content.
+#[tokio::test]
+async fn strict_local_reports_a_missing_decoder_as_a_failed_read() {
+    let mapped = MappedContent::new(0x73).await;
+    let (fragment, payload) = lore_storage::compress::compress(
+        mapped.fragment,
+        &mapped.content,
+        lore_storage::compress::CompressionMode::Zstd,
+    )
+    .expect("compress the content");
+    mapped.hold(fragment, payload).await;
+    let strict = ReadOptions::default().with_strict_local();
+
+    lore_storage::test_util::fail_decoders(usize::MAX);
+    let without = mapped.local_reads(&mapped.store, strict).await;
+    lore_storage::test_util::fail_decoders(0);
+    let with = mapped.local_reads(&mapped.store, strict).await;
+
+    for (read, outcome) in without {
+        assert!(
+            matches!(&outcome, Err(err @ StorageError::Internal(_)) if !is_damaged(err)),
+            "{read}: {outcome:?}"
+        );
+    }
+    for (read, outcome) in with {
+        assert!(outcome.is_ok(), "{read}: {outcome:?}");
+    }
+}
+
+/// A fetched payload that fails receipt is refused as damaged content and never reaches the local
+/// store.
 #[tokio::test]
 async fn a_remote_payload_failing_receipt_is_refused_and_not_stored() {
     for (index, (label, address, fragment, payload)) in failing_receipts(Context::from([96; 16]))
@@ -6485,7 +6620,10 @@ async fn a_remote_payload_failing_receipt_is_refused_and_not_stored() {
         )
         .await;
 
-        assert!(loaded.is_err(), "{label} was accepted");
+        assert!(
+            loaded.as_ref().is_err_and(is_damaged),
+            "{label}: {loaded:?}"
+        );
         assert!(
             read_raw(store, partition, address).await.is_err(),
             "{label} was stored"

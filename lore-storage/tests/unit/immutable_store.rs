@@ -58,6 +58,7 @@ fn validate_payload_rejects_length_mismatch() {
     let fragment = make_fragment(128);
     let err = validate_fragment_payload(&fragment, 127).expect_err("should reject mismatch");
     assert!(matches!(err, StoreError::Internal(_)));
+    assert!(lore_base::error::is_damaged(&err), "{err:?}");
 }
 
 #[test]

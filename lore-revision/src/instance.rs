@@ -920,7 +920,7 @@ async fn load_anchor(
         .await
     {
         Ok(hash) => Ok(Some(hash).filter(|hash| !hash.is_zero())),
-        Err(err) if err.is_absent() => Ok(None),
+        Err(err) if lore_base::error::is_absent(&err) => Ok(None),
         Err(err) => Err(err),
     }
 }

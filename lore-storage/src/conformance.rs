@@ -40,6 +40,7 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
+use lore_base::error::is_absent;
 use lore_base::types::Address;
 use lore_base::types::Context;
 use lore_base::types::Fragment;
@@ -409,7 +410,7 @@ async fn assert_absent(
                 "{context}: get_metadata named a source partition for content it did not match"
             );
         }
-        Err(ref err) if err.is_absent() => {}
+        Err(ref err) if is_absent(err) => {}
         Err(err) => return Err(format!("{context}: get_metadata failed: {err:?}")),
     }
 
@@ -554,7 +555,7 @@ async fn another_context_in_the_same_partition_never_matches_fully(
                 "get_metadata reported nothing for content the store just served the payload of"
             );
         }
-        Err(ref err) if err.is_absent() => require!(
+        Err(ref err) if is_absent(err) => require!(
             !served,
             "get_metadata reported absence for content the store just served the payload of"
         ),

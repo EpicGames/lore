@@ -40,8 +40,11 @@ use futures::FutureExt;
 use futures::Stream;
 pub use grpc_internal_server::GrpcInternalServerBuilder;
 use lore_base::error::Cancelled;
+use lore_base::error::is_absent;
+use lore_base::error::is_damaged;
 use lore_base::types::Context;
 use lore_base::types::Hash;
+use lore_error_set::FfiError;
 use lore_proto::lore::error::v1::ErrorReason;
 use lore_proto::lore::error::v1::LORE_ERROR_DOMAIN;
 use lore_revision::branch::BranchError;
@@ -847,9 +850,7 @@ pub async fn validate_binary_blobs(
     added.retain(|address| held.binary_search(address).is_err());
 
     let store = repository.immutable_store();
-    let options = lore_revision::immutable::read_options_from_repository(repository)
-        .with_cache()
-        .with_strict_local();
+    let options = lore_revision::immutable::read_options_from_repository(repository).with_cache();
     let mut check = lore_storage::defragment::HeldCheck::default();
     for address in added {
         check_request_cancelled()?;
@@ -1298,36 +1299,77 @@ macro_rules! impl_filter_cancelled {
 
 impl_filter_cancelled!(
     BranchError,
+    BranchMetadataError,
     CommitError,
     DiffError,
+    FindError,
+    ImmutableError,
     LinkError,
+    MetadataError,
     RepositoryError,
+    RepositoryMetadataError,
     ScopeError,
     StateError,
-    StorageError
+    StorageError,
+    StoreError,
 );
 
 /// Converts a failed result into `Ok(None)` when `discard` accepts the error,
 /// and into a [`Status`] otherwise.
 ///
-/// The failing path routes through [`FilterSlowDownExt::filter_slow_down`]
-/// first, so an error that carries its own status keeps it and only the
-/// remainder is reported as internal. A caller that can act on `None` keeps
-/// that path without also discarding the errors it cannot act on.
+/// The failing path routes through [`FilterSlowDownExt::filter_slow_down`] and
+/// [`FilterCancelledExt::filter_cancelled`] first, so an error that carries its
+/// own status keeps it and only the remainder is reported as internal. A caller
+/// that can act on `None` keeps that path without also discarding the errors it
+/// cannot act on.
 pub fn none_or_status<T, E>(
     result: Result<T, E>,
     discard: impl FnOnce(&E) -> bool,
 ) -> Result<Option<T>, Status>
 where
-    Result<T, E>: FilterSlowDownExt<T, E>,
+    Result<T, E>: FilterSlowDownExt<T, E> + FilterCancelledExt<T, E>,
     E: std::error::Error,
 {
-    match result.filter_slow_down()? {
+    match result.filter_slow_down()?.filter_cancelled()? {
         Ok(value) => Ok(Some(value)),
         Err(err) if discard(&err) => Ok(None),
         Err(err) => Err(warn_error_to_status(&err, |err| {
             Status::internal(err.to_string())
         })),
+    }
+}
+
+/// One record of a listing, from what reading it answered, or `None` where the listing goes on
+/// without it: a record that doesn't exist ([`is_absent`]), and one that is damaged
+/// ([`is_damaged`]), so that it can't fail the listing for everyone. Each is logged as the `record`
+/// of `id`, a damaged one as a warning. Any other failure fails the listing, since the caller can't
+/// tell a short listing from a whole one: a throttled read with `RESOURCE_EXHAUSTED`, a cancelled
+/// one with `CANCELLED`, and any other with `INTERNAL` and a message that names the record and the
+/// cause. It isn't logged here, as every record of a listing can fail: the listing logs the failure
+/// it answers.
+#[lore_macro::test_pub]
+pub(crate) fn listed_record<T, E>(
+    read: Result<T, E>,
+    record: &'static str,
+    id: impl std::fmt::Display,
+) -> Result<Option<T>, Status>
+where
+    Result<T, E>: FilterSlowDownExt<T, E> + FilterCancelledExt<T, E>,
+    E: FfiError + std::error::Error + 'static,
+{
+    match read.filter_slow_down()?.filter_cancelled()? {
+        Ok(value) => Ok(Some(value)),
+        Err(err) if is_absent(&err) => {
+            debug!(record, %id, ?err, "Listing without a record that doesn't exist");
+            Ok(None)
+        }
+        Err(err) if is_damaged(&err) => {
+            warn!(record, %id, ?err, "Listing without a damaged record");
+            Ok(None)
+        }
+        Err(err) => Err(Status::internal(format!(
+            "reading the {record} {id}: {err}"
+        ))),
     }
 }
 

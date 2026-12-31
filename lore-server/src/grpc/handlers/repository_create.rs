@@ -284,11 +284,11 @@ async fn repository_create(
 /// `name` bound to the repository. A name bound to an id without metadata, or to a repository of
 /// another name, is stale: it is removed and the name bound to the repository, as a create binds
 /// a free name. Metadata of another name, or a name bound to another repository of that name,
-/// answers `ALREADY_EXISTS`, and a pointer or blob that can't be read `INTERNAL`. `None` is a
-/// repository without metadata.
+/// answers `ALREADY_EXISTS`, and a pointer or blob that can't be read `INTERNAL`, or
+/// `RESOURCE_EXHAUSTED` where the store is overloaded. `None` is a repository without metadata.
 ///
-/// The pointer alone tells whether the id is taken: on a server, a blob that can't be read answers
-/// as absent, which would let a create of a held id go on.
+/// The pointer alone tells whether the id is taken: a blob the store doesn't hold answers as absent,
+/// which would let a create of a held id go on.
 pub(crate) async fn existing_repository_metadata(
     repository: Arc<RepositoryContext>,
     name: &str,
@@ -331,7 +331,8 @@ pub(crate) async fn existing_repository_metadata(
 /// Points the metadata pointer of the repository a create stores at the blob `metadata`, only
 /// when the repository has no metadata, and answers `None`. A pointer at another blob is kept: one
 /// of a repository named `name` answers that blob's metadata and hash, one of another name answers
-/// `ALREADY_EXISTS`, and one that can't be read `INTERNAL`.
+/// `ALREADY_EXISTS`, and one that can't be read `INTERNAL`, or `RESOURCE_EXHAUSTED` where the store
+/// is overloaded.
 pub(crate) async fn store_created_metadata(
     repository: Arc<RepositoryContext>,
     name: &str,
@@ -353,7 +354,8 @@ pub(crate) async fn store_created_metadata(
 }
 
 /// The metadata of the blob `held`, with `held`, when it names the repository `name`. A blob of
-/// another name answers `ALREADY_EXISTS`, and a blob that can't be read `INTERNAL`.
+/// another name answers `ALREADY_EXISTS`, and a blob that can't be read `INTERNAL`, or
+/// `RESOURCE_EXHAUSTED` where the store is overloaded.
 async fn held_metadata_named(
     repository: Arc<RepositoryContext>,
     name: &str,

@@ -954,3 +954,33 @@ mod existing_metadata {
         .await;
     }
 }
+
+/// A create under a name another repository holds, whose metadata fails to read.
+#[tokio::test(start_paused = true)]
+async fn a_create_whose_read_of_the_names_holder_fails_writes_nothing() {
+    use lore_server::grpc::handlers::repository_create::handler;
+
+    use crate::grpc::repository::failed_reads::Create;
+    use crate::grpc::repository::failed_reads::check_create_of_a_held_name;
+
+    check_create_of_a_held_name(|create| async move {
+        handler(
+            tonic::Request::new(lore_proto::RepositoryCreateRequest {
+                id: bytes::Bytes::copy_from_slice(create.id.data()),
+                name: Create::NAME.into(),
+                default_branch_id: bytes::Bytes::from(create.default_branch),
+                default_branch_name: "main".into(),
+                creator: "mallory".into(),
+                ..Default::default()
+            }),
+            &lore_server::authnz::repository_registry::RepositoryRegistry::Unregistered,
+            create.immutable_store,
+            create.mutable_store,
+            &lore_server::hooks::HookDispatcher::empty(),
+            &crate::store::test_support::TestInstrumentProvider,
+        )
+        .await
+        .map(drop)
+    })
+    .await;
+}

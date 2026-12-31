@@ -46,6 +46,7 @@ use crate::grpc::FilterSlowDownExt;
 use crate::grpc::extract_correlation_id;
 use crate::grpc::get_repository;
 use crate::grpc::get_user_id;
+use crate::grpc::listed_record;
 use crate::grpc::none_or_status;
 use crate::grpc::revision::v1::branch_lineage::BranchLineage;
 use crate::grpc::revision::v1::branch_lineage::HistoryOwner;
@@ -162,7 +163,11 @@ fn start_to_metric_value(value: &Start) -> &'static str {
 /// is the root revision. `signature_forward` is the revision whose
 /// `parent_self` is items[0]'s signature — absent only when items[0]
 /// is the branch's latest revision, i.e. there is genuinely no newer
-/// revision.
+/// revision, or when the store holds no usable metadata of items[0], or
+/// none that names a branch, so its branch isn't known, or no usable
+/// record of the branches the requested one was created from, so the
+/// branch of the newer page isn't. A record that fails to read fails the
+/// call.
 #[tracing::instrument(name = "RevisionList::v1::handle", skip_all)]
 pub async fn handler(
     request: Request<RevisionListRequest>,
@@ -777,7 +782,8 @@ fn observe_resolve_start()
 struct Walked {
     items: Vec<model_v1::RevisionItem>,
     /// Branch the page belongs to. Captured from items[0]'s metadata
-    /// for the forward-cursor lookup.
+    /// for the forward-cursor lookup. None when the store holds no usable
+    /// metadata of it, or none that names a branch.
     branch: Option<BranchId>,
     /// Hash of the revision one older than items[N-1] — feeds straight
     /// into `signature_backward`. None when items[N-1] is the root.
@@ -828,9 +834,11 @@ async fn walk_revisions(
             })?;
 
         if first
-            && let Ok(metadata) = Metadata::deserialize(repository.clone(), state.metadata_hash())
-                .await
-                .filter_slow_down()?
+            && let Some(metadata) = listed_record(
+                Metadata::deserialize(repository.clone(), state.metadata_hash()).await,
+                "revision metadata",
+                state.metadata_hash(),
+            )?
         {
             if let Ok(b) = metadata.get_branch() {
                 branch = Some(b);
@@ -1251,7 +1259,9 @@ async fn descend_line(
 /// numbering gaps). Returns `Ok(None)` when no revision of the branch is
 /// numbered above items[0]: items[0] is the branch's latest revision, or
 /// one numbered above it that the branch does not reach, such as a
-/// revision a client stored but has not pushed.
+/// revision a client stored but has not pushed. It returns `Ok(None)` too
+/// where the ancestry that says which branch holds that revision doesn't exist
+/// or is damaged.
 async fn forward_cursor(
     repository: &Arc<RepositoryContext>,
     walked: &Walked,
@@ -1269,15 +1279,18 @@ async fn forward_cursor(
     // A page created on the requested branch has its successor there too. A
     // page from an ancestor ends at a branch point, whose successor sits on
     // whichever branch holds the next number in the requested branch's history.
-    let owner = match lineage {
+    let branch = match lineage {
         Some(lineage) if lineage.branch() != page_branch => {
-            lineage
+            let Some(owner) = lineage
                 .owner_of(repository, first_number.saturating_add(1))
                 .await?
+            else {
+                return Ok(None);
+            };
+            owner.branch
         }
-        _ => None,
+        _ => page_branch,
     };
-    let branch = owner.map_or(page_branch, |owner| owner.branch);
     let first_signature = Hash::from(first.signature.as_ref());
 
     let latest = branch_latest(repository, branch).await?;

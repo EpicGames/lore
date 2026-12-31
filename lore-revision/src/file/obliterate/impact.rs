@@ -332,8 +332,8 @@ async fn check(repository: &Arc<RepositoryContext>, target: Address) {
                     "Remote branch impact check exceeded its limit; cloning or syncing affected revisions may fail after deletion."
                 ),
                 Ok(Some(branches)) => {
-                    // Ordinary branch listing deliberately skips unreadable records and does
-                    // not signal omissions. The advisory check cannot establish completeness.
+                    // A branch listing leaves out damaged records and does not signal omissions.
+                    // The advisory check cannot establish completeness.
                     lore_warn!(
                         "Remote branch listing may omit unreadable branches. Obliteration impact for omitted branches is unknown."
                     );

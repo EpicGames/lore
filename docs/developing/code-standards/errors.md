@@ -316,6 +316,16 @@ Don't use them for expected, user-caused errors (for example, `NotFound`, `Inval
 - **`warn_error_to_status`** — Use when you already have the error value and need the `Status` before returning.
 - **`warn_mapped_error_status`** — Use when you have already mapped the error to a `Status` (for example, inside a `map_err` closure where the mapping and logging steps must be done independently).
 
+### Failed reads of the store
+
+A server's repository contexts tell a failed read from content the store doesn't hold. Never answer or act on a failed read as if the record didn't exist ([ADR-00079](../decisions/00079-a-server-answers-a-failed-read-as-a-failure.md)).
+
+- Read a record through `none_or_status(read, is_absent)`: `None` where the record doesn't exist, `RESOURCE_EXHAUSTED` where the store is overloaded, `CANCELLED` where the request was cancelled, and `INTERNAL`, with the cause logged, for any other failure.
+- Read each record of a listing through `listed_record`, which also leaves out a damaged record, with a warning. It names the record that failed in the status and logs no failure, so that the listing logs one, not one for each record.
+- After a write that can't be repeated, map every failure to `INTERNAL`, or answer OK without a value the write doesn't depend on: don't call `filter_slow_down()`, whose `RESOURCE_EXHAUSTED` a client retries.
+
+In code a listing or a tree reads records through, the stores' reads among it, build the error of a record's content that was read and can't be used, such as a header with the wrong magic, with `lore_base::error::Damaged::internal("reason")`, not with `internal("reason")`. It's an internal error all the same, and `is_damaged` tells it from a read that failed. `is_damaged` counts `Oversized`, `NotSupported` and `InvalidNodeHierarchy` too, so don't answer one of them for a read that failed. A damaged file that holds many records, such as a bucket of the local mutable store, is a failed read: which records it held isn't known.
+
 ---
 
 ## 7. Best practices

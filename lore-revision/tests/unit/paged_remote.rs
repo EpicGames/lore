@@ -994,6 +994,18 @@ pub(crate) async fn answering_client_stores(
 }
 
 impl ClientStores {
+    /// A context over the stores, as `writer` is, whose local reads take a failed read as a miss,
+    /// as a client's do.
+    pub(crate) fn probing_reader(&self) -> Arc<RepositoryContext> {
+        let mut context = RepositoryContext::new_null_context(
+            self.immutable.clone(),
+            self.mutable.clone(),
+            allow_all_repositories(),
+        );
+        context.local_reads = lore_revision::repository::LocalReads::Probe;
+        Arc::new(context)
+    }
+
     /// A context over the stores, as `writer` is, whose local reads tell a failed read apart from
     /// a miss ([`RepositoryContext::strict_local_reads`]).
     pub(crate) fn strict_reader(&self) -> Arc<RepositoryContext> {

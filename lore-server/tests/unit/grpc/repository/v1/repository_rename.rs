@@ -37,6 +37,7 @@ use tonic::Status;
 
 use crate::authnz::repository_registry::serve;
 use crate::notification::testing::MockNotificationSender;
+use crate::store::test_support::FAILED_READS;
 use crate::store::test_support::FailingSwapStore;
 use crate::store::test_support::RacedNameWriteStore;
 use crate::store::test_support::TestInstrumentProvider;
@@ -45,6 +46,7 @@ use crate::store::test_support::bound_id;
 use crate::store::test_support::seed_metadata;
 use crate::store::test_support::test_store_create;
 use crate::store::test_support::unbound;
+use crate::store::test_support::with_blob_fault;
 use crate::util::test_support::auth_channel;
 
 const OLD_NAME: &str = "the-repository";
@@ -1227,4 +1229,49 @@ async fn a_failed_rename_publishes_nothing() {
         .expect_err("metadata write fails");
     }))
     .await;
+}
+
+/// A rename to a name another repository holds, where that repository's metadata fails to read,
+/// answers the failure before it asks the registry, and renames nothing.
+///
+/// The clock is paused, so a throttled read's back-off passes at once.
+#[tokio::test(start_paused = true)]
+async fn a_rename_whose_read_of_the_names_holder_fails_asks_no_registry() {
+    for (fault, code) in FAILED_READS {
+        let (immutable_store, mutable_store, execution) =
+            test_store_create().await.expect("Failed to create stores");
+
+        Box::pin(LORE_CONTEXT.scope(execution, async move {
+            let stores = (immutable_store, mutable_store);
+            let (registry, stub) = serve(None).await;
+            let id = random::<RepositoryId>();
+            seed_repository(&stores, id).await;
+            let holder = random::<RepositoryId>();
+            let held = seed_metadata(stores.0.clone(), stores.1.clone(), holder, NEW_NAME).await;
+            repository::store_name_to_id(held, NEW_NAME, holder)
+                .await
+                .expect("the holder's name is mapped");
+            let blob = metadata_hash(&stores, holder).await;
+            let faulty = with_blob_fault(&stores.0, holder, blob, fault).await;
+
+            let status = rename(
+                &(faulty, stores.1.clone()),
+                stores.1.clone(),
+                &registry,
+                id,
+                NEW_NAME,
+            )
+            .await
+            .expect_err("the name's holder can't be read");
+
+            assert_eq!(status.code(), code, "{fault:?}: {status:?}");
+            assert!(stub.renames.lock().unwrap().is_empty(), "{fault:?}");
+            assert_eq!(metadata(&stores, id).await.name, OLD_NAME);
+            assert_eq!(
+                bound_id(stores.0.clone(), stores.1.clone(), NEW_NAME).await,
+                holder
+            );
+        }))
+        .await;
+    }
 }

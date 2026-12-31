@@ -35,6 +35,7 @@ use lore_server::grpc::handlers::branch_push::PushReport;
 use lore_server::grpc::server::RevisionListAcceleration;
 use lore_server::grpc::thinclient::v1::revision_tree::*;
 use lore_storage::hash::hash_string;
+use lore_storage::test_util::ReadFault;
 use lore_transport::grpc::REPOSITORY_ID_KEY;
 use rand::random;
 use tokio::sync::mpsc;
@@ -43,7 +44,9 @@ use tonic::Request;
 use tonic::Response;
 use tonic::Status;
 
+use crate::store::test_support::server_context;
 use crate::store::test_support::test_store_create;
+use crate::store::test_support::with_blob_fault;
 
 fn allow_all() -> Arc<dyn RepositoryAuthorizer> {
     Arc::new(AllowAllRepositoryAuthorizer)
@@ -1030,6 +1033,109 @@ async fn link_emits_linked_repository_contents() {
         assert_eq!(child.node_type, thin_client_v1::NodeType::File as i32);
     }))
     .await;
+}
+
+/// The paths each tree handler answers, legacy first, for a revision whose root links a repository
+/// holding `inner.txt`, or the code of its failure, where the state of the linked revision reads as
+/// `fault` says.
+async fn trees_with_linked_fault(fault: ReadFault) -> [Result<Vec<String>, tonic::Code>; 2] {
+    let originating = random::<RepositoryId>();
+    let linked = random::<RepositoryId>();
+    let (immutable_store, mutable_store, execution) =
+        test_store_create().await.expect("test stores");
+
+    Box::pin(LORE_CONTEXT.scope(execution, async move {
+        let linked_context = server_context(immutable_store.clone(), mutable_store.clone(), linked);
+        let (_branch, linked_signature) =
+            push_branch_with_files(&linked_context, &["inner.txt"]).await;
+        let context = server_context(immutable_store.clone(), mutable_store.clone(), originating);
+        let (_branch, signature) = push_branch_with_link(
+            &context,
+            "linked",
+            linked,
+            linked_signature,
+            ROOT_NODE,
+            None,
+        )
+        .await;
+        let faulty = with_blob_fault(&immutable_store, linked, linked_signature, fault).await;
+
+        let mut request = Request::new(lore_proto::RevisionTreeRequest {
+            revision: signature.into(),
+            path: String::new(),
+            max_depth: 0,
+        });
+        request.metadata_mut().insert_bin(
+            REPOSITORY_ID_KEY,
+            tonic::metadata::BinaryMetadataValue::from_bytes(originating.data()),
+        );
+        let legacy = lore_server::grpc::handlers::revision_tree::handler(
+            request,
+            faulty.clone(),
+            mutable_store.clone(),
+            allow_all(),
+        )
+        .await
+        .map(|tree| {
+            let paths = tree.into_inner().paths;
+            paths.into_iter().map(|entry| entry.path).collect()
+        })
+        .map_err(|status| status.code());
+
+        let response = handler(
+            make_request(originating, Query::Signature(signature.into()), None, None),
+            faulty,
+            mutable_store,
+            allow_all(),
+            DEFAULT_HISTORY_STEP_SIZE,
+            RevisionListAcceleration::default(),
+        )
+        .await
+        .expect("handler ok");
+        let streamed = collect(response)
+            .await
+            .into_iter()
+            .filter_map(|item| match item.map(|response| response.payload) {
+                Ok(Some(Payload::Node(node))) => Some(Ok(node.path)),
+                Ok(_) => None,
+                Err(status) => Some(Err(status.code())),
+            })
+            .collect();
+        [legacy, streamed]
+    }))
+    .await
+}
+
+/// A linked folder whose revision the store fails to read fails the tree with the failure, rather
+/// than comes back empty.
+///
+/// The clock is paused, so a throttled read's back-off passes at once.
+#[tokio::test(start_paused = true)]
+async fn a_linked_folder_that_fails_to_read_fails_the_tree() {
+    for (fault, code) in [
+        (ReadFault::Failed, tonic::Code::Internal),
+        (ReadFault::Throttled, tonic::Code::ResourceExhausted),
+    ] {
+        assert_eq!(
+            trees_with_linked_fault(fault).await,
+            [Err(code), Err(code)],
+            "{fault:?}"
+        );
+    }
+}
+
+/// A linked folder whose revision is damaged, or that the store doesn't hold, is listed without
+/// what is below it.
+#[tokio::test]
+async fn a_damaged_or_absent_linked_folder_is_listed_empty() {
+    for fault in [ReadFault::Damaged, ReadFault::Absent] {
+        let linked = || Ok(vec!["linked".to_string()]);
+        assert_eq!(
+            trees_with_linked_fault(fault).await,
+            [linked(), linked()],
+            "{fault:?}"
+        );
+    }
 }
 
 /// Push a revision holding a single link node whose reference is registered

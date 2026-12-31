@@ -19,6 +19,7 @@ use crate::Partition;
 use crate::TypedBytes;
 use crate::errors::AddressNotFound;
 use crate::errors::Cancelled;
+use crate::errors::Damaged;
 use crate::errors::Disconnected;
 use crate::errors::Maintenance;
 use crate::errors::NoRemote;
@@ -51,17 +52,6 @@ pub enum StoreError {
     Maintenance,
     NoRemote,
     NotSupported,
-}
-
-impl StoreError {
-    /// Whether this is a store's answer for content it does not hold: `AddressNotFound`,
-    /// `PayloadNotFound` or `NotFound`.
-    pub fn is_absent(&self) -> bool {
-        matches!(
-            self,
-            Self::AddressNotFound(_) | Self::PayloadNotFound(_) | Self::NotFound(_)
-        )
-    }
 }
 
 /// Validate that a fragment's sizes appear valid. Use before allocating or
@@ -110,7 +100,7 @@ pub fn validate_fragment_payload(
     validate_fragment_size(fragment)?;
     let size_payload = fragment.size_payload as usize;
     if payload_len != size_payload {
-        return Err(StoreError::internal(format!(
+        return Err(Damaged::internal(format!(
             "fragment payload length mismatch: buffer {payload_len} vs size_payload {size_payload}"
         )));
     }
@@ -139,7 +129,7 @@ fn payload_is_plain(fragment: &Fragment) -> bool {
 /// the content size it claims.
 pub(crate) fn validate_plain_payload_size(fragment: &Fragment) -> Result<(), StoreError> {
     if payload_is_plain(fragment) && fragment.size_payload as u64 != fragment.size_content {
-        return Err(StoreError::internal(format!(
+        return Err(Damaged::internal(format!(
             "uncompressed unfragmented fragment has mismatching size_payload {} and size_content {}",
             fragment.size_payload, fragment.size_content
         )));
@@ -657,6 +647,10 @@ pub trait ImmutableStore: Any + Send + Sync {
     /// sibling context in the same partition is always readable; whether the search may cross a
     /// partition is [`ImmutableStore::isolates_partitions`], which the store answers from its own
     /// configuration rather than the caller from the call.
+    ///
+    /// Content the store doesn't hold is `AddressNotFound` or `PayloadNotFound`. Content it read and
+    /// can't use fails with an error [`is_damaged`](lore_base::error::is_damaged) tells, which a
+    /// listing leaves out, so a store answers none of those errors for a read that failed.
     async fn get(
         self: Arc<Self>,
         partition: Partition,
