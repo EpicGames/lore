@@ -179,6 +179,7 @@ renders as a trailing separator, which the whitespace hook rejects — write the
 * [`lore lock status`↴](#lore-lock-status)
 * [`lore lock query`↴](#lore-lock-query)
 * [`lore lock release`↴](#lore-lock-release)
+* [`lore lock renew`↴](#lore-lock-renew)
 * [`lore scope`↴](#lore-scope)
 * [`lore scope create`↴](#lore-scope-create)
 * [`lore scope info`↴](#lore-scope-info)
@@ -2914,6 +2915,7 @@ Lock file
 * `status` — Get lock status on file(s)
 * `query` — Query the lock status given a branch, owner or path
 * `release` — Release lock on file(s)
+* `renew` — Renew lock on file(s)
 
 
 
@@ -2957,7 +2959,7 @@ Get lock status on file(s)
 
 Query the lock status given a branch, owner or path
 
-Against a server that serves causal locks, a query without --path asks only the current repository, and leaves out the locks in repositories it links
+Against a server that serves causal locks, a query shows when each lock expires, and one without --path asks only the current repository and leaves out the locks in repositories it links
 
 **Usage:** `lore lock query [OPTIONS]`
 
@@ -2988,6 +2990,24 @@ With --force, release the locks on the paths, or with no paths every lock the br
 * `--branch <branch>` — Branch where lock was acquired
 * `--owner <owner>` — Owner of the lock
 * `--holder <user>` — With --force and no paths, release every lock this user, by name or ID, holds in the repository, on whichever branch holds it, and the user's reservations. With --dry-run, lists the user's held locks only. Needs a repository Owner or Admin, and a server that serves causal locks
+
+
+
+## `lore lock renew`
+
+Renew lock on file(s)
+
+A lock on a server that serves causal locks expires seven days after it was taken, moved to another branch or last renewed. Renews the locks the branch holds for you on the paths, or with no paths every lock it holds for you in the current repository, whether or not your view holds the files. A lock in a repository it links is renewed by its path. A path that is ignored and not in your revision is left out and named. Any other path your revision doesn't hold fails it before it renews any lock, and so does an ignored one with --force. Prints each file with the time its lock now expires, then names each file whose lock the branch doesn't hold for you, and fails where there is one. With no paths it can't name a lock that had already gone, such as one that expired: name the paths to find out. Needs a server that serves causal locks
+
+**Usage:** `lore lock renew [OPTIONS] [paths]...`
+
+###### **Arguments:**
+
+* `<paths>` — Any number of file paths to renew the lock
+
+###### **Options:**
+
+* `--branch <branch>` — Branch that holds the lock
 
 
 

@@ -515,7 +515,7 @@ Also see: sparse working tree, fragment.
 
 ### Lease
 
-How long a held lock lasts without work on it. The holder's own work on the file renews it — marking the file dirty, committing a change to it, or pushing a change to it — and a lock left untouched for the whole lease, seven days, is released without concluding. A lock taken through the original lock service has no lease, and lasts until it's released.
+How long a held lock lasts from when it's taken, moved to another branch or last renewed: seven days. The holder renews it with `lore lock renew`, and a lock whose lease runs out is released without concluding. A lock taken through the original lock service has no lease, and lasts until it's released.
 
 Also see: lock (n), session.
 

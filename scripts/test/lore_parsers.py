@@ -121,6 +121,7 @@ class LockQuery:
     file: str = ""
     owner: str = ""
     branch: str = ""
+    expires: str = ""
 
 
 @dataclass
@@ -516,8 +517,9 @@ def parse_lock_query(output: str) -> list[LockQuery]:
         splits = line.split(" by ")
         (file, rest) = (splits[0], splits[1])
         splits = rest.split(" on branch ")
-        (owner, branch) = (splits[0], splits[1])
-        result = LockQuery(file, owner, branch)
+        (owner, rest) = (splits[0], splits[1])
+        (branch, _, expires) = rest.partition(" until ")
+        result = LockQuery(file, owner, branch, expires)
         results.append(result)
     return results
 

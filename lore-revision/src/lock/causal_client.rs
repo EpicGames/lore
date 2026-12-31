@@ -27,6 +27,9 @@ use crate::lock::file::query::LoreLockFileQueryBeginEventData;
 use crate::lock::file::query::LoreLockFileQueryEventData;
 use crate::lock::file::release::LoreLockFileReleaseBeginEventData;
 use crate::lock::file::release::LoreLockFileReleaseEventData;
+use crate::lock::file::renew::LoreLockFileNotRenewedEventData;
+use crate::lock::file::renew::LoreLockFileRenewBeginEventData;
+use crate::lock::file::renew::LoreLockFileRenewEventData;
 use crate::lock::file::status::LoreLockFileStatusBeginEventData;
 use crate::lock::file::status::LoreLockFileStatusEventData;
 use crate::lore::BranchId;
@@ -569,12 +572,13 @@ pub(crate) fn not_acquired_event(
 }
 
 /// Releases the locks each route of `routes` names that its branch holds for the caller, through
-/// `Release` on `remote`, as [`release_each`] does.
+/// `Release` on `remote`, one repository after another ([`in_each_repository`]), and reports those
+/// released ([`emit_released`]), where it didn't fail before it released any.
 pub async fn release(
     remote: &Arc<Connection>,
     routes: &Routes,
 ) -> Result<(), lore_transport::CausalLockError> {
-    release_each(remote, routes, |lock, route| async move {
+    let done = in_each_repository(remote, routes, |lock, route| async move {
         let ids = FileIds::of(route.entries.iter());
         let entries: Vec<v1::Entry> = route
             .entries
@@ -596,7 +600,8 @@ pub async fn release(
         .await;
         (paths, result)
     })
-    .await
+    .await?;
+    finish_release(done)
 }
 
 /// The caller's user id, the identity the execution context carries, by which a lock counts as the
@@ -610,7 +615,7 @@ pub async fn caller_user(remote: &Connection) -> Option<String> {
     Some(execution_context().user_id().await)
 }
 
-/// The users whose locks are the caller's own to move, as the server names them.
+/// The users whose locks are the caller's own to move or renew, as the server names them.
 #[derive(Clone, Debug, Default)]
 pub struct OwnLocks {
     /// The user the connection to the server acts as, empty where it sends none.
@@ -644,11 +649,32 @@ impl OwnLocks {
     /// Keeps the caller's locks of `listed`, which the server listed together, each held for the
     /// user `owner` answers. One held for a named user shows that a server without authentication
     /// records its callers by the identities they send, so one held for [`UNAUTHENTICATED_USER`] is
-    /// then the caller's only where the caller sent none.
+    /// then the caller's only where the caller sent no identity, or sent `<unknown>` itself.
     pub fn retain_in<T>(&self, listed: &mut Vec<T>, owner: impl Fn(&T) -> &str) {
         let unnamed = |lock: &T| owner(lock) == UNAUTHENTICATED_USER;
         let unnamed_own = self.user.is_empty() || listed.iter().all(unnamed);
-        listed.retain(|lock| self.holds(owner(lock)) && (unnamed_own || !unnamed(lock)));
+        listed.retain(|lock| owner(lock) == self.user || (unnamed_own && self.holds(owner(lock))));
+    }
+
+    /// The caller's locks that `branch` holds, as one `Query` on `lock` lists them: for the caller
+    /// alone where the server authenticates its callers, and otherwise for every user, of which it
+    /// keeps the caller's ([`Self::retain_in`]). A branch the server doesn't have holds none.
+    pub async fn held_by(
+        &self,
+        lock: &dyn lore_transport::Lock,
+        branch: BranchId,
+    ) -> Result<Vec<v1::QueryResponse>, lore_transport::CausalLockError> {
+        let request = v1::QueryRequest {
+            branch: branch.into(),
+            owner: self.recorded().unwrap_or_default().to_owned(),
+            ..Default::default()
+        };
+        let mut held = match lock.causal_query(&request).await {
+            Err(error) if error.is_not_found() => return Ok(Vec::new()),
+            held => held?,
+        };
+        self.retain_in(&mut held, |lock| &lock.holder_owner);
+        Ok(held)
     }
 }
 
@@ -658,13 +684,13 @@ impl OwnLocks {
 /// `ForceRelease` in the route's scope, which needs `Owner` or `Admin`. With no `caller`, every
 /// lock goes through `Release` ([`caller_user`]). A file with no lock is left alone. A lock of
 /// `caller` that changes hands between the read and its `Release` is answered not released and
-/// stays held, and the release report leaves it out. Releases as [`release_each`] does.
+/// stays held, and the release report leaves it out. Releases and reports as [`release`] does.
 pub async fn force_release(
     remote: &Arc<Connection>,
     routes: &Routes,
     caller: Option<&str>,
 ) -> Result<(), lore_transport::CausalLockError> {
-    release_each(remote, routes, |lock, route| async move {
+    let done = in_each_repository(remote, routes, |lock, route| async move {
         let files = status_requests(route.scope, FileIds::of(route.entries.iter()).iter());
         let statuses = match lock.causal_status(&files).await {
             Ok(statuses) => statuses,
@@ -706,7 +732,8 @@ pub async fn force_release(
         .await;
         (paths, result)
     })
-    .await
+    .await?;
+    finish_release(done)
 }
 
 /// Releases through `Release` on `lock` the entries of each branch of `held`, one stream a branch,
@@ -759,39 +786,38 @@ pub(crate) async fn release_own_then_others(
     result
 }
 
-/// Releases with `release` the locks of each route of `routes`, one repository after another, on
-/// the lock service `remote` connects for it, `release` answering the paths it released, those
-/// before a failure included, and how it ended. Emits each path released, or that none was. A
-/// failure stops the release at its repository, and still emits the paths released before it.
-async fn release_each<'a, F, Fut>(
+/// Runs `act` for each route of `routes`, one repository after another, on the lock service
+/// `remote` connects for it, `act` answering what it did, before a failure included, and how it
+/// ended. Answers what each did, together, and how the last ended: a failure stops at its
+/// repository, and is all it answers where nothing was done before it.
+async fn in_each_repository<'a, T, F, Fut>(
     remote: &Arc<Connection>,
     routes: &'a Routes,
-    release: F,
-) -> Result<(), lore_transport::CausalLockError>
+    act: F,
+) -> Result<(Vec<T>, Result<(), lore_transport::CausalLockError>), lore_transport::CausalLockError>
 where
     F: Fn(Arc<dyn lore_transport::Lock>, &'a route::OwningRepository) -> Fut,
-    Fut: Future<Output = (Vec<String>, Result<(), lore_transport::CausalLockError>)>,
+    Fut: Future<Output = (Vec<T>, Result<(), lore_transport::CausalLockError>)>,
 {
-    let mut released = Vec::new();
-    let mut failure = None;
+    let mut done = Vec::new();
     for route in &routes.repositories {
-        let (paths, result) = match check_cancelled() {
+        let (acted, result) = match check_cancelled() {
             Ok(()) => match connect(remote, route).await {
-                Ok(lock) => release(lock, route).await,
+                Ok(lock) => act(lock, route).await,
                 Err(err) => (Vec::new(), Err(err)),
             },
             Err(cancelled) => (Vec::new(), Err(cancelled.into())),
         };
-        released.extend(paths);
+        done.extend(acted);
         if let Err(err) = result {
-            failure = Some(err);
-            break;
+            return if done.is_empty() {
+                Err(err)
+            } else {
+                Ok((done, Err(err)))
+            };
         }
     }
-    if failure.is_none() || !released.is_empty() {
-        emit_released(&mut released);
-    }
-    failure.map_or(Ok(()), Err)
+    Ok((done, Ok(())))
 }
 
 /// The lock service of the repository of `route` on `remote`.
@@ -808,6 +834,15 @@ async fn connect(
 /// The path `route` names the file of `file_id` by.
 fn path_of(route: &route::OwningRepository, file_id: &[u8]) -> Option<String> {
     entry_of(&route.entries, file_id).map(|at| route.entries[at].path.clone())
+}
+
+/// Reports the paths a release released in each repository ([`emit_released`]), and answers how it
+/// ended.
+fn finish_release(
+    (mut released, result): (Vec<String>, Result<(), lore_transport::CausalLockError>),
+) -> Result<(), lore_transport::CausalLockError> {
+    emit_released(&mut released);
+    result
 }
 
 /// Sorts `paths` and emits them as the locks a release released, or that it released none.
@@ -832,6 +867,141 @@ fn emit_releases(paths: &mut [String], not_found: u8) {
     for path in paths.iter() {
         event::LoreEvent::LockFileRelease(LoreLockFileReleaseEventData { path: path.into() })
             .send();
+    }
+}
+
+/// Renews the leases of the locks the branch of each route of `routes` holds for the caller on its
+/// files, through one `Renew` stream on `remote` for each repository, one after another
+/// ([`in_each_repository`]), reports each file of the repositories it finished, and answers whether
+/// every lock was renewed ([`emit_renewed`]). A failure stops the renewal at its repository, whose
+/// files are left out, as which of them it renewed is unknown; renewing again is safe.
+pub async fn renew(
+    remote: &Arc<Connection>,
+    routes: &Routes,
+) -> Result<bool, lore_transport::CausalLockError> {
+    let (mut answered, result) = in_each_repository(remote, routes, |lock, route| async move {
+        let file_ids: Vec<Context> = route.entries.iter().map(|entry| entry.file_id).collect();
+        match renew_on(lock.as_ref(), route.branch, &file_ids).await {
+            Ok(expiries) => {
+                let paths = route.entries.iter().map(|entry| entry.path.as_str());
+                (paths.zip(expiries).collect(), Ok(()))
+            }
+            Err(err) => (Vec::new(), Err(err)),
+        }
+    })
+    .await?;
+    let all = emit_renewed(&mut answered);
+    result.map(|()| all)
+}
+
+/// The ids of the files whose locks `branch` holds for the identity `remote` acts as, as one `Query`
+/// on `lock` lists them ([`OwnLocks::held_by`]), in ascending order compared as bytes. On a server
+/// without authentication that trusts unsigned identities, a listing with no named user's lock gives
+/// a named caller the locks of callers that sent no identity, which the server doesn't renew for it.
+#[lore_macro::test_pub]
+pub(crate) async fn held_for_caller(
+    remote: &Connection,
+    lock: &dyn lore_transport::Lock,
+    branch: BranchId,
+) -> Result<Vec<Context>, lore_transport::CausalLockError> {
+    let held = OwnLocks::of(remote).held_by(lock, branch).await?;
+    let mut file_ids: Vec<Context> = held
+        .iter()
+        .map(|lock| Context::from(&lock.file_id))
+        .collect();
+    file_ids.sort_unstable_by_key(|file_id| <[u8; 16]>::from(*file_id));
+    Ok(file_ids)
+}
+
+/// Reports the files `file_ids`, which a renewal gave the expiries `expiries`, in the same order,
+/// each by the path `tree` holds it at, and answers whether every lock was renewed
+/// ([`emit_renewed`]). Where naming the files fails, reports them by their ids, and fails as the
+/// naming failed.
+#[lore_macro::test_pub]
+pub(crate) async fn report_renewed(
+    repository: &Arc<RepositoryContext>,
+    tree: &Arc<State>,
+    file_ids: &[Context],
+    expiries: &[u64],
+) -> Result<bool, QueryLocksError> {
+    let (paths, named) = paths_or_ids(repository, tree, file_ids).await;
+    let mut answered: Vec<(&str, u64)> = paths
+        .iter()
+        .map(String::as_str)
+        .zip(expiries.iter().copied())
+        .collect();
+    let all = emit_renewed(&mut answered);
+    named.map(|()| all)
+}
+
+/// Renews through one `Renew` stream on `lock` the leases of the locks `branch` holds for the
+/// caller on the files `file_ids`, which must hold each file once, in ascending order compared as
+/// bytes, as an answer is matched to its file by a binary search. Answers the new expiry of each
+/// file's lock, in the same order, zero where the branch doesn't hold it for the caller or the
+/// server didn't answer it, and for every file where the server doesn't have the branch. Makes no
+/// request where there is no file.
+pub async fn renew_on(
+    lock: &dyn lore_transport::Lock,
+    branch: BranchId,
+    file_ids: &[Context],
+) -> Result<Vec<u64>, lore_transport::CausalLockError> {
+    let mut expiries = vec![0; file_ids.len()];
+    if file_ids.is_empty() {
+        return Ok(expiries);
+    }
+    let answers = match lock.renew(branch, file_ids).await {
+        Err(err) if err.is_not_found() => return Ok(expiries),
+        answers => answers?,
+    };
+    for answer in answers {
+        let at = file_ids.binary_search_by(|file_id| file_id.as_ref().cmp(answer.file_id.as_ref()));
+        if let Ok(at) = at {
+            expiries[at] = answer.expires_at;
+        }
+    }
+    Ok(expiries)
+}
+
+/// Emits each file of `answered`, by its path, in path order: those with an expiry as the locks
+/// renewed, then those with none, whose locks the branch doesn't hold for the caller, as not
+/// renewed. Where `answered` is empty, emits that no lock was renewed. Answers whether each file
+/// had an expiry.
+fn emit_renewed(answered: &mut [(&str, u64)]) -> bool {
+    answered.sort_unstable_by_key(|(path, expires_at)| (*expires_at == 0, *path));
+    let renewed = answered.partition_point(|(_, expires_at)| *expires_at != 0);
+    let (renewed, not_renewed) = answered.split_at(renewed);
+    if !renewed.is_empty() || not_renewed.is_empty() {
+        emit_renewals(renewed);
+    }
+    for (path, _) in not_renewed {
+        event::LoreEvent::LockFileNotRenewed(LoreLockFileNotRenewedEventData {
+            path: (*path).into(),
+            error_code: LoreErrorCode::LockNotFound,
+        })
+        .send();
+    }
+    not_renewed.is_empty()
+}
+
+/// Emits `paths`, sorted, as the locks a dry run of a renewal would ask to renew.
+pub fn emit_planned_renewals<'a>(paths: impl Iterator<Item = &'a str>) {
+    let mut planned: Vec<(&str, u64)> = paths.map(|path| (path, 0)).collect();
+    planned.sort_unstable();
+    emit_renewals(&planned);
+}
+
+/// Emits `files`, each a path and an expiry, after how many they are.
+fn emit_renewals(files: &[(&str, u64)]) {
+    event::LoreEvent::LockFileRenewBegin(LoreLockFileRenewBeginEventData {
+        count: files.len() as u64,
+    })
+    .send();
+    for (path, expires_at) in files {
+        event::LoreEvent::LockFileRenew(LoreLockFileRenewEventData {
+            path: (*path).into(),
+            expires_at: *expires_at,
+        })
+        .send();
     }
 }
 
@@ -870,18 +1040,20 @@ pub async fn status(
     Ok(())
 }
 
-/// A lock a listing found: the path its file goes by, its holder branch, its holder and when the
-/// lock came to its branch. Locks sort by path, then branch, holder and time.
+/// A lock a listing found: the path its file goes by, its holder branch, its holder, when the lock
+/// came to its branch, and when it expires, zero where the server's answer carries no expiry.
+/// Locks sort by path, then branch, holder and times.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ListedLock {
     pub path: String,
     pub branch: BranchId,
     pub owner: String,
     pub acquired_at: u64,
+    pub expires_at: u64,
 }
 
 /// Each lock held, confirmed, on a file of `route`, as one `Status` stream on `remote` reads it,
-/// named by the path `route` names its file by.
+/// named by the path `route` names its file by. A reservation is left out.
 pub async fn held_locks(
     remote: &Arc<Connection>,
     route: &route::OwningRepository,
@@ -899,6 +1071,7 @@ pub async fn held_locks(
                 branch: BranchId::from(status.holder.as_ref()),
                 owner: status.holder_owner,
                 acquired_at: status.acquired_at,
+                expires_at: status.expires_at,
             })
         })
         .collect())
@@ -932,6 +1105,7 @@ pub async fn query(
             branch: BranchId::from(lock.holder.as_ref()),
             owner: lock.holder_owner,
             acquired_at: lock.acquired_at,
+            expires_at: lock.expires_at,
         })
         .collect();
     listed.sort();
@@ -952,6 +1126,7 @@ pub fn emit_query(listed: Vec<ListedLock>) {
             owner: LoreString::from(&lock.owner),
             branch: lock.branch,
             locked_at: lock.acquired_at,
+            expires_at: lock.expires_at,
         })
         .send();
     }
@@ -983,7 +1158,7 @@ pub enum QueryLocksError {
 pub async fn paths_named(
     repository: &Arc<RepositoryContext>,
     tree: &Arc<State>,
-    file_ids: &[Bytes],
+    file_ids: &[impl AsRef<[u8]>],
 ) -> Result<Vec<String>, QueryLocksError> {
     let files = files_named(repository, tree, file_ids).await?;
     Ok(file_ids
@@ -992,13 +1167,32 @@ pub async fn paths_named(
             <[u8; 16]>::try_from(file_id.as_ref())
                 .ok()
                 .and_then(|file_id| files.get(&file_id).map(|(_, path)| path.clone()))
-                .unwrap_or_else(|| name_by_id(file_id))
+                .unwrap_or_else(|| name_by_id(file_id.as_ref()))
         })
         .collect())
 }
 
+/// The paths of the files `file_ids` as [`paths_named`] gives them, or, where that fails, each
+/// file's name by its id, with the failure.
+pub async fn paths_or_ids(
+    repository: &Arc<RepositoryContext>,
+    tree: &Arc<State>,
+    file_ids: &[impl AsRef<[u8]>],
+) -> (Vec<String>, Result<(), QueryLocksError>) {
+    match paths_named(repository, tree, file_ids).await {
+        Ok(paths) => (paths, Ok(())),
+        Err(err) => (
+            file_ids
+                .iter()
+                .map(|file_id| name_by_id(file_id.as_ref()))
+                .collect(),
+            Err(err),
+        ),
+    }
+}
+
 /// The name of the file of `file_id` where no path names it.
-pub(crate) fn name_by_id(file_id: &[u8]) -> String {
+fn name_by_id(file_id: &[u8]) -> String {
     format!("file {}", Context::from(file_id))
 }
 
@@ -1007,7 +1201,7 @@ pub(crate) fn name_by_id(file_id: &[u8]) -> String {
 async fn files_named(
     repository: &Arc<RepositoryContext>,
     tree: &Arc<State>,
-    file_ids: impl IntoIterator<Item = &Bytes>,
+    file_ids: impl IntoIterator<Item = impl AsRef<[u8]>>,
 ) -> Result<HashMap<[u8; 16], (NodeID, String)>, QueryLocksError> {
     let mut files: std::collections::HashSet<[u8; 16]> = file_ids
         .into_iter()

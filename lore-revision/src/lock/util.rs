@@ -70,9 +70,9 @@ pub fn lock_path_filters(force: bool) -> FilterMode {
     }
 }
 
-/// The filters a release of a lock asks about a path it names: the ignore rules, or none where
-/// `force` puts it past them. It doesn't ask the view, since a branch holds a lock for a user,
-/// whatever the instance materializes.
+/// The filters a release or a renewal of a lock asks about a path it names: the ignore rules, or
+/// none where `force` puts it past them. Neither asks the view, since a branch holds a lock for a
+/// user, whatever the instance materializes.
 pub fn release_path_filters(force: bool) -> FilterMode {
     lock_path_filters(force).difference(FilterMode::View)
 }

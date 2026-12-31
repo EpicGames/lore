@@ -1676,12 +1676,15 @@ async fn a_release_whose_client_leaves_still_announces_what_it_released() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn status_reports_the_holder_its_time_and_whether_it_is_confirmed() {
+async fn status_reports_the_holder_its_times_and_whether_it_is_confirmed() {
     run(|| async {
         let fixture = Fixture::new(3).await;
         let other = fixture.another_branch("other").await;
         let held = fixture.lock(fixture.branch, "alice", &[0], true).await;
         let reserved = fixture.lock(other, "bob", &[1], false).await;
+        let held_until = fixture.holder(0).await.expect("a held lock").expires_at;
+        let reserved_until = fixture.holder(1).await.expect("a reservation").expires_at;
+        assert!(reserved_until < held_until);
         let service = fixture.service();
         let reported = answers(
             service
@@ -1708,6 +1711,7 @@ async fn status_reports_the_holder_its_time_and_whether_it_is_confirmed() {
                     holder_owner: "alice".into(),
                     acquired_at: held.millis(),
                     confirmed: true,
+                    expires_at: held_until,
                 },
                 lock_v1::StatusResponse {
                     file_id: file_of(&fixture, 1),
@@ -1715,6 +1719,7 @@ async fn status_reports_the_holder_its_time_and_whether_it_is_confirmed() {
                     holder_owner: "bob".into(),
                     acquired_at: reserved.millis(),
                     confirmed: false,
+                    expires_at: reserved_until,
                 },
                 lock_v1::StatusResponse {
                     file_id: file_of(&fixture, 2),

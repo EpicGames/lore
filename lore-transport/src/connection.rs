@@ -1288,7 +1288,7 @@ impl Connection {
 
     /// A [`detached_ready`](Self::detached_ready) connection authenticated as `identity`.
     #[cfg(feature = "test-util")]
-    fn detached_ready_as(
+    pub fn detached_ready_as(
         identity: String,
         storage: Vec<Arc<dyn Storage>>,
         ready: Result<(), ProtocolError>,

@@ -11,6 +11,7 @@ from error_types import (
     InvalidBranch,
 )
 from lore import Lore
+from lore_parsers import parse_jsonl
 
 logger = logging.getLogger(__name__)
 
@@ -69,6 +70,12 @@ def test_lock_query(new_lore_repo):
     # Fails because path is not relative to repo
     with pytest.raises(LockInvalidPath):
         repo.run(["lock", "query", "--branch", "main", "--path", outside_repo_path])
+
+    # The original lock service, which this server serves alone, gives a lock no expiry.
+    assert [lock.expires for lock in output] == [""]
+    for path in [None, "subdir_b/file_b.txt"]:
+        listed = parse_jsonl(repo.lock_query("release", path=path, json=True), "lockFileQuery")
+        assert [event["expiresAt"] for event in listed] == [0]
 
     # The authless server records every lock owner as the `<unknown>`
     # placeholder identity and advertises no user directory, so the owner

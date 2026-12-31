@@ -399,6 +399,10 @@ message StatusResponse {
   // Whether the lock is held. False where the transaction reserved it and
   // hasn't confirmed it.
   bool confirmed = 5;
+  // When the lock expires, in Unix milliseconds. Set with `holder`. Where
+  // `confirmed` is false, this is when the reservation lapses unless its
+  // transaction confirms it first, not when the lock would expire once held.
+  uint64 expires_at = 6;
 }
 
 // Which held locks to list: those every field set selects. With no field set,

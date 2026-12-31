@@ -2846,6 +2846,19 @@ class Lore:
             return parse_lock_release(output)
         return output
 
+    def lock_renew(
+        self,
+        paths: str | list[str] | Path | list[Path] | None = None,
+        branch: str | None = None,
+        **kwargs: Unpack[GlobalOptions],
+    ) -> str:
+        return self.run(
+            ["lock", "renew"]
+            + (self._fix_paths(paths) if paths else [])
+            + (["--branch", branch] if branch else []),
+            **kwargs,
+        )
+
     def shared_store_create(
         self,
         remote_url: str,

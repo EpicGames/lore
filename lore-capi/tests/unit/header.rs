@@ -283,6 +283,10 @@ const EVENT_TAGS: &[(&str, i64)] = &[
     ("LORE_EVENT_REPOSITORY_PREFETCH_END", 268),
     ("LORE_EVENT_REPOSITORY_PREFETCH_MANY_FAILED", 269),
     ("LORE_EVENT_REVISION_TREE_LINK", 270),
+    ("LORE_EVENT_LOCK_FILE_NOT_ACQUIRED", 271),
+    ("LORE_EVENT_LOCK_FILE_RENEW_BEGIN", 272),
+    ("LORE_EVENT_LOCK_FILE_RENEW", 273),
+    ("LORE_EVENT_LOCK_FILE_NOT_RENEWED", 274),
 ];
 
 /// The text of a file of the workspace, at `path` from the workspace root.

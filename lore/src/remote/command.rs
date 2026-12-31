@@ -214,6 +214,7 @@ pub enum LoreCommand {
     ),
     RevisionTreeLinkAdd(crate::revision_tree::link_add::LoreRevisionTreeLinkAddArgs),
     RevisionTreeLinkUpdate(crate::revision_tree::link_update::LoreRevisionTreeLinkUpdateArgs),
+    LockFileRenew(crate::lock::LoreLockFileRenewArgs),
 }
 
 impl LoreCommand {

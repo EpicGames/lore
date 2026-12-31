@@ -3,4 +3,5 @@
 pub mod acquire;
 pub mod query;
 pub mod release;
+pub mod renew;
 pub mod status;

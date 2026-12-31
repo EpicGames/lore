@@ -28,9 +28,13 @@ use lore_revision::repository::RepositoryContext;
 use lore_revision::revision::DEFAULT_HISTORY_WALK_CONCURRENCY;
 use lore_revision::scope::default_scope_id;
 use lore_revision::state::State;
+use lore_transport::Connection;
+use lore_transport::EnvironmentConfig;
 use lore_transport::Lock;
 use lore_transport::ProtocolError;
+use lore_transport::test_util::held_protocol::HeldProtocol;
 use lore_transport::test_util::lock_server::ConfirmReply;
+use lore_transport::test_util::lock_server::RENEWED_UNTIL;
 use lore_transport::test_util::lock_server::ScriptedLockServer;
 use lore_transport::test_util::lock_server::entry_cap_refusal;
 use lore_transport::test_util::lock_server::lock_store_unavailable;
@@ -238,6 +242,33 @@ async fn acquire_on(
         lore_revision::lock::causal_client::acquire(routes, policy, connecting(&locks)),
     )
     .await
+}
+
+/// A repository and a revision of it that holds more files than one node block, so that a walk of
+/// its nodes meets a check for a cancel.
+async fn two_blocks() -> (Arc<RepositoryContext>, Arc<State>) {
+    LORE_CONTEXT
+        .scope(setup_test_execution(), async {
+            let repository = repository().await;
+            let state = Arc::new(State::new());
+            for at in 0..lore_revision::node::BLOCK_NODE_COUNT + 8 {
+                let name = format!("f{at}");
+                in_memory::add(
+                    &state,
+                    repository.clone(),
+                    ROOT_NODE,
+                    in_memory::file(&name),
+                    &name,
+                )
+                .await;
+            }
+            let revision =
+                in_memory::commit(&repository, &state, Hash::default(), in_memory::branch_id())
+                    .await;
+            let tree = in_memory::revision_state(&repository, revision).await;
+            (repository, tree)
+        })
+        .await
 }
 
 /// The number of entries each acquisition `server` received sent.
@@ -1554,28 +1585,7 @@ async fn each_denial_fails_with_its_own_error() {
 /// the release failed, then as the naming failed.
 #[tokio::test(flavor = "multi_thread")]
 async fn released_files_that_cant_be_named_are_reported_by_id() {
-    let (repository, tree) = LORE_CONTEXT
-        .scope(setup_test_execution(), async {
-            let repository = repository().await;
-            let state = Arc::new(State::new());
-            for at in 0..lore_revision::node::BLOCK_NODE_COUNT + 8 {
-                let name = format!("f{at}");
-                in_memory::add(
-                    &state,
-                    repository.clone(),
-                    lore_revision::node::ROOT_NODE,
-                    in_memory::file(&name),
-                    &name,
-                )
-                .await;
-            }
-            let revision =
-                in_memory::commit(&repository, &state, Hash::default(), in_memory::branch_id())
-                    .await;
-            let tree = in_memory::revision_state(&repository, revision).await;
-            (repository, tree)
-        })
-        .await;
+    let (repository, tree) = two_blocks().await;
     let unknown = file_id();
     let cancellation = lore_revision::runtime::Cancellation::new();
     cancellation.cancel();
@@ -1610,6 +1620,183 @@ async fn released_files_that_cant_be_named_are_reported_by_id() {
         } else {
             assert!(reported.is_err_and(|err| err.is_cancelled()));
         }
+    }
+}
+
+/// A renewal asks each repository of its routes on the route's branch, with one request each, and
+/// reports the files of all of them together. Where a repository can't be reached or refuses the
+/// renewal, it fails so, and reports the files of the repositories before it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_renewal_reports_the_repositories_before_the_one_that_fails() {
+    let (first, second) = LORE_CONTEXT
+        .scope(setup_test_execution(), async {
+            (repository().await, repository().await)
+        })
+        .await;
+    let files = files(2);
+    let branches = [BranchId::from([1; 16]), BranchId::from([2; 16])];
+    let mut routes = Routes {
+        repositories: vec![
+            route_of(&first, branches[0], &files[..1]),
+            route_of(&second, branches[1], &files[1..]),
+        ],
+        no_entry: Vec::new(),
+    };
+    routes.repositories[1].entries[0].path = String::from("f1");
+    for (served, refused, finished) in [(2, false, 2), (1, false, 1), (2, true, 1)] {
+        let server = ScriptedLockServer::new();
+        for (route, branch) in routes.repositories.iter().zip(branches) {
+            server.hold(route.repository.id, route.entries[0].file_id, branch.into());
+        }
+        if refused {
+            server.fail_renewals_of(second.id, tonic::Status::permission_denied("refused"));
+        }
+        let protocol = HeldProtocol::holding_environment().serving_locks(
+            EnvironmentConfig::default(),
+            locks_for(&server, &routes.repositories[..served]).await,
+        );
+        let remote = Connection::detached_protocol(Arc::new(protocol));
+        let (renewed, events) = crate::helper::recorded(
+            LoreGlobalArgs::default(),
+            lore_revision::lock::causal_client::renew(&remote, &routes),
+        )
+        .await;
+        assert_eq!(renewed.as_ref().ok(), (finished == 2).then_some(&true));
+        let failure = renewed.err();
+        if let Some(failure) = failure {
+            assert!(if refused {
+                failure.is_not_authorized()
+            } else {
+                failure.is_disconnected()
+            });
+        }
+        let reported: Vec<(String, u64)> = events
+            .iter()
+            .filter_map(|event| match event {
+                LoreEvent::LockFileRenew(data) => Some((data.path.to_string(), data.expires_at)),
+                _ => None,
+            })
+            .collect();
+        let expected = [("f0", RENEWED_UNTIL), ("f1", RENEWED_UNTIL)]
+            .map(|(path, expires_at)| (path.to_string(), expires_at));
+        assert_eq!(reported, expected[..finished]);
+        let asked: Vec<bytes::Bytes> = server
+            .renewals()
+            .into_iter()
+            .map(|request| request.branch)
+            .collect();
+        let expected = branches.map(bytes::Bytes::from);
+        assert_eq!(asked, expected[..finished]);
+    }
+}
+
+/// A renewal gives each file its own answer where the files' order by id differs from their order by
+/// path, by which it reports them.
+#[tokio::test]
+async fn a_renewal_matches_answers_to_files_named_in_another_order() {
+    let repository = LORE_CONTEXT
+        .scope(setup_test_execution(), repository())
+        .await;
+    let branch = BranchId::from([1; 16]);
+    let files = files(4);
+    let mut route = route_of(&repository, branch, &files);
+    for (entry, path) in route.entries.iter_mut().zip(["d", "b", "c", "a"]) {
+        entry.path = path.to_owned();
+    }
+    let server = ScriptedLockServer::new();
+    for file in [files[0], files[2], files[3]] {
+        server.hold(repository.id, file, branch.into());
+    }
+    let routes = Routes {
+        repositories: vec![route],
+        no_entry: Vec::new(),
+    };
+    let protocol = HeldProtocol::holding_environment().serving_locks(
+        EnvironmentConfig::default(),
+        locks_for(&server, &routes.repositories).await,
+    );
+    let remote = Connection::detached_protocol(Arc::new(protocol));
+
+    let (renewed, events) = crate::helper::recorded(
+        LoreGlobalArgs::default(),
+        lore_revision::lock::causal_client::renew(&remote, &routes),
+    )
+    .await;
+
+    assert_eq!(renewed.ok(), Some(false));
+    let reported: Vec<(bool, String)> = events
+        .iter()
+        .filter_map(|event| match event {
+            LoreEvent::LockFileRenew(data) => Some((true, data.path.to_string())),
+            LoreEvent::LockFileNotRenewed(data) => Some((false, data.path.to_string())),
+            _ => None,
+        })
+        .collect();
+    let expected = [(true, "a"), (true, "c"), (true, "d"), (false, "b")];
+    assert_eq!(
+        reported,
+        expected.map(|(renewed, path)| (renewed, path.to_owned()))
+    );
+}
+
+/// The locks a renewal renewed are reported by their files' ids where naming the files fails, and
+/// the call fails as the naming did.
+#[tokio::test]
+async fn renewed_locks_are_reported_by_id_where_naming_them_fails() {
+    let (repository, tree) = two_blocks().await;
+    let file = file_id();
+    let cancellation = lore_revision::runtime::Cancellation::new();
+    cancellation.cancel();
+    let (reported, events) = crate::helper::recorded_cancellable(
+        cancellation,
+        lore_revision::lock::causal_client::report_renewed(
+            &repository,
+            &tree,
+            &[file],
+            &[RENEWED_UNTIL],
+        ),
+    )
+    .await;
+    assert!(reported.is_err_and(|err| err.is_cancelled()));
+    let named: Vec<(String, u64)> = events
+        .iter()
+        .filter_map(|event| match event {
+            LoreEvent::LockFileRenew(data) => Some((data.path.to_string(), data.expires_at)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(named, [(format!("file {file}"), RENEWED_UNTIL)]);
+}
+
+/// The caller whose locks a renewal lists is the identity its connection acts as, also where the
+/// call resolved no user ID of its own. A connection without an identity lists the locks held for
+/// the user a server without authentication records. The files come in ascending order of their ids.
+#[tokio::test]
+async fn the_locks_listed_for_a_renewal_are_those_of_the_connection_s_identity() {
+    let server = ScriptedLockServer::new();
+    let repository = RepositoryId::from([3; 16]);
+    let branch = BranchId::from([1; 16]);
+    let files = files(9);
+    let owners = ["alice", "bob", lore_revision::lock::UNAUTHENTICATED_USER];
+    for (file, owner) in files.iter().zip(owners.into_iter().cycle()) {
+        server.hold_for(repository, *file, branch.into(), owner);
+    }
+    let lock = server.lock(repository).await;
+
+    for (identity, first) in [("alice", 0), ("", 2)] {
+        let remote = Connection::detached_ready_as(identity.to_owned(), Vec::new(), Ok(()));
+        let listed = LORE_CONTEXT
+            .scope(setup_test_execution(), async {
+                lore_revision::lore::execution_context()
+                    .set_user_id("")
+                    .await;
+                lore_revision::lock::causal_client::held_for_caller(&remote, lock.as_ref(), branch)
+                    .await
+            })
+            .await
+            .expect("the listing");
+        let expected = [files[first], files[first + 3], files[first + 6]];
+        assert_eq!(listed, expected, "as '{identity}'");
     }
 }
 
@@ -1950,7 +2137,7 @@ async fn only_the_callers_lock_on_another_branch_can_be_moved() {
 
 /// Of locks listed together, a named user's is the caller's only where the caller is that user, and
 /// one held for `<unknown>` where the server names no user, or names those that sent an identity and
-/// the caller sent none.
+/// the caller sent no identity, or sent `<unknown>` itself.
 #[test]
 fn the_caller_s_locks_are_told_by_the_users_listed_together() {
     let unnamed = UNAUTHENTICATED_USER;
@@ -1964,6 +2151,7 @@ fn the_caller_s_locks_are_told_by_the_users_listed_together() {
         ("alice", true, vec![unnamed, "alice", "bob"], vec!["alice"]),
         ("alice", true, vec![unnamed, "bob"], vec![]),
         ("", true, vec![unnamed, "bob"], vec![unnamed]),
+        (unnamed, true, vec![unnamed, "bob"], vec![unnamed]),
         ("alice", false, vec!["alice", unnamed, "bob"], vec!["alice"]),
     ] {
         let locks = OwnLocks {

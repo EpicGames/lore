@@ -8,6 +8,7 @@ pub use lore_revision::lock::file::acquire::LoreLockFileNotAcquiredEventData;
 pub use lore_revision::lock::file::acquire::LoreLockFileNotAcquiredReason;
 use lore_revision::lock::file::query::QueryOptions;
 use lore_revision::lock::file::release::ReleaseOptions;
+use lore_revision::lock::file::renew::RenewOptions;
 use lore_revision::lock::file::status::StatusOptions;
 
 use crate::call::armed;
@@ -302,6 +303,71 @@ fn file_release_local(
             };
 
             lore_revision::lock::file::release::release_stacked_in_debug(repository, options)
+        },
+    )
+}
+
+/// Arguments for renewing the leases of the locks a branch holds for the caller.
+#[repr(C)]
+#[derive(
+    Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
+#[handler(file_renew_local)]
+pub struct LoreLockFileRenewArgs {
+    /// Paths to renew the locks on; empty to renew every lock the branch holds for the caller in
+    /// the repository
+    pub paths: LoreArray<LoreString>,
+    /// Branch that holds the locks; empty for the current branch
+    pub branch: LoreString,
+}
+
+/// Renews the leases of the locks a branch holds for the caller.
+///
+/// # Events
+///
+/// ## Standard Events
+///
+/// These events are emitted by all interface functions:
+///
+/// | Event | Description |
+/// |-------|-------------|
+/// | [`LoreEvent::Log`](crate::interface::LoreEvent::Log) | Diagnostic messages throughout execution |
+/// | [`LoreEvent::Complete`](crate::interface::LoreEvent::Complete) | Always emitted at the end; `status` is `0` on success or the error code on failure |
+/// | [`LoreEvent::End`](crate::interface::LoreEvent::End) | Always emitted after `Complete` to signal callback termination |
+///
+/// ## Lock Events
+///
+/// | Event | Description |
+/// |-------|-------------|
+/// | [`LoreEvent::LockFileRenewBegin`](crate::interface::LoreEvent::LockFileRenewBegin) | Emitted before the locks renewed, unless none was and some file's lock isn't held, every path is left out, or the call fails before it finishes a repository |
+/// | [`LoreEvent::LockFileRenew`](crate::interface::LoreEvent::LockFileRenew) | Emitted for each file whose lock was renewed or, in a dry run, whose lock the call would ask to renew |
+/// | [`LoreEvent::LockFileNotRenewed`](crate::interface::LoreEvent::LockFileNotRenewed) | Emitted for each file whose lock the branch doesn't hold for the caller |
+/// | [`LoreEvent::FilterExclude`](crate::interface::LoreEvent::FilterExclude) | Emitted for each path left out, as an ignore rule names it and the instance's revision doesn't hold it |
+pub fn file_renew(
+    globals: LoreGlobalArgs,
+    args: LoreLockFileRenewArgs,
+    callback: LoreEventCallback,
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, file_renew_local)
+}
+
+fn file_renew_local(
+    globals: LoreGlobalArgs,
+    args: LoreLockFileRenewArgs,
+    callback: LoreEventCallback,
+) -> impl Future<Output = i32> {
+    repository_call_read(
+        globals,
+        callback,
+        args,
+        file_renew,
+        move |repository, args| {
+            let options = RenewOptions {
+                paths: args.paths,
+                branch: args.branch.to_string(),
+            };
+
+            lore_revision::lock::file::renew::renew_stacked_in_debug(repository, options)
         },
     )
 }

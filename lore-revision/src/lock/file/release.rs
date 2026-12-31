@@ -209,13 +209,7 @@ async fn release_causal(
     let routes = route::route(&repository, &tree, branch, &paths, filters)
         .await
         .forward::<ReleaseError>("resolving the files to release")?;
-    if let Some((path, _)) = routes.no_entry.first() {
-        return Err(FileNotFound {
-            resource: path.clone(),
-        }
-        .into());
-    }
-    if routes.repositories.is_empty() {
+    if !routes.names_any_file()? {
         lore_debug!("No paths to release lock on");
         return Ok(());
     }
@@ -334,16 +328,8 @@ fn report_released<'a>(
     async move {
         let mut naming = Ok(());
         if result.is_ok() || !released.is_empty() {
-            let mut paths = match named(repository, tree, &released).await {
-                Ok(paths) => paths,
-                Err(err) => {
-                    naming = Err(err);
-                    released
-                        .iter()
-                        .map(|file_id| causal_client::name_by_id(file_id))
-                        .collect()
-                }
-            };
+            let (mut paths, named) = causal_client::paths_or_ids(repository, tree, &released).await;
+            naming = named.forward_any::<ReleaseError>("naming the released files");
             causal_client::emit_released(&mut paths);
         }
         result.forward::<ReleaseError>("Failed to release the locks")?;

@@ -1328,6 +1328,55 @@ mod causal_lock_store_tests {
         Ok(())
     }
 
+    /// A `Status` over `DynamoDB` answers when a held lock expires and when a reservation lapses,
+    /// each as the store records it, and no expiry for a file without a lock.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_status_answers_when_a_held_lock_and_a_reservation_expire()
+    -> Result<(), Box<dyn Error>> {
+        use futures::TryStreamExt;
+        use lore_proto::lore::lock::v1::StatusRequest;
+
+        let store = fresh_store("causal-status").await?;
+        let repository = RepositoryId::from(uuid::Uuid::new_v4());
+        let [scope, branch, held, reserved, free] = std::array::from_fn(|_| random_context());
+        let (transaction, held_key) =
+            reserve_file(&store, repository, scope, branch, "alice", held).await;
+        confirm_file(&store, transaction, held_key).await;
+        let (_, reserved_key) =
+            reserve_file(&store, repository, scope, branch, "alice", reserved).await;
+        let recorded: Vec<u64> = store
+            .holders(&[held_key, reserved_key])
+            .await?
+            .into_iter()
+            .map(|holder| holder.expect("each file is locked").expires_at)
+            .collect();
+        assert!(recorded[1] < recorded[0]);
+
+        let service = service_over(&store, Arc::new(AllowAllRepositoryAuthorizer)).await;
+        let mut request = tonic::Request::new(futures::stream::iter([Ok(StatusRequest {
+            scope_id: scope.data().to_vec().into(),
+            file_ids: [held, reserved, free]
+                .map(|file| file.data().to_vec().into())
+                .into(),
+        })]));
+        request.metadata_mut().insert_bin(
+            lore_transport::grpc::REPOSITORY_ID_KEY,
+            tonic::metadata::BinaryMetadataValue::from_bytes(repository.data()),
+        );
+        let answered: Vec<(bool, u64)> = service
+            .status_from(request)
+            .await?
+            .into_inner()
+            .map_ok(|answer| (answer.confirmed, answer.expires_at))
+            .try_collect()
+            .await?;
+        assert_eq!(
+            answered,
+            [(true, recorded[0]), (false, recorded[1]), (false, 0)]
+        );
+        Ok(())
+    }
+
     /// The files a force-release through `service` of `request`, in `repository`, answers
     /// released, sorted.
     async fn force_released_files(

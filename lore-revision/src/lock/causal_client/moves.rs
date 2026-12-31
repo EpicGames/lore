@@ -8,7 +8,6 @@ use std::sync::Arc;
 
 use lore_base::cancellation::unless_cancelled;
 use lore_error_set::prelude::*;
-use lore_proto::lore::lock::v1;
 use lore_transport::Connection;
 
 use super::OwnLocks;
@@ -49,12 +48,11 @@ use crate::state::StateError;
 use crate::util::path::RelativePath;
 
 /// Routes, for an acquisition on `branch`, every lock of `own`, the caller's, that `from` holds in
-/// `repository`, as one `Query` on `remote` lists them, for the caller alone where the server
-/// authenticates its callers, and otherwise for every user ([`OwnLocks::retain_in`]): each file by
-/// the node and path `tree`, the instance's committed revision, holds it at, found with one pass
-/// over the nodes of `tree`, and a file it doesn't hold, named by its id, as
-/// [`NoEntry::NotInRevision`]. The locks `from` holds in linked repositories are left out. A branch
-/// the remote doesn't hold holds no lock. No route where there is no lock.
+/// `repository`, as one `Query` on `remote` lists them ([`OwnLocks::held_by`]): each file by the
+/// node and path `tree`, the instance's committed revision, holds it at, found with one pass over
+/// the nodes of `tree`, and a file it doesn't hold, named by its id, as [`NoEntry::NotInRevision`].
+/// The locks `from` holds in linked repositories are left out. A branch the remote doesn't hold
+/// holds no lock. No route where there is no lock.
 pub async fn route_held(
     repository: &Arc<RepositoryContext>,
     remote: &Arc<Connection>,
@@ -67,18 +65,10 @@ pub async fn route_held(
         .lock(repository.id)
         .await
         .forward::<AcquireError>("connecting to the lock service")?;
-    let listed = lock
-        .causal_query(&v1::QueryRequest {
-            branch: from.into(),
-            owner: own.recorded().unwrap_or_default().to_owned(),
-            ..Default::default()
-        })
-        .await;
-    let mut held = match listed {
-        Err(error) if error.is_not_found() => Vec::new(),
-        listed => listed.forward::<AcquireError>("listing the locks to move")?,
-    };
-    own.retain_in(&mut held, |lock| &lock.holder_owner);
+    let held = own
+        .held_by(lock.as_ref(), from)
+        .await
+        .forward::<AcquireError>("listing the locks to move")?;
     let mut routes = Routes::default();
     if held.is_empty() {
         return Ok(routes);

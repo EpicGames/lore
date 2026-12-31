@@ -71,7 +71,8 @@ pub struct OwningRepository {
     /// The branch of the repository that holds the locks: the command's branch, or the branch a
     /// link crossed on the way resolves to.
     pub branch: BranchId,
-    /// The scope of `branch` in the repository.
+    /// The scope of `branch` in the repository; zero where [`route_files`] routed the files, which
+    /// reads none.
     pub scope: ScopeId,
     /// The entries, in ascending order of their file ids compared as bytes, each file once.
     pub entries: Vec<LockEntry>,
@@ -98,6 +99,19 @@ pub struct Routes {
     pub no_entry: Vec<(String, NoEntry)>,
 }
 
+impl Routes {
+    /// Whether the paths name any file, for a command that needs each path to have an entry: not
+    /// where a filter left every path out. Fails for the first path with none.
+    pub fn names_any_file(&self) -> Result<bool, FileNotFound> {
+        match self.no_entry.first() {
+            Some((path, _)) => Err(FileNotFound {
+                resource: path.clone(),
+            }),
+            None => Ok(!self.repositories.is_empty()),
+        }
+    }
+}
+
 /// Where the working tree shows a repository, and what an entry below it is resolved against.
 struct Mount {
     /// The mount path, empty for the repository the command runs in.
@@ -120,25 +134,61 @@ struct Mount {
     ancestors: Vec<RepositoryId>,
 }
 
+/// Routes `paths` as [`route_files`] does, and reads the scope of each repository's branch.
+///
+/// Beside what [`route_files`] costs, each repository costs one read of the branch's metadata for
+/// its scope, at most [`SCOPE_LOOKUPS`] at once, in the repositories' order ([`in_order_bounded`]),
+/// and one repository's read in place. Where the local store holds no metadata for the branch, as
+/// for a branch the instance never synchronized, the scope is the one the remote's metadata records
+/// ([`routed_scope`]): that miss costs one `BranchMetadataGet`, one read of the metadata blob and
+/// one local write; a branch the remote doesn't hold either fails as `BranchNotFound`, and a
+/// failure to reach the remote or to read from it fails with that failure's error.
+pub async fn route(
+    repository: &Arc<RepositoryContext>,
+    tree: &Arc<State>,
+    branch: BranchId,
+    paths: &[RelativePath],
+    filters: FilterMode,
+) -> Result<Routes, RouteError> {
+    let mut routes = route_files(repository, tree, branch, paths, filters).await?;
+    match &mut routes.repositories[..] {
+        [owning] => {
+            owning.scope = Box::pin(routed_scope(owning.repository.clone(), owning.branch))
+                .await
+                .forward_any::<RouteError>(
+                    "reading the scope of the branch that holds the locks",
+                )?;
+        }
+        repositories => {
+            let mut scopes = Vec::with_capacity(repositories.len());
+            in_order_bounded(
+                repositories.len(),
+                |at| routed_scope(repositories[at].repository.clone(), repositories[at].branch),
+                |_, scope| scopes.push(scope),
+            )
+            .await
+            .forward_any::<RouteError>("reading the scope of the branch that holds the locks")?;
+            for (owning, scope) in repositories.iter_mut().zip(scopes) {
+                owning.scope = scope;
+            }
+        }
+    }
+    Ok(routes)
+}
+
 /// Routes `paths`, which name files of `repository` through `tree`, a committed revision of it on
-/// `branch`, to the repositories that own the files: each path's links are followed down to the
-/// innermost repository, whose committed revision its node is read in, and the path routed there
-/// as [`route_path`] describes. A path one of `filters` leaves out has no route.
+/// `branch`, to the repositories that own the files, for requests that name no scope: each path's
+/// links are followed down to the innermost repository, whose committed revision its node is read
+/// in, and the path routed there as [`route_path`] describes. A path one of `filters` leaves out has
+/// no route.
 ///
 /// Each link on the way to a repository is resolved for the first path that crosses it, and its
 /// mount recorded: a later path starts at the deepest mount recorded that it is below. Each path
-/// then costs one walk of its names below that mount and one node read. Each repository costs one
-/// read of the branch's metadata for its scope, at most [`SCOPE_LOOKUPS`] at once, in the
-/// repositories' order ([`in_order_bounded`]), and one repository's read in place. Where the local
-/// store holds no metadata for the branch, as for a branch the instance never synchronized, the
-/// scope is the one the remote's metadata records ([`routed_scope`]): that miss costs one
-/// `BranchMetadataGet`, one read of the metadata blob and one local write; a branch the remote
-/// doesn't hold either fails as `BranchNotFound`, and a failure to reach the remote or to read from
-/// it fails with that failure's error.
+/// then costs one walk of its names below that mount and one node read.
 ///
-/// Two mounts of one repository whose revisions or branches differ fail as [`LinkPinsDiverge`]:
-/// one request carries one revision and one branch.
-pub async fn route(
+/// Two mounts of one repository whose revisions or branches differ fail as [`LinkPinsDiverge`]: the
+/// entries of one repository are resolved against one revision and name locks of one branch.
+pub async fn route_files(
     repository: &Arc<RepositoryContext>,
     tree: &Arc<State>,
     branch: BranchId,
@@ -170,28 +220,6 @@ pub async fn route(
             }
             PathRoute::NoEntry(why) => routes.no_entry.push((path.as_str().to_owned(), why)),
             PathRoute::Excluded => lore_trace!("Path excluded by filter: {}", path.as_str()),
-        }
-    }
-    match &mut routes.repositories[..] {
-        [owning] => {
-            owning.scope = Box::pin(routed_scope(owning.repository.clone(), owning.branch))
-                .await
-                .forward_any::<RouteError>(
-                    "reading the scope of the branch that holds the locks",
-                )?;
-        }
-        repositories => {
-            let mut scopes = Vec::with_capacity(repositories.len());
-            in_order_bounded(
-                repositories.len(),
-                |at| routed_scope(repositories[at].repository.clone(), repositories[at].branch),
-                |_, scope| scopes.push(scope),
-            )
-            .await
-            .forward_any::<RouteError>("reading the scope of the branch that holds the locks")?;
-            for (owning, scope) in repositories.iter_mut().zip(scopes) {
-                owning.scope = scope;
-            }
         }
     }
     for owning in &mut routes.repositories {

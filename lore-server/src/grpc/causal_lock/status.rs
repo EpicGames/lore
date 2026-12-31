@@ -50,8 +50,9 @@ where
 }
 
 /// Reads the lock on each file the stream's requests name, [`BATCH`] keys a store call, and
-/// answers each file with its holder, the time the lock came to it, and whether it is confirmed.
-/// A file without a lock is answered with its id alone. The holders of a batch share one buffer.
+/// answers each file with its holder, when the lock came to it and expires, and whether it is
+/// confirmed. A file without a lock is answered with its id alone. The holders of a batch share one
+/// buffer.
 ///
 /// A stream reads one scope, which its first request names: [`stream_id`] refuses a first request
 /// without one, and a later request naming another.
@@ -97,6 +98,7 @@ where
                         acquired_at: holder.transaction.millis(),
                         confirmed: holder.confirmed,
                         holder_owner: holder.owner.to_string(),
+                        expires_at: holder.expires_at,
                     },
                     None => lock_v1::StatusResponse {
                         file_id: file.clone(),

@@ -493,6 +493,11 @@ pub struct StatusResponse {
     /// hasn't confirmed it.
     #[prost(bool, tag = "5")]
     pub confirmed: bool,
+    /// When the lock expires, in Unix milliseconds. Set with `holder`. Where
+    /// `confirmed` is false, this is when the reservation lapses unless its
+    /// transaction confirms it first, not when the lock would expire once held.
+    #[prost(uint64, tag = "6")]
+    pub expires_at: u64,
 }
 impl ::prost::Name for StatusResponse {
     const NAME: &'static str = "StatusResponse";

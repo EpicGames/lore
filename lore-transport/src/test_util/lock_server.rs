@@ -105,10 +105,12 @@ type Held = HashMap<(RepositoryId, Bytes), Bytes>;
 /// number the test lets through, or when the request names the path the test sets, throttles the
 /// next unlock requests the test names, and fails every unlock request, or each that names the path
 /// the test sets. It counts its requests. Its `Status` reads one scope a stream, and its `Release`
-/// and `Renew` one branch, as [`stream_key`] reads them. Its `Release` answers each request's
-/// entries last first. It cuts a `Release` short, leaves a `Release` or `ForceRelease` open after
-/// its first answer, and replaces a result at a confirm when told to, it records each `Query`
-/// request, and it fails every request of both services with the status the test sets.
+/// and `Renew` one branch, as [`stream_key`] reads them. Its `Renew` renews that user's locks until
+/// [`RENEWED_UNTIL`], first dropping the lock the test names and leaving out the file it sets, or
+/// fails for the repository the test sets. Its `Release` answers each request's entries last first.
+/// It cuts a `Release` short, leaves a `Release` or `ForceRelease` open after its first answer, and
+/// replaces a result at a confirm when told to, it records each `Query` request, and it fails every
+/// request of both services with the status the test sets.
 #[derive(Default)]
 pub struct ScriptedLockServer {
     outcomes: Mutex<HashMap<Bytes, v1::EntryResult>>,
@@ -155,8 +157,18 @@ pub struct ScriptedLockServer {
     handing_over: Mutex<Option<(Bytes, Bytes, String)>>,
     throttling: std::sync::atomic::AtomicBool,
     renewals: Mutex<Vec<v1::RenewRequest>>,
+    failing_renewals_of: Mutex<Option<(RepositoryId, Status)>>,
+    gone_at_renewal: Mutex<Option<(RepositoryId, Bytes)>>,
+    unanswered_renewal: Mutex<Option<Bytes>>,
+    lacking_branch: Mutex<Option<Bytes>>,
     handing_over_at_force: Mutex<Option<(usize, Bytes, Bytes, String)>>,
 }
+
+/// When a lock a [`ScriptedLockServer`] renews expires, in Unix milliseconds.
+pub const RENEWED_UNTIL: u64 = 1_800_000_000_000;
+
+/// When each lock a `Query` or a `Status` answers expires.
+pub const HELD_UNTIL: u64 = RENEWED_UNTIL - 1_000;
 
 fn locked<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -295,6 +307,36 @@ impl ScriptedLockServer {
     pub fn throttle_next_answers(&self) {
         self.throttling
             .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Fails every `Renew` for `repository` with `status`.
+    pub fn fail_renewals_of(&self, repository: RepositoryId, status: Status) {
+        *locked(&self.failing_renewals_of) = Some((repository, status));
+    }
+
+    /// Drops the lock on `file_id` of `repository` as the next `Renew` arrives, as one that expires
+    /// after a `Query` listed it does.
+    pub fn drop_at_renewal(&self, repository: RepositoryId, file_id: impl Into<Bytes>) {
+        *locked(&self.gone_at_renewal) = Some((repository, file_id.into()));
+    }
+
+    /// Refuses every `Renew` and `Query` naming `branch` with `NOT_FOUND`, as a server without the
+    /// branch does.
+    pub fn lack_branch(&self, branch: Bytes) {
+        *locked(&self.lacking_branch) = Some(branch);
+    }
+
+    /// Fails where the test had the server lack `branch`.
+    fn having_branch(&self, branch: &Bytes) -> Result<(), Status> {
+        if locked(&self.lacking_branch).as_ref() == Some(branch) {
+            return Err(Status::not_found("no such branch"));
+        }
+        Ok(())
+    }
+
+    /// Leaves the file `file_id` out of the answers of every `Renew`.
+    pub fn leave_renewal_unanswered(&self, file_id: impl Into<Bytes>) {
+        *locked(&self.unanswered_renewal) = Some(file_id.into());
     }
 
     /// Every `Renew` request so far.
@@ -902,16 +944,32 @@ impl CausalLockService for Serving {
         &self,
         request: Request<Streaming<v1::RenewRequest>>,
     ) -> Result<Response<Self::RenewStream>, Status> {
+        let repository = repository_of(&request);
+        if let Some((failing, status)) = &*locked(&self.0.failing_renewals_of)
+            && *failing == repository
+        {
+            return Err(status.clone());
+        }
+        if let Some(gone) = locked(&self.0.gone_at_renewal).take() {
+            locked(&self.0.held).remove(&gone);
+        }
         let mut requests = request.into_inner();
         let mut answers = Vec::new();
         let mut branch = None;
         while let Some(renew) = requests.next().await {
             let renew = renew?;
-            stream_key(&mut branch, &renew.branch, "branch")?;
+            let holder = stream_key(&mut branch, &renew.branch, "branch")?;
+            self.0.having_branch(&holder)?;
             for file_id in &renew.file_ids {
+                if locked(&self.0.unanswered_renewal).as_ref() == Some(file_id) {
+                    continue;
+                }
+                let key = (repository, file_id.clone());
+                let held = locked(&self.0.held).get(&key) == Some(&holder)
+                    && self.0.owner_of(&key) == *locked(&self.0.caller);
                 answers.push(v1::RenewResponse {
                     file_id: file_id.clone(),
-                    expires_at: 1,
+                    expires_at: if held { RENEWED_UNTIL } else { 0 },
                 });
             }
             locked(&self.0.renewals).push(renew);
@@ -987,6 +1045,7 @@ impl CausalLockService for Serving {
                 answers.push(v1::StatusResponse {
                     file_id: file_id.clone(),
                     confirmed: holder.is_some() && !unconfirmed,
+                    expires_at: if holder.is_some() { HELD_UNTIL } else { 0 },
                     holder_owner: holder
                         .as_ref()
                         .map_or_default(|_| self.0.owner_of(&(repository, file_id.clone()))),
@@ -1005,6 +1064,7 @@ impl CausalLockService for Serving {
     ) -> Result<Response<Self::QueryStream>, Status> {
         let repository = repository_of(&request);
         let query = request.into_inner();
+        self.0.having_branch(&query.branch)?;
         locked(&self.0.queries).push(query.clone());
         let scope_id = locked(&self.0.serving_scope)
             .clone()
@@ -1021,6 +1081,7 @@ impl CausalLockService for Serving {
                 scope_id: scope_id.clone(),
                 holder: branch.clone(),
                 holder_owner: self.0.owner_of(key),
+                expires_at: HELD_UNTIL,
                 ..v1::QueryResponse::default()
             })
             .collect();

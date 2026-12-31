@@ -1342,20 +1342,21 @@ The rule is simple: operations on *committed state* consult the view only; opera
   perfectly legitimate committed paths. Resetting to a revision is one of them, so the ignore
   file has no say in what a reset restores or removes.
 - Operations on the working directory or staging area - staging, status, locking - filter through
-  both, except that releasing a lock does not consult the view. The view limits what the operation
-  sees on disk; the ignore file then further excludes
-  things the user has declared shouldn't be staged. The ignore file is asked only about paths the
-  tree does not hold yet: a path already staged or committed keeps flowing through staging, status
-  and locking like any other. A change staged outside the view, for example by a merge, is still
-  listed by status and committed like any other.
+  both, except that releasing or renewing a lock does not consult the view. The view limits what the
+  operation sees on disk; the ignore file then further excludes things the user has declared
+  shouldn't be staged. The ignore file is asked only about paths the tree does not hold yet: a path
+  already staged or committed keeps flowing through staging, status and locking like any other,
+  except that a server that serves causal locks locks only committed files, so locking there asks the
+  ignore file about a path that is only staged. A change staged outside the view, for example by a
+  merge, is still listed by status and committed like any other.
 
 This split is what keeps `.loreignore` from breaking earlier history: a newly-added ignore
 rule does not retroactively excise committed files, because committed-state operations consult
 the view only.
 
-A release does not consult the view because the remote keeps a lock for a branch and a user, not for
-an instance. The view may have changed since the lock was taken, or another instance may have taken it,
-and the lock blocks others either way.
+Neither a release nor a renewal consults the view because the remote keeps a lock for a branch and a
+user, not for an instance. The view may have changed since the lock was taken, or another instance may
+have taken it. The lock blocks others either way, and one with a lease expires either way.
 
 #### 12.5 Lazy fetch
 
@@ -1469,13 +1470,15 @@ in a tool and re-doing the work. For these files, optimistic concurrency (commit
 conflict, merge) is the wrong model. A file is unmergeable by its own decision, recorded with it in
 the revision, or else by the repository's list of unmergeable file extensions.
 
-Lore offers explicit file-level locking for this case. Three operations cover it:
+Lore offers explicit file-level locking for this case. Four operations cover it:
 
 - *Acquire*. A user takes a lock on a file before editing it. The lock is recorded server-side
   and visible to other clients.
 - *Release*. The lock is released when the user is done with the file, freeing it for others
   to acquire.
 - *Query*. Anyone can ask whether a file is locked and, if so, by whom.
+- *Renew*. A lock taken through the causal lock service lasts for a lease, so that an abandoned
+  one doesn't block a file for good. Its holder renews the lease to keep the lock for longer.
 
 A locked file cannot be modified by anyone other than the lock holder; an attempt by another
 client to push a change to a locked file is rejected by the server before the change becomes

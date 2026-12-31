@@ -88,6 +88,9 @@ LOCK_CONTENTION = 202
 #: The exit status of a lock acquisition denied as a file's history can't be placed.
 LOCK_INDETERMINATE = 203
 
+#: The exit status of a command naming a lock that isn't held for the caller.
+LOCK_NOT_FOUND = 91
+
 #: The exit status of a command line the argument parser rejects.
 USAGE_ERROR = 2
 

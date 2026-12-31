@@ -3,8 +3,6 @@
 //! Moving locks between branches from the library: an acquisition that names the branch its locks
 //! move from, and what a branch create or switch says of the locks left on the branch it leaves.
 
-use lore_revision::lock::UNAUTHENTICATED_USER;
-
 use super::*;
 
 /// The branch every instance starts on.
@@ -12,13 +10,6 @@ const MAIN: &str = lore_revision::branch::DEFAULT_DEFAULT_NAME;
 
 /// The branch the tests create.
 const FEATURE: &str = "feature";
-
-/// A lock server that records every caller as the one user a server without authentication does.
-fn unauthenticating_server() -> Arc<ScriptedLockServer> {
-    let server = ScriptedLockServer::new();
-    server.serve_as(UNAUTHENTICATED_USER);
-    server
-}
 
 /// Acquires in the instance `globals` name the locks on `paths`, moving those `from` holds, and
 /// answers the call's status and the events it delivered.
@@ -53,25 +44,6 @@ async fn acquire_from_partial(
     .await;
     let events = events.lock().expect("the events").clone();
     (status, events)
-}
-
-/// Creates the branch `name` in the instance `globals` name, and answers the events the create
-/// delivered.
-async fn create(globals: LoreGlobalArgs, name: &str) -> Vec<LoreEvent> {
-    let (events, callback) = recording_callback();
-    let status = lore::branch::create(
-        globals,
-        lore::branch::LoreBranchCreateArgs {
-            branch: LoreString::from(name),
-            category: LoreString::default(),
-            id: LoreString::default(),
-            scope: LoreString::default(),
-        },
-        callback,
-    )
-    .await;
-    assert_eq!(status, 0, "create {name}");
-    events.lock().expect("the events").clone()
 }
 
 /// Switches the instance at `root` to `name`, resetting its edits where `reset`, and answers the

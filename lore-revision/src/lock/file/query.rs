@@ -78,6 +78,9 @@ pub struct LoreLockFileQueryEventData {
     pub owner: LoreString,
     /// Lock acquisition time in milliseconds since the Unix epoch, or zero if unavailable.
     pub locked_at: u64,
+    /// When the lock expires, in milliseconds since the Unix epoch, or zero if unavailable: a lock
+    /// of a server that doesn't serve causal locks doesn't expire.
+    pub expires_at: u64,
 }
 
 /// Reports the locks the remote holds on `options.branch`, filtered by owner or by path, through
@@ -180,6 +183,7 @@ pub async fn query(
                 branch: lock.resource.branch,
                 owner: lock.owner,
                 acquired_at: lock.locked_at,
+                expires_at: 0,
             })
             .collect(),
     );

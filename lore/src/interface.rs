@@ -4700,7 +4700,7 @@ pub type LoreLockFileQueryArgs = crate::lock::LoreLockFileQueryArgs;
 /// | Tag | Data Type | Description |
 /// |-----|-----------|-------------|
 /// | `LORE_EVENT_LOCK_FILE_QUERY_BEGIN` | `lore_lock_file_query_begin_event_data_t` | Emitted before query results begin streaming |
-/// | `LORE_EVENT_LOCK_FILE_QUERY` | `lore_lock_file_query_event_data_t` | Emitted for each file matching the query |
+/// | `LORE_EVENT_LOCK_FILE_QUERY` | `lore_lock_file_query_event_data_t` | Emitted for each file matching the query, with when its lock expires where the server serves causal locks |
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_lock_file_query(
     globals: &LoreGlobalArgs,
@@ -4733,7 +4733,7 @@ pub extern "C" fn lore_lock_file_query(
 /// | Tag | Data Type | Description |
 /// |-----|-----------|-------------|
 /// | `LORE_EVENT_LOCK_FILE_QUERY_BEGIN` | `lore_lock_file_query_begin_event_data_t` | Emitted before query results begin streaming |
-/// | `LORE_EVENT_LOCK_FILE_QUERY` | `lore_lock_file_query_event_data_t` | Emitted for each file matching the query |
+/// | `LORE_EVENT_LOCK_FILE_QUERY` | `lore_lock_file_query_event_data_t` | Emitted for each file matching the query, with when its lock expires where the server serves causal locks |
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_lock_file_query_async(
     globals: &LoreGlobalArgs,
@@ -4833,6 +4833,111 @@ pub extern "C" fn lore_lock_file_release(
 pub extern "C" fn lore_lock_file_release_async(
     globals: &LoreGlobalArgs,
     args: &LoreLockFileReleaseArgs,
+    callback: LoreEventCallbackConfig,
+) {
+    run_asynchronously(globals, args, callback, dispatch_command);
+}
+
+pub type LoreLockFileRenewArgs = crate::lock::LoreLockFileRenewArgs;
+
+/// Renew the leases of the locks a branch holds for the caller, so that each lasts a whole lease
+/// from the renewal.
+///
+/// Each path is followed through its links to the repository that owns its file, and its lock
+/// renewed there, whether or not the view holds the file. Unless the call is forced, a path that an
+/// ignore rule names and the instance's revision doesn't hold is left out and reported through
+/// `LORE_EVENT_FILTER_EXCLUDE`, and the other paths are processed as if it weren't named. A call
+/// that leaves out every path succeeds and sends no lock event. With no paths, every lock the
+/// branch holds for the caller in the current repository is renewed, as the server lists them; one
+/// in a linked repository is renewed by its path, and a lock that went before the listing, such as
+/// one that expired, isn't reported.
+///
+/// Each lock renewed is reported with its new expiry through `LORE_EVENT_LOCK_FILE_RENEW`, and each
+/// file whose lock the branch doesn't hold for the caller, as it was released, expired, moved to
+/// another branch or is held by another user, through `LORE_EVENT_LOCK_FILE_NOT_RENEWED`. Where
+/// there is such a file, the call fails with `LORE_ERROR_CODE_LOCK_NOT_FOUND` once it has renewed
+/// the others. On a server that trusts unsigned identities, where every lock on the branch is held
+/// for callers that sent no identity, a call with no paths from a caller that sent one reports
+/// those locks so.
+///
+/// Where the server can't be reached, the call fails with `LORE_ERROR_CODE_DISCONNECTED`, and an
+/// offline call with `LORE_ERROR_CODE_NO_REMOTE`. Where it fails part way, the files of the
+/// repositories it had finished are reported; renewing again is safe. Where the server doesn't
+/// serve causal locks, the call renews nothing and fails with `LORE_ERROR_CODE_INVALID_ARGUMENTS`.
+/// Before the call renews any lock, a path that names a directory fails it with
+/// `LORE_ERROR_CODE_INVALID_PATH`, any other the instance's revision doesn't hold, an ignored one
+/// too where the call is forced, or one behind a link that doesn't follow the branch, with
+/// `LORE_ERROR_CODE_FILE_NOT_FOUND`, and paths through two links that show one repository at
+/// different revisions or branches with `LORE_ERROR_CODE_LINK_PINS_DIVERGE`. With no paths, a
+/// failure to read the files' paths fails the call once the locks are renewed, and the files are
+/// reported by their IDs.
+///
+/// A call that fails because the server answers that its lock store is unavailable completes with
+/// `LORE_ERROR_CODE_UNAVAILABLE`.
+///
+/// This call does not take a cancel yet.
+///
+/// # Events
+///
+/// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
+///
+/// ## Standard Events
+///
+/// These events are emitted by all interface functions:
+///
+/// | Tag | Data Type | Description |
+/// |-----|-----------|-------------|
+/// | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
+/// | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
+/// | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
+///
+/// ## Lock Events
+///
+/// | Tag | Data Type | Description |
+/// |-----|-----------|-------------|
+/// | `LORE_EVENT_LOCK_FILE_RENEW_BEGIN` | `lore_lock_file_renew_begin_event_data_t` | Comes before the `count` locks renewed or, in a dry run, the files whose locks the call would ask to renew. `count` is `0` where there was no lock to renew. Not sent where no lock was renewed and `LORE_EVENT_LOCK_FILE_NOT_RENEWED` is, where every path is left out, or where the call fails before it finishes a repository |
+/// | `LORE_EVENT_LOCK_FILE_RENEW` | `lore_lock_file_renew_event_data_t` | Reports a file whose lock was renewed, with when it now expires, or, in a dry run, whose lock the call would ask to renew |
+/// | `LORE_EVENT_LOCK_FILE_NOT_RENEWED` | `lore_lock_file_not_renewed_event_data_t` | Reports a file whose lock the branch doesn't hold for the caller, after the locks renewed |
+/// | `LORE_EVENT_FILTER_EXCLUDE` | `lore_filter_exclude_event_data_t` | Emitted for each path left out, as an ignore rule names it and the instance's revision doesn't hold it |
+#[unsafe(no_mangle)]
+pub extern "C" fn lore_lock_file_renew(
+    globals: &LoreGlobalArgs,
+    args: &LoreLockFileRenewArgs,
+    callback: LoreEventCallbackConfig,
+) -> i32 {
+    run_synchronously(globals, args, callback, run_command)
+}
+
+/// Asynchronous version of `lore_lock_file_renew`.
+///
+/// This call does not take a cancel yet.
+///
+/// # Events
+///
+/// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
+///
+/// ## Standard Events
+///
+/// These events are emitted by all interface functions:
+///
+/// | Tag | Data Type | Description |
+/// |-----|-----------|-------------|
+/// | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
+/// | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
+/// | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
+///
+/// ## Lock Events
+///
+/// | Tag | Data Type | Description |
+/// |-----|-----------|-------------|
+/// | `LORE_EVENT_LOCK_FILE_RENEW_BEGIN` | `lore_lock_file_renew_begin_event_data_t` | Comes before the `count` locks renewed or, in a dry run, the files whose locks the call would ask to renew. `count` is `0` where there was no lock to renew. Not sent where no lock was renewed and `LORE_EVENT_LOCK_FILE_NOT_RENEWED` is, where every path is left out, or where the call fails before it finishes a repository |
+/// | `LORE_EVENT_LOCK_FILE_RENEW` | `lore_lock_file_renew_event_data_t` | Reports a file whose lock was renewed, with when it now expires, or, in a dry run, whose lock the call would ask to renew |
+/// | `LORE_EVENT_LOCK_FILE_NOT_RENEWED` | `lore_lock_file_not_renewed_event_data_t` | Reports a file whose lock the branch doesn't hold for the caller, after the locks renewed |
+/// | `LORE_EVENT_FILTER_EXCLUDE` | `lore_filter_exclude_event_data_t` | Emitted for each path left out, as an ignore rule names it and the instance's revision doesn't hold it |
+#[unsafe(no_mangle)]
+pub extern "C" fn lore_lock_file_renew_async(
+    globals: &LoreGlobalArgs,
+    args: &LoreLockFileRenewArgs,
     callback: LoreEventCallbackConfig,
 ) {
     run_asynchronously(globals, args, callback, dispatch_command);

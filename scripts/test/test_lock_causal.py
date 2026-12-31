@@ -7,11 +7,12 @@ import glob
 import hashlib
 import logging
 import re
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from error_types import INVALID_ARGUMENTS, LOCK_CONTENTION, LoreException
+from error_types import INVALID_ARGUMENTS, LOCK_CONTENTION, LOCK_NOT_FOUND, LoreException
 from grpc_probe import call, repository_metadata
 from lore_parsers import parse_jsonl, parse_lock_release
 from lore_server import (
@@ -44,6 +45,9 @@ LEGACY_QUERY = "/urc.lock.LockService/Query"
 
 #: The server setting that caps the entries of one acquisition stream.
 ENTRY_CAP_SETTING = "LORE__CAUSAL_LOCK_SERVICE__MAX_ACQUIRE_ENTRIES"
+
+#: The server setting that takes each caller's user from its unsigned token.
+TRUST_UNSIGNED_SETTING = "LORE__SERVER__TRUST_UNSIGNED_IDENTITY"
 
 
 def serve_causal_locks(request, tmp_path_factory, lore_server_executable_path, settings):
@@ -86,6 +90,14 @@ def capped_server(request, tmp_path_factory, lore_server_executable_path):
     )
 
 
+@pytest.fixture(scope="module")
+def unsigned_identity_server(request, tmp_path_factory, lore_server_executable_path):
+    """A server that serves causal locks and records each caller under the identity it sends."""
+    yield from serve_causal_locks(
+        request, tmp_path_factory, lore_server_executable_path, {TRUST_UNSIGNED_SETTING: "true"}
+    )
+
+
 @pytest.fixture
 def causal_repo(causal_server, new_lore_repo):
     """A repository on the causal lock server whose `.psd` files are unmergeable, with two of them
@@ -113,6 +125,18 @@ def held(repo: Lore, paths: list[str]) -> list[str]:
     )
 
 
+def renewed(output: str) -> dict[str, int]:
+    """The expiry a renewal's JSON output reports for each lock it renewed."""
+    return {event["path"]: event["expiresAt"] for event in parse_jsonl(output, "lockFileRenew")}
+
+
+def not_renewed(output: str) -> dict[str, str]:
+    """The name of the error code a renewal's JSON output reports for each file whose lock it didn't renew."""
+    return {
+        event["path"]: event["errorCode"] for event in parse_jsonl(output, "lockFileNotRenewed")
+    }
+
+
 def released_counts(output: str) -> list[int]:
     """The count of each `Released N lock(s)` line of a forced release's text output."""
     return [
@@ -131,10 +155,10 @@ def failed_with(command) -> int:
 
 @pytest.mark.smoke
 def test_acquire_status_query_and_release_take_causal_locks(causal_repo):
-    """Against a server that serves causal locks, `lore lock acquire` takes each file's lock,
-    `status` and `query` report them, the query listing the current branch's scope with no
-    `--branch` and `status` reporting a path the revision doesn't hold as ignored, and `release`
-    releases them."""
+    """Against a server that serves causal locks, `lore lock acquire` takes each file's lock, and
+    `release` releases it. `query` with no `--branch` lists the locks of the current branch's scope,
+    with when each expires, and with `--path` the lock on that file, with the same expiry. `status`
+    reports the locks of its paths, and a path the revision doesn't hold as ignored."""
     repo = causal_repo()
     paths = ["art/a.psd", "art/b.psd"]
 
@@ -144,6 +168,10 @@ def test_acquire_status_query_and_release_take_causal_locks(causal_repo):
     assert [event["path"] for event in parse_jsonl(status, "pathIgnore")] == ["art/missing.psd"]
     listed = parse_jsonl(repo.lock_query(json=True), "lockFileQuery")
     assert sorted(event["path"] for event in listed) == paths
+    assert all(event["expiresAt"] > time.time() * 1000 for event in listed)
+    locks = repo.lock_query()
+    assert all(lock.expires for lock in locks)
+    assert repo.lock_query(path="art/a.psd") == [lock for lock in locks if lock.file == "art/a.psd"]
 
     released = parse_jsonl(repo.lock_release(paths, json=True), "lockFileRelease")
     assert sorted(event["path"] for event in released) == paths
@@ -243,6 +271,55 @@ def test_a_release_names_the_ignored_files_it_leaves_out(
     output = repo.run(["lock", "release", "art/build.log"])
     assert parse_lock_release(output).left_out == ["art/build.log"]
     assert "does not exist" not in output
+
+
+@pytest.mark.smoke
+def test_a_renewal_extends_the_callers_locks_and_names_the_others(
+    unsigned_identity_server, new_lore_repo
+):
+    """`lore lock renew` gives each lock the branch holds for the caller a later expiry, names a
+    file another user holds as not held and then fails, and with no paths renews the caller's locks
+    alone."""
+    repo: Lore = new_lore_repo(remote_url=unsigned_identity_server.remote_url)
+    repo.repository_metadata_set(["unmergeable", "psd"])
+    repo.write_commit_push("Art", {f"art/{name}.psd": "art\n" for name in "abc"})
+    for name, identity in {"a": "alice", "b": "bob", "c": "<unknown>"}.items():
+        repo.lock_acquire(f"art/{name}.psd", identity=identity)
+
+    first = renewed(repo.lock_renew("art/a.psd", identity="alice", json=True))
+    paths = ["art/a.psd", "art/b.psd"]
+    output = repo.lock_renew(paths, identity="alice", json=True, check=False)
+    second = renewed(output)
+    assert list(second) == ["art/a.psd"]
+    assert second["art/a.psd"] > first["art/a.psd"] > time.time() * 1000
+    assert not_renewed(output) == {"art/b.psd": "LockNotFound"}
+    assert list(renewed(repo.lock_renew(identity="alice", json=True))) == ["art/a.psd"]
+    assert list(renewed(repo.lock_renew(identity="<unknown>", json=True))) == ["art/c.psd"]
+
+    output = repo.lock_renew(paths, identity="alice", check=False).splitlines()
+    renewed_at = next(at for at, line in enumerate(output) if line.startswith("art/a.psd until "))
+    assert "art/b.psd" in output[renewed_at + 1 :]
+    assert failed_with(lambda: repo.lock_renew(paths, identity="alice")) == LOCK_NOT_FOUND
+
+
+@pytest.mark.smoke
+def test_a_renewal_names_the_ignored_files_it_leaves_out(causal_repo):
+    """A renewal names an ignored file the revision doesn't hold and renews the held locks on the
+    files named with it, here by a pattern that matches both as a shell expands it. Where it leaves
+    out every file, it names them, succeeds and doesn't say that there was no lock to renew."""
+    repo = causal_repo()
+    repo.write_commit_push("Ignore", {".loreignore": "*.log\n"})
+    repo.write_files({"art/build.log": "built\n"})
+    repo.lock_acquire(["art/a.psd", "art/b.psd"])
+    left_out = ["Lock not renewed, as the file is ignored, on files:", "art/build.log"]
+
+    matched = sorted(glob.glob("art/*", root_dir=repo.path))
+    assert [Path(path).name for path in matched] == ["a.psd", "b.psd", "build.log"]
+    lines = repo.run(["lock", "renew", *matched]).splitlines()
+    assert lines[:3] == [*left_out, "Lock renewed on files:"]
+    assert [line.partition(" until ")[0] for line in lines[3:]] == ["art/a.psd", "art/b.psd"]
+
+    assert repo.run(["lock", "renew", "art/build.log"]).splitlines() == left_out
 
 
 @pytest.mark.smoke
@@ -516,6 +593,45 @@ def legacy_locks(target: str, repository: str, branch: bytes) -> list[str]:
         for lock in locks
         if isinstance(lock, bytes)
     )
+
+
+@pytest.mark.smoke
+def test_a_renewal_asks_the_repository_that_owns_each_file(causal_server, new_lore_repo):
+    """`lore lock renew` renews the lock of a file behind a link in the linked repository, and names
+    the file as not renewed where that repository lacks the branch, as one older than the link, and
+    renews the others. `lore lock query` of the file's path shows the expiry the renewal gave."""
+    linked: Lore = new_lore_repo(remote_url=causal_server.remote_url)
+    linked.repository_metadata_set(["unmergeable", "psd"])
+    linked.write_commit_push("Art", {"x.psd": "x\n"})
+    repo: Lore = new_lore_repo(remote_url=causal_server.remote_url)
+    repo.repository_metadata_set(["unmergeable", "psd"])
+    repo.write_commit_push("Art", {"a.psd": "a\n"})
+    repo.branch_create("old")
+    repo.push()
+    repo.lock_acquire("a.psd")
+    repo.branch_switch("main")
+    repo.link_add("lib", linked.get_id(), "/")
+    repo.commit("Link the library")
+    repo.push()
+
+    output = repo.lock_renew(["a.psd", "lib/x.psd"], branch="old", json=True, check=False)
+    assert list(renewed(output)) == ["a.psd"]
+    assert not_renewed(output) == {"lib/x.psd": "LockNotFound"}
+
+    repo.lock_acquire("lib/x.psd")
+    until = renewed(repo.lock_renew("lib/x.psd", json=True))
+    assert list(until) == ["lib/x.psd"]
+    listed = parse_jsonl(repo.lock_query(path="lib/x.psd", json=True), "lockFileQuery")
+    assert {event["path"]: event["expiresAt"] for event in listed} == until
+
+
+@pytest.mark.smoke
+def test_a_renewal_needs_causal_locks(new_lore_repo):
+    """Against a server that serves no causal locks, `lore lock renew` fails."""
+    repo: Lore = new_lore_repo()
+    repo.write_commit_push("A file", {"a.txt": "a\n"})
+    repo.lock_acquire("a.txt")
+    assert failed_with(lambda: repo.lock_renew("a.txt")) == INVALID_ARGUMENTS
 
 
 @pytest.mark.smoke

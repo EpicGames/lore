@@ -160,6 +160,9 @@ use crate::lock::file::query::LoreLockFileQueryBeginEventData;
 use crate::lock::file::query::LoreLockFileQueryEventData;
 use crate::lock::file::release::LoreLockFileReleaseBeginEventData;
 use crate::lock::file::release::LoreLockFileReleaseEventData;
+use crate::lock::file::renew::LoreLockFileNotRenewedEventData;
+use crate::lock::file::renew::LoreLockFileRenewBeginEventData;
+use crate::lock::file::renew::LoreLockFileRenewEventData;
 use crate::lock::file::status::LoreLockFileStatusBeginEventData;
 use crate::lock::file::status::LoreLockFileStatusEventData;
 use crate::lore::BranchId;
@@ -1442,6 +1445,13 @@ pub enum LoreEvent {
     /// A file whose lock an acquisition didn't take, or couldn't read after a confirm that failed,
     /// or a lock it took that its release didn't release.
     LockFileNotAcquired(crate::lock::file::acquire::LoreLockFileNotAcquiredEventData),
+    /// The report starts of the locks a renewal renewed or, in a dry run, of those the call would
+    /// ask to renew.
+    LockFileRenewBegin(LoreLockFileRenewBeginEventData),
+    /// A file whose lock was renewed or, in a dry run, whose lock the call would ask to renew.
+    LockFileRenew(LoreLockFileRenewEventData),
+    /// A file whose lock a renewal didn't renew, as the branch doesn't hold it for the caller.
+    LockFileNotRenewed(LoreLockFileNotRenewedEventData),
 }
 
 /// Encodes as the event it refers to, so that a sender can encode an event it only borrows.

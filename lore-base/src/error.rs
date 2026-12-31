@@ -526,7 +526,7 @@ pub struct SharedStoreNotFound {
 }
 
 #[derive(Debug, Clone, Error, FfiError)]
-#[error("lock does not exist")]
+#[error("the lock isn't held for the caller")]
 #[ffi_code(91)]
 pub struct LockNotFound;
 
@@ -793,7 +793,7 @@ pub enum LoreErrorCode {
     RepositoryNotFound = 89,
     /// No shared store exists at the path.
     SharedStoreNotFound = 90,
-    /// A lock does not exist.
+    /// The lock isn't held for the caller.
     LockNotFound = 91,
     /// A plugin was not found.
     PluginNotFound = 92,

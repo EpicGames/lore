@@ -10,6 +10,7 @@ use lore::interface::LoreEvent;
 use lore::interface::LoreGlobalArgs;
 use lore::interface::LoreLockFileAcquireArgs;
 use lore::interface::LoreLockFileReleaseArgs;
+use lore::interface::LoreLockFileRenewArgs;
 use lore::interface::LoreLockFileStatusArgs;
 use lore::interface::LoreString;
 use lore::lock::LoreLockFileNotAcquiredEventData;
@@ -43,8 +44,9 @@ pub enum LockFileCommands {
 
     /// Query the lock status given a branch, owner or path
     ///
-    /// Against a server that serves causal locks, a query without --path asks only the current
-    /// repository, and leaves out the locks in repositories it links
+    /// Against a server that serves causal locks, a query shows when each lock expires, and one
+    /// without --path asks only the current repository and leaves out the locks in repositories it
+    /// links
     Query(FileLockQueryArgs),
 
     /// Release lock on file(s)
@@ -64,6 +66,20 @@ pub enum LockFileCommands {
     /// stays held and is left out likewise. With no paths, or with --holder, it releases only the
     /// current repository's locks, not those in repositories it links
     Release(FileLockReleaseArgs),
+
+    /// Renew lock on file(s)
+    ///
+    /// A lock on a server that serves causal locks expires seven days after it was taken, moved to
+    /// another branch or last renewed. Renews the locks the branch holds for you on the paths, or
+    /// with no paths every lock it holds for you in the current repository, whether or not your
+    /// view holds the files. A lock in a repository it links is renewed by its path. A path that is
+    /// ignored and not in your revision is left out and named. Any other path your revision doesn't
+    /// hold fails it before it renews any lock, and so does an ignored one with --force. Prints
+    /// each file with the time its lock now expires, then names each file whose lock the branch
+    /// doesn't hold for you, and fails where there is one. With no paths it can't name a lock that
+    /// had already gone, such as one that expired: name the paths to find out. Needs a server that
+    /// serves causal locks
+    Renew(FileLockRenewArgs),
 }
 
 #[derive(Args)]
@@ -163,6 +179,16 @@ pub struct FileLockReleaseArgs {
     holder: Option<String>,
 }
 
+#[derive(Args)]
+pub struct FileLockRenewArgs {
+    /// Any number of file paths to renew the lock
+    #[clap(value_name = "paths", num_args=1..)]
+    paths: Vec<String>,
+    /// Branch that holds the lock
+    #[clap(long, value_name = "branch")]
+    branch: Option<String>,
+}
+
 fn handle_lock_acquire(globals: LoreGlobalArgs, args: &FileLockAcquireArgs) -> u8 {
     let paths = convert_to_lore_string_vec(&args.paths);
 
@@ -256,7 +282,8 @@ struct LockEventData {
     branch: String,
     path: String,
     owner: String,
-    timestamp: String,
+    locked_at: u64,
+    expires_at: u64,
 }
 
 fn handle_lock_status(globals: LoreGlobalArgs, args: &FileLockStatusArgs) -> u8 {
@@ -280,13 +307,12 @@ fn handle_lock_status(globals: LoreGlobalArgs, args: &FileLockStatusArgs) -> u8 
                 );
             }
             LoreEvent::LockFileStatus(data) => {
-                let timestamp = util::rfc2822_display(data.locked_at).unwrap_or_default();
-
                 status_data_clone.lock().push(LockEventData {
                     branch: String::default(),
                     path: data.path.to_string(),
                     owner: data.owner.to_string(),
-                    timestamp,
+                    locked_at: data.locked_at,
+                    expires_at: 0,
                 });
             }
             LoreEvent::PathIgnore(data) => {
@@ -310,7 +336,7 @@ fn handle_lock_status(globals: LoreGlobalArgs, args: &FileLockStatusArgs) -> u8 
             "{} by {} on {}",
             display_path(&data.path),
             owner,
-            data.timestamp
+            util::rfc2822_display(data.locked_at).unwrap_or_default()
         );
     }
 
@@ -333,13 +359,12 @@ fn handle_lock_query(globals: LoreGlobalArgs, args: &FileLockQueryArgs) -> u8 {
                 println!("{}Locks found:{}", CommonStyles::HEADERS, anstyle::Reset);
             }
             LoreEvent::LockFileQuery(data) => {
-                let timestamp = util::rfc2822_display(data.locked_at).unwrap_or_default();
-
                 query_data_clone.lock().push(LockEventData {
                     branch: data.branch.to_string(),
                     path: data.path.to_string(),
                     owner: data.owner.to_string(),
-                    timestamp,
+                    locked_at: data.locked_at,
+                    expires_at: data.expires_at,
                 });
             }
             _ => {}
@@ -356,10 +381,11 @@ fn handle_lock_query(globals: LoreGlobalArgs, args: &FileLockQueryArgs) -> u8 {
     for data in query_data.iter() {
         let owner = auth_data.get(&data.owner).unwrap_or(&data.owner);
         println!(
-            "{} by {} on branch {}",
+            "{} by {} on branch {}{}",
             display_path(&data.path),
             owner,
-            data.branch
+            data.branch,
+            until(data.expires_at)
         );
     }
 
@@ -412,14 +438,11 @@ fn handle_lock_release(globals: LoreGlobalArgs, args: &FileLockReleaseArgs) -> u
                 println!("{}", display_path(data.path.as_str()));
             }
             LoreEvent::FilterExclude(data) => {
-                first_left_out.call_once(|| {
-                    println!(
-                        "{}Lock not released, as the file is ignored, on files:{}",
-                        LogStyles::WARNING,
-                        anstyle::Reset
-                    );
-                });
-                println!("{}", display_path(data.path.as_str()));
+                print_warned(
+                    &first_left_out,
+                    "Lock not released, as the file is ignored, on files:",
+                    &display_path(data.path.as_str()),
+                );
             }
             _ => {}
         }) as EventCallbackFn)
@@ -435,13 +458,78 @@ fn handle_lock_release(globals: LoreGlobalArgs, args: &FileLockReleaseArgs) -> u
     status
 }
 
+fn handle_lock_renew(globals: LoreGlobalArgs, args: &FileLockRenewArgs) -> u8 {
+    let renew_args = LoreLockFileRenewArgs {
+        paths: LoreArray::from_vec(convert_to_lore_string_vec(&args.paths)),
+        branch: LoreString::from(&args.branch),
+    };
+
+    let display_path = util::cwd_relativizer(&globals);
+    let dry_run = globals.dry_run != 0;
+    let first_left_out = std::sync::Once::new();
+    let first_not_renewed = std::sync::Once::new();
+    let callback = output_formatter().unwrap_or(Some(
+        (Box::new(move |event: &LoreEvent| match event {
+            LoreEvent::LockFileRenewBegin(data) => {
+                let (style, header) = if data.count == 0 {
+                    (LogStyles::WARNING, "No lock to renew")
+                } else if dry_run {
+                    (CommonStyles::HEADERS, "Lock would be renewed on files:")
+                } else {
+                    (CommonStyles::HEADERS, "Lock renewed on files:")
+                };
+                println!("{style}{header}{}", anstyle::Reset);
+            }
+            LoreEvent::LockFileRenew(data) => {
+                let path = display_path(data.path.as_str());
+                println!("{path}{}", until(data.expires_at));
+            }
+            LoreEvent::LockFileNotRenewed(data) => {
+                print_warned(
+                    &first_not_renewed,
+                    "Lock not renewed, as the branch doesn't hold it for you, on files:",
+                    &display_path(data.path.as_str()),
+                );
+            }
+            LoreEvent::FilterExclude(data) => {
+                print_warned(
+                    &first_left_out,
+                    "Lock not renewed, as the file is ignored, on files:",
+                    &display_path(data.path.as_str()),
+                );
+            }
+            _ => {}
+        }) as EventCallbackFn)
+            .with_defaults(),
+    ));
+
+    run_command(globals, renew_args.into(), callback) as u8
+}
+
+/// Prints `path`, one of a group of files a command warns of, below `heading` where it's the group's
+/// first, as `first` tells.
+fn print_warned(first: &std::sync::Once, heading: &str, path: &str) {
+    first.call_once(|| println!("{}{heading}{}", LogStyles::WARNING, anstyle::Reset));
+    println!("{path}");
+}
+
 pub fn handle_lock_file_commands(globals: LoreGlobalArgs, cmd: &LockFileCommands) -> u8 {
     match cmd {
         LockFileCommands::Acquire(args) => handle_lock_acquire(globals, args),
         LockFileCommands::Status(args) => handle_lock_status(globals, args),
         LockFileCommands::Query(args) => handle_lock_query(globals, args),
         LockFileCommands::Release(args) => handle_lock_release(globals, args),
+        LockFileCommands::Renew(args) => handle_lock_renew(globals, args),
     }
+}
+
+/// The end of a lock's line that says when it expires, `expires_at` in milliseconds since the Unix
+/// epoch; empty where that is zero.
+fn until(expires_at: u64) -> String {
+    if expires_at == 0 {
+        return String::new();
+    }
+    util::rfc2822_display(expires_at).map_or_default(|expires| format!(" until {expires}"))
 }
 
 fn owners(data: &Mutex<Vec<LockEventData>>) -> Vec<LoreString> {

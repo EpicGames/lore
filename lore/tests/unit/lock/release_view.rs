@@ -3,7 +3,6 @@
 //! The lock commands on named files that the instance's view or its ignore rules name, a release
 //! above all, through both lock services.
 use std::path::Path;
-use std::sync::Arc;
 
 use lore_base::test_util::TempDir;
 use lore_revision::event::LoreErrorCode;
@@ -12,81 +11,30 @@ use lore_revision::filter::FilterReason;
 use lore_revision::interface::LoreGlobalArgs;
 use lore_revision::interface::LoreString;
 use lore_transport::test_util::lock_server::ScriptedLockServer;
-use lore_transport::types::EnvironmentServerConfig;
 
+use super::INSIDE;
+use super::OUTSIDE;
 use super::PATHS;
+use super::RULES;
+use super::RULES_LISTING_WHAT_TO_KEEP;
+use super::RULES_NAMING_A_DIRECTORY;
 use super::Release;
-use super::acquire;
 use super::acquire_paths;
 use super::file_release;
-use super::instance_locking;
+use super::held;
+use super::instance_ignoring;
+use super::instance_with_a_view;
 use super::online;
 use super::paths_in;
 use crate::call::test_support::recording_callback;
 use crate::check_sweep::globals_at;
 
-/// The file of [`PATHS`] the view of an instance of [`instance_with_a_view`] keeps.
-const INSIDE: &str = PATHS[0];
-
-/// The file of [`PATHS`] that view leaves out, with the directory that holds it.
-const OUTSIDE: &str = PATHS[1];
-
-/// An instance at `root` that holds the lock of each of [`PATHS`], and whose view then leaves out
-/// the directory of [`OUTSIDE`]. Its remote serves the causal lock service where `causal`, and the
-/// original one alone otherwise, from `server`.
-async fn instance_with_a_view(root: &Path, server: &Arc<ScriptedLockServer>, causal: bool) {
-    let config = EnvironmentServerConfig {
-        causal_locks: causal,
-        ..EnvironmentServerConfig::default()
-    };
-    instance_locking(root, config, server, false).await;
-    assert_eq!(acquire(root).await.0, 0);
-    assert_eq!(held(server), PATHS.len());
-    std::fs::write(root.join(".lore").join("view"), "/dir1/\n").expect("write the view");
-}
-
-/// Ignore rules that name every `.log` file, none of which the revision holds, and [`INSIDE`], which
-/// it does.
-const RULES: &str = "*.log\n/dir0/file0.txt\n";
-
 /// [`RULES`], and one that includes a file again at any depth below the directory of [`INSIDE`].
 const RULES_INCLUDING_BELOW: &str = "*.log\n/dir0/file0.txt\n!/dir0/**/keep.dll\n";
-
-/// A rule that names a directory alone.
-const RULES_NAMING_A_DIRECTORY: &str = "build/\n";
-
-/// Rules that ignore every file but the `.txt` files, by including each directory again.
-const RULES_LISTING_WHAT_TO_KEEP: &str = "*\n!*/\n!*.txt\n";
-
-/// [`instance_with_a_view`], whose ignore file holds `rules`.
-async fn instance_ignoring(
-    root: &Path,
-    server: &Arc<ScriptedLockServer>,
-    causal: bool,
-    rules: &str,
-) {
-    instance_with_a_view(root, server, causal).await;
-    std::fs::write(root.join(".loreignore"), rules).expect("write the ignore file");
-}
 
 /// How many release requests `server` answered, through either service.
 fn release_requests(server: &ScriptedLockServer) -> usize {
     server.releases().len() + server.legacy_requests().1
-}
-
-/// How many of the locks `server` granted, through either service, it holds.
-fn held(server: &ScriptedLockServer) -> usize {
-    let causal = server
-        .acquisitions()
-        .iter()
-        .flat_map(|acquired| {
-            acquired
-                .entries
-                .iter()
-                .filter(|entry| server.holder(acquired.repository, &entry.file_id).is_some())
-        })
-        .count();
-    causal + server.legacy_held().len()
 }
 
 /// Releases the locks on `paths` in the instance at `root`, forced as `force` says.
