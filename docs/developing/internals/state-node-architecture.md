@@ -67,7 +67,7 @@ Because counts and logs start over when a block is loaded again, every count or 
 
 ### Residency, loading and saving
 
-A command touches only part of a tree, so blocks load on demand and stay in memory only while something holds them. The State holds a `Weak` reference to each loaded block, and a block stays while a bounded block cache (`MAX_BLOCK_CACHE`), the registration of a dirty block until the State saves it, or a caller such as an iterator or a VFS listing holds it. Loading a block takes one of a fixed set of loading permits (`BLOCK_LOADING_PERMITS`), the block's index modulo their count, so two tasks never read the same block twice, and installs the block unless another task installed it first. A block that loads flags itself for sweeping, as an earlier session may have left a detached slot in it.
+A command touches only part of a tree, so blocks load on demand and stay in memory only while something holds them. The State holds a `Weak` reference to each loaded block, and a block stays while a bounded block cache (`MAX_BLOCK_CACHE`), the registration of a dirty block until the State saves it, or a caller such as an iterator or a VFS listing holds it. Loading a block takes one of a fixed set of loading permits (`BLOCK_LOADING_PERMITS`), the block's index modulo their count, so two tasks never read the same block twice, and installs the block unless another task installed it first. A block's name table loads when something asks for a name in it, once for all the tasks that ask meanwhile. A block that loads flags itself for sweeping, as an earlier session may have left a detached slot in it.
 
 A writer flags its block dirty under the block's lock, and registers it with the State only when the block turns from clean to dirty, and only after releasing every block lock it holds. Writing to a block that's dirty already touches no State lock at all.
 
@@ -163,7 +163,7 @@ Semaphores order the few changes that a block lock can't:
 
 - **Moves permit:** One per State. Two directories moving into each other's subtrees could each pass the subtree check and together form a cycle cut off from the root, so a directory reattached to another parent, or moved by the C API's move verb, holds the permit from its check until it has moved. The C API's move and delete verbs hold it too, so they never interleave, and so does restoring a node below an added directory, so that deleting the directory can't run beside it. The C API's add and link add verbs hold it while they add links, and its modify and link update verbs while they move pins, so a delete finds each link with its row in the link list or neither.
 - **Unused-slot permit:** One per State, over the unused-block chain's transitions.
-- **Loading permits:** A fixed set per State (`BLOCK_LOADING_PERMITS`), so tasks loading the same block at once read it from the store only once.
+- **Loading permits:** A fixed set per State (`BLOCK_LOADING_PERMITS`), so tasks loading the same block at once read it from the store only once. Reading a block's name table takes a lock of that block alone, for the same reason. A task that holds either in a future it no longer polls, such as one of a buffered stream, must drop that future before it loads a block or its names again.
 
 ### Left to callers
 

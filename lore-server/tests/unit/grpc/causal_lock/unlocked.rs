@@ -4,8 +4,8 @@
 
 use lore_base::types::Hash;
 use lore_revision::state::State;
-use lore_server::grpc::causal_lock::unlocked::KEPT_STATES;
-use lore_server::grpc::causal_lock::unlocked::KeptStates;
+use lore_server::grpc::causal_lock::trees::KEPT_STATES;
+use lore_server::grpc::causal_lock::trees::KeptStates;
 
 /// The states a notification keeps allocate their list once, at the first state kept, however
 /// many are kept past the list's size.

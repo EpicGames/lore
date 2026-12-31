@@ -4,6 +4,7 @@
 //! which slots are checked, what is reported, and which blocks are read.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use lore_base::runtime::LORE_CONTEXT;
 use lore_base::types::Address;
@@ -16,6 +17,8 @@ use lore_revision::relay::EventDispatcher;
 use lore_revision::repository::RepositoryContext;
 use lore_revision::repository::RepositoryWriteToken;
 use lore_revision::runtime::Cancellation;
+use lore_revision::state::Mark;
+use lore_revision::state::NameChange;
 use lore_revision::state::State;
 use lore_revision::state::introduced_names::MAX_REFUSED_PATH_BYTES;
 use lore_revision::state::introduced_names::RefusedName;
@@ -513,6 +516,53 @@ async fn a_refused_name_past_the_blocks_read_at_once_is_reported() {
                 .map(|found| found.node),
             Some(last)
         );
+    })
+    .await;
+}
+
+/// A refused name is reported with its path also where the block its directory is in is read at the
+/// same time, whose names the path needs too.
+#[tokio::test]
+async fn a_refused_name_below_a_directory_whose_block_is_being_read_is_reported() {
+    with_repository(|backing| async move {
+        let empty = saved(&State::new(), &backing).await;
+        let state = State::new();
+        let moved = add(&state, &backing, ROOT_NODE, file("x.txt"), "x.txt").await;
+        fill(&state, &backing, ROOT_NODE, 0).await;
+        let into = add(&state, &backing, ROOT_NODE, directory("D"), "D").await;
+        assert_eq!([moved, into].map(NodeBlock::index), [0, 1]);
+        let mark = Mark::staged(NodeFlags::StagedMove, true);
+        state
+            .node_move(backing.clone(), moved, into, NameChange::Keep, mark)
+            .await
+            .expect("the file moves");
+        state
+            .plant_node_name_for_tests(backing.clone(), moved, b"a/b")
+            .await;
+        let stored = saved(&state, &backing).await;
+        let (store, repository) = super::holding_repository(&backing).await;
+        for index in 0..2 {
+            let block = stored.block(backing.clone(), index).await.expect("a block");
+            store.hold(block.name_table_hash());
+        }
+        let pushed = State::deserialize(repository.clone(), stored.revision())
+            .await
+            .expect("the State loads");
+        let release = async {
+            store.get_held().await;
+            for _ in 0..50 {
+                tokio::task::yield_now().await;
+            }
+            store.release();
+        };
+        let check = first_refused_introduced_name(&repository, &pushed, &empty);
+        let both = async { tokio::join!(check, release).0 };
+        let refused = tokio::time::timeout(Duration::from_secs(10), both)
+            .await
+            .expect("the check ends")
+            .expect("the check runs");
+        let path = refused.map(|refused| refused.path);
+        assert_eq!(path.as_deref(), Some("D/a/b"));
     })
     .await;
 }

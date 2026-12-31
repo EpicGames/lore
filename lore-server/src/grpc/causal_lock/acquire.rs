@@ -423,16 +423,35 @@ pub(super) fn read_status(error: &impl ReadFailure) -> Status {
 
 /// `status`, answered as retryable `UNAVAILABLE` where it is `INTERNAL`: a read of the
 /// repository's records at `Open` that failed, which a retry can clear.
-fn internal_as_unavailable(status: Status) -> Status {
+pub(super) fn internal_as_unavailable(status: Status) -> Status {
     match status.code() {
         Code::Internal => Status::unavailable(status.message().to_string()),
         _ => status,
     }
 }
 
+/// The view of `repository` a lock request reads it through. Every read is strict, so that a store
+/// that fails a read fails it rather than reads as missing what it holds, and a lookup of a path
+/// enters no link by itself.
+pub(super) fn strict_view(
+    immutable: &Arc<dyn lore_storage::ImmutableStore>,
+    mutable: &Arc<dyn lore_storage::MutableStore>,
+    repository: RepositoryId,
+) -> Arc<RepositoryContext> {
+    Arc::new(
+        RepositoryContext::new_server_context(
+            immutable.clone(),
+            mutable.clone(),
+            repository,
+            no_link_traversal(),
+        )
+        .strict_local_reads(),
+    )
+}
+
 /// The metadata of `branch`, refused with `NOT_FOUND` where the repository has no such branch, and
 /// with [`read_status`] where the read fails.
-async fn branch_metadata(
+pub(super) async fn branch_metadata(
     repository: &Arc<RepositoryContext>,
     branch: BranchId,
 ) -> Result<lore_revision::metadata::Metadata, Status> {
@@ -1278,14 +1297,10 @@ impl Acquisition {
                 "Overriding INDETERMINATE and naming another user as the owner take Owner or Admin",
             ));
         }
-        let repository = Arc::new(
-            RepositoryContext::new_server_context(
-                shared.immutable_store.clone(),
-                shared.mutable_store.clone(),
-                repository_id,
-                no_link_traversal(),
-            )
-            .strict_local_reads(),
+        let repository = strict_view(
+            &shared.immutable_store,
+            &shared.mutable_store,
+            repository_id,
         );
         let metadata = branch_metadata(&repository, branch).await?;
         check_push_access(&metadata, access)?;

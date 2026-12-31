@@ -34,10 +34,12 @@ pub(crate) mod archive;
 mod fields;
 mod force_release;
 pub mod metrics;
+pub mod paths;
 mod query;
 mod release;
 mod renew;
 mod status;
+pub mod trees;
 #[cfg(not(feature = "test-util"))]
 pub(crate) mod unlocked;
 #[cfg(feature = "test-util")]

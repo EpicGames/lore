@@ -2899,7 +2899,7 @@ pub struct ResolvedLinkChain {
 /// Resolve `remainder_path`, which names a path below `base`, down through any
 /// link boundaries into the crossed links, the innermost mapping and what is left
 /// unconsumed there. Like `State::locate_node_below` but records each crossed link.
-/// Bounded by `MAX_LINK_DEPTH` and a visited-repository set.
+/// Bounded by `MAX_LINK_DEPTH` and the repositories visited ([`link_loop`]).
 ///
 /// Both ends take the same shape: a mapping plus the remainder below it is the path in the
 /// repository instance's file system throughout, so a walk starting below the repository root
@@ -2908,9 +2908,9 @@ pub struct ResolvedLinkChain {
 /// `ancestors` names the repositories a walk that reached `base` through links already passed
 /// through, the outermost first and `base`'s own last, and for a walk from the outermost repository
 /// is that repository's own alone, or empty. The links between them count toward `MAX_LINK_DEPTH`
-/// and the visited set as the links this walk crosses do, so the walk answers as one from the
-/// outermost repository would. The visited set is built at the first link the walk meets, so a path
-/// that crosses none allocates nothing for it.
+/// and the visited repositories as the links this walk crosses do, so the walk answers as one from
+/// the outermost repository would. The list of visited repositories is built at the first link the
+/// walk meets, so a path that crosses none allocates nothing for it.
 ///
 /// Not an `async fn`: it returns the walk's future itself, which holds its arguments once.
 pub fn resolve_link_chain(
@@ -2950,6 +2950,27 @@ pub fn resolve_tracked_link_chain(
     )
 }
 
+/// Why a walk of a path doesn't go below a link.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinkLoop {
+    /// The walk has already crossed [`state::MAX_LINK_DEPTH`] links.
+    TooDeep,
+    /// The walk has already passed through the link's repository.
+    Cyclic,
+}
+
+/// Why a walk of a path that has passed through the repositories `passed`, the outermost first and
+/// the one that holds the link last, doesn't go below a link to `linked`, and `None` where it does.
+pub fn link_loop(passed: &[RepositoryId], linked: RepositoryId) -> Option<LinkLoop> {
+    if passed.len() > state::MAX_LINK_DEPTH {
+        Some(LinkLoop::TooDeep)
+    } else if passed.contains(&linked) {
+        Some(LinkLoop::Cyclic)
+    } else {
+        None
+    }
+}
+
 async fn resolve_link_chain_in(
     base: NodeMapping,
     state_current: Arc<State>,
@@ -2959,8 +2980,7 @@ async fn resolve_link_chain_in(
     ancestors: &[RepositoryId],
 ) -> Result<ResolvedLinkChain, LinkError> {
     let mut levels: Vec<LinkChainLevel> = Vec::new();
-    let crossed_before = ancestors.len().saturating_sub(1);
-    let mut seen: Option<std::collections::HashSet<RepositoryId>> = None;
+    let mut passed: Vec<RepositoryId> = Vec::new();
 
     let mut cur_repository = base.repository;
     let mut cur_state = base.state;
@@ -3017,22 +3037,19 @@ async fn resolve_link_chain_in(
             let link = node.linked_node();
             let child_repository_id = link.repository;
 
-            // Match the read-side bound (`link_depth < MAX_LINK_DEPTH`): allow
-            // up to MAX_LINK_DEPTH crossed links before rejecting the next.
-            if crossed_before + levels.len() >= state::MAX_LINK_DEPTH {
-                return Err(LinkError::internal("Maximum link nesting depth exceeded"));
+            if levels.is_empty() {
+                passed.extend_from_slice(ancestors);
+                if ancestors.is_empty() {
+                    passed.push(cur_repository.id);
+                }
             }
-            if !seen
-                .get_or_insert_with(|| {
-                    let mut seen: std::collections::HashSet<RepositoryId> =
-                        ancestors.iter().copied().collect();
-                    seen.insert(cur_repository.id);
-                    seen
-                })
-                .insert(child_repository_id)
-            {
-                return Err(LinkError::internal("Cyclic link nesting detected"));
+            if let Some(looping) = link_loop(&passed, child_repository_id) {
+                return Err(LinkError::internal(match looping {
+                    LinkLoop::TooDeep => "Maximum link nesting depth exceeded",
+                    LinkLoop::Cyclic => "Cyclic link nesting detected",
+                }));
             }
+            passed.push(child_repository_id);
 
             let link_reference = cur_state
                 .link_find(cur_repository.clone(), child_repository_id, cur_node)

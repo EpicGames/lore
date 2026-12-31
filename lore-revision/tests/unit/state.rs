@@ -619,7 +619,14 @@ async fn strict_holding_repository(
 async fn holding_context(
     backing: &Arc<RepositoryContext>,
 ) -> (Arc<HoldingStore>, RepositoryContext) {
-    let store = HoldingStore::over(backing.immutable_store());
+    holding_context_over(backing.immutable_store()).await
+}
+
+/// [`holding_context`] over the store `inner`.
+async fn holding_context_over(
+    inner: Arc<dyn lore_storage::ImmutableStore>,
+) -> (Arc<HoldingStore>, RepositoryContext) {
+    let store = HoldingStore::over(inner);
     let mutable = lore_storage::local::mutable_store::create(
         None::<&str>,
         lore_storage::MutableStoreSettings::default(),
@@ -630,6 +637,207 @@ async fn holding_context(
     let repository =
         RepositoryContext::new_null_context(store.clone(), mutable, allow_all_repositories());
     (store, repository)
+}
+
+/// Tasks that need the names of one block at once read them once, a listing's among them: each that
+/// needs them while another reads them waits for that read, and reads nothing itself.
+#[tokio::test]
+async fn tasks_that_read_a_block_s_names_at_once_read_them_once() {
+    let backing = null_repository().await;
+    LORE_CONTEXT
+        .scope(setup_test_execution(), async {
+            let written = State::new();
+            let node = crate::helper::in_memory::add(
+                &written,
+                backing.clone(),
+                ROOT_NODE,
+                crate::helper::in_memory::file("f.txt"),
+                "f.txt",
+            )
+            .await;
+            let token = RepositoryWriteToken::in_memory(&InMemoryMarker);
+            let stored = written
+                .serialize(backing.clone(), &token)
+                .await
+                .expect("the State serializes");
+            let (store, repository) = holding_repository(&backing).await;
+            let state = State::deserialize(repository.clone(), stored)
+                .await
+                .expect("the State loads");
+            let block = state.block(repository.clone(), 0).await.expect("block 0");
+            store.hold(block.name_table_hash());
+            let before = store.gets();
+
+            let mut first = std::pin::pin!(state.node_name_clone(repository.clone(), node));
+            let mut second = std::pin::pin!(state.node_name_clone(repository.clone(), node));
+            let listing = state.load_children_with_nametables(repository.clone(), ROOT_NODE);
+            let mut listing = std::pin::pin!(listing);
+            let reads = async {
+                while store.gets() == before {
+                    assert!(futures::poll!(&mut first).is_pending());
+                    tokio::task::yield_now().await;
+                }
+            };
+            tokio::time::timeout(std::time::Duration::from_secs(10), reads)
+                .await
+                .expect("the first task reads the names");
+            for _ in 0..8 {
+                assert!(futures::poll!(&mut second).is_pending());
+                assert!(futures::poll!(&mut listing).is_pending());
+                tokio::task::yield_now().await;
+            }
+            store.release();
+            let (first, second, listing) = tokio::join!(first, second, listing);
+            assert_eq!(first.expect("the name reads"), "f.txt");
+            assert_eq!(second.expect("the name reads"), "f.txt");
+            assert_eq!(listing.expect("the children load").len(), 1);
+            assert_eq!(store.gets() - before, 1);
+        })
+        .await;
+}
+
+/// A read of a block's names that fails fails the task that made it alone: one that waited for it reads
+/// them again.
+#[tokio::test]
+async fn a_failed_read_of_a_block_s_names_is_made_again_by_a_task_that_waited() {
+    with_repository(|backing| async move {
+        let written = State::new();
+        let node = add(&written, &backing, ROOT_NODE, file("f.txt"), "f.txt").await;
+        let token = RepositoryWriteToken::in_memory(&InMemoryMarker);
+        let stored = written.serialize(backing.clone(), &token).await;
+        let stored = stored.expect("the State serializes");
+        let plain = State::deserialize(backing.clone(), stored).await;
+        let plain = plain.expect("the State loads");
+        let names = plain.block(backing.clone(), 0).await.expect("block 0");
+        let names = names.name_table_hash();
+        let fails = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let failing = fails.clone();
+        let faulty = lore_storage::test_util::HookedImmutableStore::wrap(
+            backing.immutable_store(),
+            move |_, _, address: Address| {
+                if address.hash == names && failing.load(std::sync::atomic::Ordering::Relaxed) {
+                    return Err(lore_base::error::Disconnected.into());
+                }
+                Ok(())
+            },
+        );
+        let (store, repository) = holding_context_over(faulty).await;
+        let repository = Arc::new(repository.strict_local_reads());
+        let state = State::deserialize(repository.clone(), stored).await;
+        let state = state.expect("the State loads");
+        state.block(repository.clone(), 0).await.expect("block 0");
+        store.hold(names);
+        let mut first = std::pin::pin!(state.node_name_clone(repository.clone(), node));
+        let mut second = std::pin::pin!(state.node_name_clone(repository.clone(), node));
+        for _ in 0..8 {
+            assert!(futures::poll!(&mut first).is_pending());
+            assert!(futures::poll!(&mut second).is_pending());
+            tokio::task::yield_now().await;
+        }
+        store.release();
+        assert!(first.await.is_err_and(|error| error.is_disconnected()));
+        fails.store(false, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(second.await.expect("the name reads"), "f.txt");
+    })
+    .await;
+}
+
+/// The path of a node below a directory whose parent is below it, as a stored tree can hold one, ends:
+/// no lookup reaches the node, and its path is refused.
+#[tokio::test]
+async fn the_path_of_a_node_below_a_loop_ends() {
+    with_repository(|repository| async move {
+        let state = State::new();
+        let outer = add(&state, &repository, ROOT_NODE, directory("A"), "A").await;
+        let inner = add(&state, &repository, outer, directory("B"), "B").await;
+        let node = add(&state, &repository, inner, file("f.txt"), "f.txt").await;
+        let live = state.live_node_path(repository.clone(), node).await;
+        assert_eq!(live.expect("the path reads").as_deref(), Some("A/B/f.txt"));
+        let block = state
+            .block(repository.clone(), NodeBlock::index(outer))
+            .await;
+        let block = block.expect("the block is in memory");
+        block.write_for_tests().node(Node::index(outer)).parent = inner;
+        let paths = async {
+            (
+                state.live_node_path(repository.clone(), node).await,
+                state.node_path(repository.clone(), node).await,
+            )
+        };
+        let (live, refused) = tokio::time::timeout(std::time::Duration::from_secs(10), paths)
+            .await
+            .expect("both paths end");
+        assert_eq!(live.expect("the loop is no failure"), None);
+        assert!(refused.is_err_and(|error| error.is_invalid_node_hierarchy()));
+    })
+    .await;
+}
+
+/// The path of a node a lookup can reach stops at a cancel of its call before it goes to the next
+/// directory above the node, and before it reads the next name.
+#[tokio::test]
+async fn the_live_path_of_a_node_stops_once_its_call_is_cancelled() {
+    use lore_base::cancellation::test_util;
+    with_repository(|repository| async move {
+        let state = State::new();
+        let mut node = ROOT_NODE;
+        for name in ["A", "B", "C"] {
+            node = add(&state, &repository, node, directory(name), name).await;
+        }
+        let stopped_at = async |check: usize| {
+            let call = lore_revision::runtime::Cancellation::new();
+            let sweep = test_util::start_sweep(&call, check);
+            let path = LORE_CONTEXT
+                .scope(
+                    crate::helper::cancellable_test_execution(call),
+                    state.live_node_path(repository.clone(), node),
+                )
+                .await;
+            test_util::end_sweep(&sweep);
+            (path, sweep.sites().len())
+        };
+        let (path, checks) = stopped_at(0).await;
+        assert_eq!(path.expect("the path reads").as_deref(), Some("A/B/C"));
+        assert!(checks >= 2 * 3, "{checks} checks for three nodes and names");
+        for check in 1..=checks {
+            let (path, made) = stopped_at(check).await;
+            assert!(path.is_err_and(|error| error.is_cancelled()));
+            assert_eq!(made, check, "the walk goes on after check {check}");
+        }
+    })
+    .await;
+}
+
+/// The blocks a State keeps in memory are counted past the limit on those it keeps for reuse, where it
+/// registers each it loads for its next save, as it does where it hashes the names anew.
+#[tokio::test]
+async fn the_blocks_a_state_keeps_are_counted_past_its_cache() {
+    with_repository(|repository| async move {
+        let written = State::new();
+        fill(&written, &repository, ROOT_NODE, 3).await;
+        let token = RepositoryWriteToken::in_memory(&InMemoryMarker);
+        let stored = written
+            .serialize(repository.clone(), &token)
+            .await
+            .expect("the State serializes");
+        for (rehashes, kept) in [(false, 1), (true, 4)] {
+            let state = State::deserialize(repository.clone(), stored)
+                .await
+                .expect("the State loads");
+            state.set_block_cache_limit_for_tests(1);
+            if rehashes {
+                state.force_rehash_names();
+            }
+            for index in 0..4 {
+                state
+                    .block(repository.clone(), index)
+                    .await
+                    .expect("a block");
+            }
+            assert_eq!(state.kept_block_count(), kept);
+        }
+    })
+    .await;
 }
 
 /// Loading a node block of a State whose tree records file metadata leaves no task holding

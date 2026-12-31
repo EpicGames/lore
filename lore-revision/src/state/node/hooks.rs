@@ -152,7 +152,7 @@ pub enum Wait {
     /// A node block's load from the store: the tree's read, the block list's lock and read, the
     /// loading permit, the block's read.
     BlockLoad,
-    /// A node block's name table's load from the store.
+    /// A node block's name table's load from the store: another task's, or the read.
     NameTable,
     /// A file metadata block's load from the store.
     FileMetadata,

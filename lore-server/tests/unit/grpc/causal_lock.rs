@@ -96,6 +96,7 @@ use crate::util::shared_read::Recorder;
 mod call;
 mod lock_hook;
 mod moves;
+mod paths;
 mod service;
 mod unlocked;
 

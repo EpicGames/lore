@@ -27,74 +27,23 @@ use tracing::warn;
 use super::acquire::NotificationPart;
 use super::acquire::file_block;
 use super::acquire::state_with_tree;
-
-/// The most states of each kind [`UnlockNaming`] keeps: of holder branches' latest revisions, and
-/// of revisions locks were resolved against.
-#[lore_macro::test_pub]
-const KEPT_STATES: usize = 16;
-
-/// States kept by their revision, at most [`KEPT_STATES`], the oldest replaced first. Allocates
-/// its list once, at the first state it keeps.
-#[lore_macro::test_pub]
-struct KeptStates {
-    /// Each kept state by its revision.
-    kept: Vec<(Hash, Arc<State>)>,
-    /// The place of the oldest once the list is full.
-    next: usize,
-}
-
-impl KeptStates {
-    /// A list that keeps nothing, and has allocated nothing.
-    #[lore_macro::test_pub]
-    fn new() -> Self {
-        Self {
-            kept: Vec::new(),
-            next: 0,
-        }
-    }
-
-    /// The state of `revision`, where it is kept.
-    fn get(&self, revision: Hash) -> Option<&Arc<State>> {
-        self.kept
-            .iter()
-            .find(|(kept, _)| *kept == revision)
-            .map(|(_, state)| state)
-    }
-
-    /// Keeps `state`, the state of `revision`, in place of the oldest once [`KEPT_STATES`] are
-    /// kept.
-    #[lore_macro::test_pub]
-    fn keep(&mut self, revision: Hash, state: Arc<State>) {
-        if self.kept.len() < KEPT_STATES {
-            self.kept.reserve_exact(KEPT_STATES - self.kept.len());
-            self.kept.push((revision, state));
-        } else {
-            self.kept[self.next] = (revision, state);
-            self.next = (self.next + 1) % KEPT_STATES;
-        }
-    }
-
-    fn clear(&mut self) {
-        self.kept.clear();
-        self.next = 0;
-    }
-}
+use super::trees::KeptStates;
 
 /// What [`notify_unlocked`] keeps between the batches of one stream: the view of the repository
-/// it named locks of last, the states of the last [`KEPT_STATES`] revisions it found latest on a
-/// holder branch and of the last [`KEPT_STATES`] revisions locks were resolved against, each by
-/// its revision, and the part it builds each notification in ([`NotificationPart`]), so a stream
-/// holds at most one notification's resources beside the path it names. Each such state is read
-/// once while it is kept; a failed read keeps nothing, so a later batch reads it again. Allocates
-/// each state list once, and grows the part's list to the most resources one notification of the
+/// it named locks of last, the states of the last revisions it found latest on a holder branch and
+/// of the last revisions locks were resolved against, each in a list of [`KeptStates`], and the
+/// part it builds each notification in ([`NotificationPart`]), so a stream holds at most one
+/// notification's resources beside the path it names. Each such state is read once while it is
+/// kept; a failed read keeps nothing, so a later batch reads it again. Allocates each state list
+/// once, and grows the part's list to the most resources one notification of the
 /// stream names.
 #[lore_macro::test_pub]
 pub(crate) struct UnlockNaming {
     immutable: Arc<dyn lore_storage::ImmutableStore>,
     mutable: Arc<dyn lore_storage::MutableStore>,
     repository: Option<Arc<RepositoryContext>>,
-    latest: KeptStates,
-    resolved: KeptStates,
+    latest: KeptStates<Hash, Arc<State>>,
+    resolved: KeptStates<Hash, Arc<State>>,
     part: NotificationPart,
 }
 
@@ -149,7 +98,7 @@ impl UnlockNaming {
                 return (context, None);
             }
         };
-        if let Some(state) = self.latest.get(revision) {
+        if let Some(state) = self.latest.get(&revision) {
             return (context, Some(state.clone()));
         }
         let state = match state_with_tree(&context, revision).await {
@@ -292,7 +241,7 @@ pub(crate) async fn notify_unlocked(
 /// that a later batch reads again a revision whose read failed. Returns how many of `locks` it
 /// gave no path.
 async fn name_resolved(
-    kept: &mut KeptStates,
+    kept: &mut KeptStates<Hash, Arc<State>>,
     repository: &Arc<RepositoryContext>,
     latest: Option<&Arc<State>>,
     locks: &[ReleasedLock],
@@ -300,7 +249,7 @@ async fn name_resolved(
     part: &mut NotificationPart,
 ) -> u64 {
     let revision = locks[0].resolved_revision;
-    let state = kept.get(revision).cloned();
+    let state = kept.get(&revision).cloned();
     let read = state.is_none();
     let resolved = OnceCell::new_with(state.map(Some));
     let mut pending = locks.iter();

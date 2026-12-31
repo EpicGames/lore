@@ -41,7 +41,9 @@ pub struct RefusedName {
 /// A revision's blocks keep their positions in the revisions edited from it, so only the blocks
 /// whose stored address differs from `parent`'s at the same position are read, with their name
 /// tables, [`BLOCKS_IN_FLIGHT`] at a time; `parent`'s block is read only for a name the rules
-/// refuse. Stops at the first refused name, dropping the reads still in flight.
+/// refuse. Stops at the first refused name, dropping the reads still in flight before it reads the
+/// node's path: one of them may be of a block the path is in, which its reader has to itself
+/// meanwhile.
 ///
 /// Only `parent` is compared with: a name a revision below it introduced is taken as stored, so
 /// a pushed revision on a parent that was never checked itself passes the names that parent
@@ -70,6 +72,7 @@ pub async fn first_refused_introduced_name(
             return Ok(None);
         };
         if let Some(node) = found? {
+            drop(blocks);
             return Ok(Some(Box::pin(refused_name(repository, state, node)).await?));
         }
     }

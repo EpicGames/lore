@@ -1814,6 +1814,10 @@ pub struct NodeBlock {
     data: Arc<parking_lot::RwLock<NodeBlockRuntimeData>>,
     /// Flag indicating name table has been deserialized
     name_deserialized: AtomicBool,
+    /// Held while a task reads the name table, so that tasks that need it at once read it once. A
+    /// future that holds it has to be polled to its end or dropped before its task asks for names of
+    /// the block elsewhere, as with a block's loading permit.
+    name_read: tokio::sync::Mutex<()>,
     /// For each directory in this block, at its slot, the weighted count of changes to its child
     /// chain ([`Self::chain_changes`]). Counted under the block's write lock; in memory only.
     chain_changes: [AtomicU32; BLOCK_NODE_COUNT],
@@ -2485,10 +2489,10 @@ impl NodeBlock {
     }
 
     /// Builds the block in its `Arc`'s allocation, zeroed first: every field but `data`,
-    /// `name_deserialized` and the hooks is valid at zero, so the 2 KiB of per-slot counts are
-    /// never built on the stack and copied. A pattern names every field, so a field added to the
-    /// block stops the build until it is written here or known valid at zero. `unswept` flags
-    /// the block for the next sweep.
+    /// `name_deserialized`, `name_read` and the hooks is valid at zero, so the 2 KiB of per-slot
+    /// counts are never built on the stack and copied. A pattern names every field, so a field
+    /// added to the block stops the build until it is written here or known valid at zero.
+    /// `unswept` flags the block for the next sweep.
     fn new_in_place(
         mut data: HeapBox<NodeBlockData>,
         name: HeapBuf,
@@ -2499,6 +2503,7 @@ impl NodeBlock {
             let Self {
                 data: _,
                 name_deserialized: _,
+                name_read: _,
                 chain_changes: _,
                 clear_pending: _,
                 listing_pins: _,
@@ -2526,6 +2531,7 @@ impl NodeBlock {
         unsafe {
             (&raw mut (*slot).data).write(runtime);
             (&raw mut (*slot).name_deserialized).write(AtomicBool::new(name_deserialized));
+            (&raw mut (*slot).name_read).write(tokio::sync::Mutex::const_new(()));
             #[cfg(feature = "state-hooks")]
             (&raw mut (*slot).hooks).write(probe::BlockHooks::new());
             block.assume_init()
@@ -3361,6 +3367,8 @@ impl NodeBlock {
         self.read().lock.data.name_table
     }
 
+    /// Reads the block's name table where it isn't in memory. Of the tasks that need it at once, one
+    /// reads it and the others wait for that read; where it fails, the next of them reads it again.
     pub(in crate::state) async fn deserialize_nametable(
         &self,
         repository: Arc<RepositoryContext>,
@@ -3382,6 +3390,10 @@ impl NodeBlock {
         #[cfg(feature = "state-hooks")]
         let waiting =
             crate::state::node::hooks::waiting(crate::state::node::hooks::Wait::NameTable);
+        let _reading = self.name_read.lock().await;
+        if self.is_nametable_deserialized() {
+            return Ok(());
+        }
         let bytes = immutable::read(
             repository.clone(),
             Address::zero_context_hash(name_table),
@@ -3399,10 +3411,8 @@ impl NodeBlock {
         let nametable = HeapBuf::from_slice_in(&bytes, node_block_allocator());
 
         let mut writer = self.write();
-        if !self.is_nametable_deserialized() {
-            writer.lock.name = nametable;
-            self.name_deserialized.store(true, Ordering::Relaxed);
-        }
+        writer.lock.name = nametable;
+        self.name_deserialized.store(true, Ordering::Relaxed);
 
         Ok(())
     }

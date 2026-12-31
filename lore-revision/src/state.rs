@@ -143,6 +143,7 @@ use crate::change::FileAction;
 use crate::change::NodeChange;
 use crate::change::NodeChangeState;
 use crate::errors::InvalidArguments;
+use crate::errors::InvalidNodeHierarchy;
 use crate::errors::LinkNotFound;
 use crate::errors::LinkPinsDiverge;
 use crate::errors::NodeNotFound;
@@ -1899,7 +1900,8 @@ fn read_records<T: FromBytes>(bytes: &[u8], count: u32) -> Result<Vec<T>, StateE
         .collect()
 }
 
-const MAX_BLOCK_CACHE: usize = 5000;
+/// The most node blocks a State keeps in memory for reuse, the oldest replaced first.
+pub const MAX_BLOCK_CACHE: usize = 5000;
 /// How many file metadata blocks a state keeps from checking recycled slots, at 65,568 bytes
 /// each. Adds land in the few blocks with free slots, so a handful is the usual working set.
 #[lore_macro::test_pub]
@@ -3539,6 +3541,14 @@ impl State {
         self.runtime_read().block_count()
     }
 
+    /// The node blocks the State itself keeps in memory: those for reuse, at most
+    /// [`MAX_BLOCK_CACHE`], or those registered for its next save where they are more, as each block
+    /// it loads of a revision whose names it hashes anew is.
+    pub fn kept_block_count(&self) -> usize {
+        let runtime = self.runtime_read();
+        runtime.block_cache.len().max(runtime.block_dirty.len())
+    }
+
     pub async fn block(
         &self,
         repository: Arc<RepositoryContext>,
@@ -3831,6 +3841,11 @@ impl State {
         Ok(blocks)
     }
 
+    /// Node block `block_index` with its names, each read from the store where it isn't in memory,
+    /// once for all the tasks that need it meanwhile. A task that keeps this future without polling it,
+    /// as in a buffered stream it has stopped reading, drops it before it asks for the names of a block
+    /// elsewhere: it would wait for the read it holds up itself, as every other task that needs those
+    /// names of the State does meanwhile.
     pub async fn block_with_nametable(
         &self,
         repository: Arc<RepositoryContext>,
@@ -6470,7 +6485,7 @@ impl State {
     /// ([`Self::find_live_subnode`]): one below goes on under the live directory, and a path names
     /// the live node. Where not `LIVE`, the last component stops at the first node of its name, for
     /// a caller that asks only whether the path is held, as that search ends at a deleted node.
-    pub(crate) async fn find_to_link<const LIVE: bool>(
+    pub async fn find_to_link<const LIVE: bool>(
         &self,
         repository: &Arc<RepositoryContext>,
         root: NodeID,
@@ -6595,13 +6610,18 @@ impl State {
     }
 
     /// The path from `ancestor` down to `node`, or `None` where the parent chain leaves the tree
-    /// without reaching `ancestor`. `ancestor` itself is the empty path.
-    async fn path_from_ancestor(
+    /// without reaching `ancestor`. `ancestor` itself is the empty path. A parent chain that loops, as
+    /// a stored tree can hold one, fails as an invalid hierarchy.
+    ///
+    /// Where [`PathOfNames::LIVE`], it answers `None` for a chain that loops too, and where a node on
+    /// it is discarded, as a detached one is, or has a name no read answers, or the path has more than
+    /// [`MAX_LIVE_PATH`] bytes, and it fails as cancelled once its call is.
+    async fn path_from_ancestor<P: PathOfNames>(
         &self,
         repository: Arc<RepositoryContext>,
         mut node: NodeID,
         ancestor: NodeID,
-    ) -> Result<Option<RelativePathBuf>, StateError> {
+    ) -> Result<Option<P>, StateError> {
         let mut nodes = vec![];
         while node != ancestor {
             #[cfg(feature = "state-hooks")]
@@ -6610,24 +6630,55 @@ impl State {
             if !node.is_valid_node_id() {
                 return Ok(None);
             }
+            if P::LIVE {
+                check_cancelled()?;
+                if nodes.len() >= MAX_LIVE_PATH {
+                    return Ok(None);
+                }
+            }
+            if walk_loops(&nodes, node) {
+                return if P::LIVE {
+                    Ok(None)
+                } else {
+                    Err(InvalidNodeHierarchy {
+                        node,
+                        expected_parent: ancestor,
+                        actual_parent: node,
+                    }
+                    .into())
+                };
+            }
             nodes.push(node);
 
             let block = self
                 .block(repository.clone(), NodeBlock::index(node))
                 .await?;
+            if P::LIVE && block.node(Node::index(node)).is_discarded() {
+                return Ok(None);
+            }
             node = block.node_parent(node);
         }
 
-        let mut path = RelativePathBuf::new();
+        let mut path = P::default();
         for node in nodes.iter().rev() {
             #[cfg(feature = "state-hooks")]
             crate::state::node::hooks::reached_reader(crate::state::node::hooks::Point::NodePath)
                 .await;
+            if P::LIVE {
+                check_cancelled()?;
+                let name = self
+                    .node_name_ref_or_skip(repository.clone(), *node)
+                    .await?;
+                if !name.is_some_and(|name| path.push_name(&name)) {
+                    return Ok(None);
+                }
+                continue;
+            }
             let name = self
                 .node_name_ref(repository.clone(), *node)
                 .await
                 .forward::<StateError>("Node name")?;
-            path.push(name);
+            path.push_name(&name);
         }
 
         Ok(Some(path))
@@ -6645,9 +6696,25 @@ impl State {
         node: NodeID,
     ) -> Result<String, StateError> {
         Ok(self
-            .path_from_ancestor(repository, node, ROOT_NODE)
+            .path_from_ancestor::<String>(repository, node, ROOT_NODE)
             .await?
-            .map_or_else(String::new, |path| path.to_string()))
+            .unwrap_or_default())
+    }
+
+    /// [`Self::node_path`] of a node a lookup from the root can reach, and `None` for one it can't,
+    /// which a save may have stored all the same: one detached, below a directory that is, or below
+    /// one that is below itself. `None` too for a node whose path has a name no read answers, or more
+    /// than [`MAX_LIVE_PATH`] bytes, which it finds without reading more names than that. Fails as
+    /// cancelled once its call is.
+    pub async fn live_node_path(
+        &self,
+        repository: Arc<RepositoryContext>,
+        node: NodeID,
+    ) -> Result<Option<String>, StateError> {
+        let path = self
+            .path_from_ancestor::<LivePath>(repository, node, ROOT_NODE)
+            .await?;
+        Ok(path.map(|LivePath(path)| path))
     }
 
     /// The path of `node` below `ancestor`, or `None` where `ancestor` does not hold it.
@@ -6661,7 +6728,7 @@ impl State {
         ancestor: NodeID,
     ) -> Result<Option<RelativePath>, StateError> {
         Ok(self
-            .path_from_ancestor(repository, node, ancestor)
+            .path_from_ancestor::<RelativePathBuf>(repository, node, ancestor)
             .await?
             .map(RelativePathBuf::freeze))
     }
@@ -9592,18 +9659,76 @@ fn ensure_link_readable(
     Err(NodeNotFound.into())
 }
 
+/// The most bytes of a path [`State::live_node_path`] answers, about the longest a file system takes,
+/// as a stored tree can hold one of any length.
+pub const MAX_LIVE_PATH: usize = 32 * 1_024;
+
+/// A path [`State::path_from_ancestor`] builds from names: a [`RelativePathBuf`], which keeps the path
+/// in lower case beside it, or, for a caller that needs the path alone, a `String`, or a [`LivePath`].
+trait PathOfNames: Default {
+    /// Whether the path is only of a node a lookup from the root can reach.
+    const LIVE: bool = false;
+
+    /// Adds `name` below the path, or answers false where a [`LivePath`] would pass
+    /// [`MAX_LIVE_PATH`].
+    fn push_name(&mut self, name: &str) -> bool;
+}
+
+impl PathOfNames for RelativePathBuf {
+    fn push_name(&mut self, name: &str) -> bool {
+        self.push(name);
+        true
+    }
+}
+
+impl PathOfNames for String {
+    /// The first name makes room for a path of common length, which then takes one allocation.
+    fn push_name(&mut self, name: &str) -> bool {
+        if self.is_empty() {
+            self.reserve(128.max(name.len()));
+        } else {
+            self.push('/');
+        }
+        self.push_str(name);
+        true
+    }
+}
+
+/// The path [`State::live_node_path`] answers.
+#[derive(Default)]
+struct LivePath(String);
+
+impl PathOfNames for LivePath {
+    const LIVE: bool = true;
+
+    fn push_name(&mut self, name: &str) -> bool {
+        self.0.len() + 1 + name.len() <= MAX_LIVE_PATH && self.0.push_name(name)
+    }
+}
+
+/// Whether a walk that went through `walked` and comes to `next` goes round in a loop: `next` is the
+/// node the walk came to as its length last reached a power of two. Every loop is found that way
+/// within three times the nodes on it and before it, at one comparison a step. A walk that keeps its
+/// nodes holds nothing more for it across an await, unlike a [`SiblingCycleGuard`].
+fn walk_loops(walked: &[NodeID], next: NodeID) -> bool {
+    walked
+        .len()
+        .checked_ilog2()
+        .is_some_and(|power| walked[(1 << power) - 1] == next)
+}
+
 /// Where a walk of a path stops, as [`State::find_to_link`] answers it: at `node`, which the
 /// leading `length` bytes of the path name.
 #[derive(Clone, Copy)]
-pub(crate) struct PathStop {
-    pub(crate) node: NodeID,
-    pub(crate) length: usize,
-    pub(crate) at: Stop,
+pub struct PathStop {
+    pub node: NodeID,
+    pub length: usize,
+    pub at: Stop,
 }
 
 /// What a walk of a path stops at.
 #[derive(Clone, Copy)]
-pub(crate) enum Stop {
+pub enum Stop {
     /// The end of the path.
     End,
     /// A link, which mounts what it names.
