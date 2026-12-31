@@ -1633,6 +1633,9 @@ pub enum LoreNodeType {
     File = 1,
     /// A symbolic link.
     Link = 2,
+    /// A versioned symbolic link: a file node whose mode's symbolic-link bit is set and whose
+    /// content is the link's relative target text.
+    SymbolicLink = 3,
 }
 
 /// cbindgen:prefix-with-name

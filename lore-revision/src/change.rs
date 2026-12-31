@@ -539,7 +539,11 @@ pub fn merged_mode(source: &NodeChange, target: &NodeChange) -> Option<u16> {
         };
         (from, change.to.mode)
     };
-    Some(merge_modes(ends(source), ends(target)))
+    let merged = merge_modes(ends(source), ends(target));
+    // The symbolic link flag never merges by the executable-bit rule: a change of type is a
+    // conflict, so where this runs both sides carry the same flag, taken from the target.
+    let symlink = NodeFileMode::SYMBOLIC_LINK_MASK;
+    Some((merged & !symlink) | (target.to.mode & symlink))
 }
 
 /// The mode a merge gives a file whose mode the source changes from `source.0` to `source.1` and

@@ -47,6 +47,7 @@ use crate::fs::walk::CloneStats;
 use crate::hash::hash_string;
 use crate::immutable;
 use crate::lore_debug;
+use crate::lore_warn;
 use crate::node::Node;
 use crate::node::NodeFileMode;
 use crate::repository::RepositoryContext;
@@ -54,6 +55,7 @@ use crate::repository::WrittenTime;
 use crate::state::ChangeStream;
 use crate::state::FilesystemDiffStats;
 use crate::state::NodeComparison;
+use crate::state::State;
 use crate::util;
 use crate::util::path::PathError;
 use crate::util::path::RelativePath;
@@ -76,6 +78,7 @@ impl OsFilesystem {
         OsOperation {
             filesystem_root: self.filesystem_root.clone(),
             unmoved: UnmovedPaths::default(),
+            symlink_state: RwLock::new(None),
         }
     }
 }
@@ -118,6 +121,10 @@ pub struct OsOperation {
     filesystem_root: Arc<Path>,
     /// The moves a dry run answered for without making them.
     unmoved: UnmovedPaths,
+    /// The state symbolic link nodes are resolved against when they are written, set by the
+    /// realize that writes them. `None` where no destination tree is at hand, and the write then
+    /// validates the text lexically alone.
+    symlink_state: RwLock<Option<Arc<State>>>,
 }
 
 /// The moves a dry run answered for without making them ([`OsOperation::respell_unmoved`]): each
@@ -180,6 +187,81 @@ impl UnmovedPaths {
 }
 
 impl OsOperation {
+    /// Sets the state symbolic link nodes are resolved against when written.
+    pub(crate) fn set_symlink_state(&self, state: Arc<State>) {
+        *self.symlink_state.write() = Some(state);
+    }
+
+    /// The state symbolic link nodes are resolved against when written, if one was set.
+    fn symlink_state(&self) -> Option<Arc<State>> {
+        self.symlink_state.read().clone()
+    }
+
+    /// Writes `content` as the whole sentinel file at `path`, replacing whatever entry is there,
+    /// and reports what the file looks like once written.
+    async fn write_sentinel(&self, path: &Path, content: String) -> Result<FileInfo, FsError> {
+        let driver = lore_io::IoDriver::global();
+        if let Some(parent) = path.parent() {
+            driver.create_dir_all(parent.to_path_buf()).await?;
+        }
+        if let Ok(existing) = driver.symlink_stat(path.to_path_buf()).await {
+            if existing.kind == StatKind::Directory {
+                driver.remove_dir(path.to_path_buf()).await?;
+            } else {
+                driver.remove_file(path.to_path_buf()).await?;
+            }
+        }
+        driver
+            .write_file_bytes(path.to_path_buf(), Bytes::from(content), false)
+            .await?;
+        Ok(FileInfo::from_stat(&driver.stat(path.to_path_buf()).await?))
+    }
+
+    #[lore_macro::test_pub]
+    pub(crate) async fn preflight_symlinks(
+        &self,
+        file_links: bool,
+        directory_links: bool,
+    ) -> Result<(), FsError> {
+        let driver = lore_io::IoDriver::global();
+        for target_is_dir in [false, true] {
+            if !(target_is_dir && directory_links || !target_is_dir && file_links) {
+                continue;
+            }
+            let suffix = uuid::Uuid::now_v7();
+            let target = self
+                .filesystem_root
+                .join(format!(".lore-symlink-probe-{suffix}-target"));
+            let link = self
+                .filesystem_root
+                .join(format!(".lore-symlink-probe-{suffix}-link"));
+            if target_is_dir {
+                driver.create_dir_all(target.clone()).await?;
+            }
+            if let Err(error) = driver
+                .create_symlink(target.clone(), link.clone(), target_is_dir)
+                .await
+            {
+                if target_is_dir {
+                    let _ = driver.remove_dir(target).await;
+                }
+                return Err(error.into());
+            }
+            #[cfg(windows)]
+            if target_is_dir {
+                driver.remove_dir(link).await?;
+            } else {
+                driver.remove_file(link).await?;
+            }
+            #[cfg(not(windows))]
+            driver.remove_file(link).await?;
+            if target_is_dir {
+                driver.remove_dir(target).await?;
+            }
+        }
+        Ok(())
+    }
+
     /// Where `path` is on disk, under the root the operation was opened on -- the top-level
     /// repository every link and layer in it shares. In a dry run that answered for a move to
     /// `path` or above it without making it, where the file system holds what the move would
@@ -197,6 +279,36 @@ impl OsOperation {
     fn placed(&self, path: &RelativePath) -> Result<PathBuf, FsError> {
         path.to_absolute_path(&self.filesystem_root)
             .forward::<FsError>("placing a path below the filesystem root")
+    }
+
+    /// Refuses where any directory component of `path` below the filesystem root is a symbolic
+    /// link or junction: no operation reaches its path through one. The final component is left
+    /// alone, so the operation may act on the entry itself. A component that does not exist yet
+    /// is created by the operation, and holds no link.
+    async fn refuse_through_symlink(&self, path: &Path) -> Result<(), FsError> {
+        let root: &Path = &self.filesystem_root;
+        let Some(relative) = path.strip_prefix(root).ok() else {
+            return Err(FsError::from(InvalidPath {
+                path: path.display().to_string(),
+            }));
+        };
+        let components: Vec<_> = relative.components().collect();
+        let driver = lore_io::IoDriver::global();
+        let mut prefix = root.to_path_buf();
+        for component in &components[..components.len().saturating_sub(1)] {
+            prefix.push(component);
+            match driver.symlink_stat(prefix.clone()).await {
+                Ok(stat) if stat.kind == StatKind::Other || stat.reparse_point => {
+                    return Err(FsError::from(InvalidPath {
+                        path: prefix.display().to_string(),
+                    }));
+                }
+                Ok(_) => {}
+                // A missing intermediate is made by the operation itself; nothing to follow.
+                Err(_) => return Ok(()),
+            }
+        }
+        Ok(())
     }
 
     /// The entries a listing of `path` adds for the children a dry run answered for moving there
@@ -347,15 +459,27 @@ impl OsOperation {
         &self,
         path: &RelativePath,
     ) -> Result<(), FsError> {
-        util::fs::unlink_recursive_keeping_repositories(&self.absolute(path)?).await?;
+        let path = self.absolute(path)?;
+        self.refuse_through_symlink(&path).await?;
+        util::fs::unlink_recursive_keeping_repositories(&path).await?;
         Ok(())
     }
+}
+
+#[lore_macro::test_pub]
+fn read_stored_link_text(root: &Path, link: &Path) -> std::io::Result<String> {
+    let raw = std::fs::read_link(link)?;
+    let text = crate::util::symlink::stored_text_from_raw(root, link, &raw)?;
+    crate::util::symlink::validate_stored_text(root, link, &text)?;
+    Ok(text)
 }
 
 /// A directory read from the OS file system, one chunk of entries and their metadata per
 /// dispatch to the io driver.
 pub struct OsDirectoryListing {
     entries: lore_io::DirStream,
+    root: Arc<Path>,
+    directory: PathBuf,
     /// The children a dry run answered for moving here without moving them
     /// ([`UnmovedPaths::children_of`]), listed after the directory's own.
     unmoved: Vec<DirectoryEntry>,
@@ -380,24 +504,69 @@ impl OsDirectoryListing {
     pub(crate) async fn next_with_untracked(&mut self) -> Option<Result<ListedEntry, FsError>> {
         while let Some(entry) = self.entries.next().await {
             if let Ok(found) = &entry
-                && (found.is_symlink
-                    || found
-                        .metadata
-                        .as_ref()
-                        .is_some_and(|metadata| metadata.kind == StatKind::Other))
+                && found.is_symlink
+                && found.file_name.to_str().is_none()
+            {
+                continue;
+            }
+            if let Ok(found) = &entry
+                && (found
+                    .metadata
+                    .as_ref()
+                    .is_some_and(|metadata| metadata.kind == StatKind::Other))
             {
                 return Some(Ok(match entry_name(found.file_name.clone()) {
                     Ok(name) => ListedEntry::Untracked(name),
                     Err(_) => ListedEntry::Unnamed,
                 }));
             }
+            let link_target = if let Ok(found) = &entry
+                && found.is_symlink
+            {
+                let link_path = self.directory.join(&found.file_name);
+                let root = self.root.clone();
+                let normalized = lore_base::lore_spawn_blocking!(move || {
+                    read_stored_link_text(&root, &link_path)
+                })
+                .await
+                .internal("reading a listed symbolic link's target");
+                match normalized {
+                    Ok(Ok(target)) => Some(target),
+                    Ok(Err(error)) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                        lore_warn!(
+                            "Skipping symbolic link '{}': {}",
+                            self.directory.join(&found.file_name).display(),
+                            error
+                        );
+                        if let Ok(name) = entry_name(found.file_name.clone()) {
+                            return Some(Ok(ListedEntry::Untracked(name)));
+                        }
+                        continue;
+                    }
+                    Ok(Err(error)) => return Some(Err(error.into())),
+                    Err(error) => return Some(Err(error.into())),
+                }
+            } else {
+                None
+            };
             match file_list_item(entry)
                 .forward_any::<FsError>("A directory entry names what is not text")
             {
                 Ok(Some(item)) => {
+                    let mut info = item.info;
+                    if let Some(target) = link_target {
+                        info = FileInfo::Symlink {
+                            // Whether the link is written as a directory or file link is
+                            // decided from what its target resolves to when it is written.
+                            target_is_dir: false,
+                            target_exists: true,
+                            size: target.len() as u64,
+                            mtime: info.mtime(),
+                        };
+                    }
                     return Some(Ok(ListedEntry::Tracked(DirectoryEntry {
                         name: item.name,
-                        info: item.info,
+                        info,
                         name_hash: item.name_hash,
                     })));
                 }
@@ -429,6 +598,40 @@ impl OsOperation {
     /// non-existent path.
     pub async fn file_info(&self, path: &RelativePath) -> Result<FileInfo, FsError> {
         let path = self.absolute(path)?;
+        if let Ok(link) = lore_io::IoDriver::global().symlink_stat(path.clone()).await
+            && (link.reparse_point || link.kind == StatKind::Other)
+        {
+            match lore_io::IoDriver::global().read_link(path.clone()).await {
+                Ok(raw_target) => {
+                    let root = self.filesystem_root.clone();
+                    let link_path = path.clone();
+                    let normalized = lore_base::lore_spawn_blocking!(move || {
+                        read_stored_link_text(&root, &link_path)
+                    })
+                    .await
+                    .internal("reading a symbolic link's target")?;
+                    let valid = normalized.is_ok();
+                    let target = match normalized {
+                        Ok(target) => target,
+                        // Valid text that names no node is broken, not invalid, and stages;
+                        // text that breaks a lexical rule or leaves the boundary is a local
+                        // change no stage can record.
+                        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                            raw_target.to_string_lossy().into_owned()
+                        }
+                        Err(error) => return Err(error.into()),
+                    };
+                    return Ok(FileInfo::Symlink {
+                        target_is_dir: false,
+                        target_exists: valid,
+                        size: target.len() as u64,
+                        mtime: 0,
+                    });
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
         match lore_io::IoDriver::global().stat(path).await {
             Ok(stat) => Ok(FileInfo::from_stat(&stat)),
             Err(e)
@@ -520,8 +723,9 @@ impl OsOperation {
     /// have left in the directory are listed with its own, read on the cold path
     /// [`Self::unmoved_children`] is boxed as.
     pub async fn read_directory(&self, path: &RelativePath) -> Result<DirectoryListing, FsError> {
+        let directory = self.absolute(path)?;
         let entries = lore_io::IoDriver::global()
-            .read_dir(self.absolute(path)?)
+            .read_dir(directory.clone())
             .await
             .map_err(|error| listing_failure(error, path))?;
         let unmoved = if self.unmoved.any.load(Ordering::Acquire) {
@@ -530,7 +734,12 @@ impl OsOperation {
             Vec::new()
         };
         Ok(DirectoryListing::new(StaticDispatchDirectoryListing::Os(
-            Box::new(OsDirectoryListing { entries, unmoved }),
+            Box::new(OsDirectoryListing {
+                entries,
+                root: self.filesystem_root.clone(),
+                directory,
+                unmoved,
+            }),
         )))
     }
 
@@ -541,9 +750,37 @@ impl OsOperation {
         &self,
         path: &RelativePath,
     ) -> Result<lore_storage::ContentSource<'static>, FsError> {
-        Ok(lore_storage::ContentSource::owned_file(
-            self.absolute(path)?,
-        ))
+        let absolute = self.absolute(path)?;
+        self.refuse_through_symlink(&absolute).await?;
+        if let Ok(link) = lore_io::IoDriver::global()
+            .symlink_stat(absolute.clone())
+            .await
+            && (link.reparse_point || link.kind == StatKind::Other)
+        {
+            match lore_io::IoDriver::global()
+                .read_link(absolute.clone())
+                .await
+            {
+                Ok(_raw_target) => {
+                    let root = self.filesystem_root.clone();
+                    let link_path = absolute.clone();
+                    // The link's text is its content, validated lexically: text that breaks a
+                    // rule or leaves the boundary is refused here, so a named stage fails on it.
+                    let target = lore_base::lore_spawn_blocking!(move || {
+                        read_stored_link_text(&root, &link_path)
+                    })
+                    .await
+                    .internal("reading a symbolic link's target")?
+                    .map_err(FsError::from)?;
+                    return Ok(lore_storage::ContentSource::memory(Bytes::copy_from_slice(
+                        target.as_bytes(),
+                    )));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(lore_storage::ContentSource::owned_file(absolute))
     }
 
     /// Measures the file the operation's root holds at `path` against the stored object's own
@@ -565,7 +802,7 @@ impl OsOperation {
         previous_size: u64,
         established: &lore_storage::ContentHashes,
     ) -> Result<NodeComparison, FsError> {
-        let source = lore_storage::ContentSource::owned_file(self.absolute(path)?);
+        let source = self.content_source(path).await?;
         let matched = crate::immutable::file_matches(
             repository,
             previous,
@@ -616,6 +853,7 @@ impl OsOperation {
     /// [`write_file`](crate::fs::filesystem_provider::InstanceWriteOperationImpl::write_file).
     pub async fn write_file(&self, path: &RelativePath, contents: Bytes) -> Result<(), FsError> {
         let path = self.absolute(path)?;
+        self.refuse_through_symlink(&path).await?;
         lore_io::IoDriver::global()
             .write_file_bytes(path, contents, false)
             .await?;
@@ -629,6 +867,8 @@ impl OsOperation {
         let respelled =
             from.as_str() != to.as_str() && from.as_lowercase_str() == to.as_lowercase_str();
         let (from, to) = (self.absolute(from)?, self.absolute(to)?);
+        self.refuse_through_symlink(&from).await?;
+        self.refuse_through_symlink(&to).await?;
         if respelled && Box::pin(held_duplicate_dropped(&from, &to)).await? {
             return Ok(());
         }
@@ -647,6 +887,7 @@ impl OsOperation {
     /// This provider's
     /// [`remove_recursive`](crate::fs::filesystem_provider::InstanceWriteOperationImpl::remove_recursive).
     pub async fn remove_recursive(&self, path: &RelativePath) -> Result<(), FsError> {
+        self.refuse_through_symlink(&self.absolute(path)?).await?;
         let path = self.absolute(path)?;
         util::fs::unlink_recursive(path).await?;
         Ok(())
@@ -688,9 +929,126 @@ impl OsOperation {
         node: &Node,
         path: &RelativePath,
     ) -> Result<FileInfo, FsError> {
+        let relative_path = path.clone();
         let path = self.absolute(path)?;
         let keeps_written_time =
             cfg!(target_family = "windows") && repository.written_time() != WrittenTime::Unmeasured;
+        self.refuse_through_symlink(&path).await?;
+        if node.mode & NodeFileMode::SYMBOLIC_LINK != 0 {
+            let target = immutable::read(
+                repository.clone(),
+                node.address,
+                Some(0..crate::util::symlink::MAX_SYMLINK_TEXT_BYTES + 1),
+                immutable::read_options_from_repository(&repository),
+            )
+            .await
+            .forward_any::<FsError>("reading symbolic link target")?;
+            let target = std::str::from_utf8(&target).map_err(|error| {
+                FsError::internal_with_context(error, "decoding symbolic link target")
+            })?;
+            // Every write validates the text first, purely lexically, never by following the
+            // disk: a node whose text is over the length limit or not exactly its stated size,
+            // that is invalid at its path, or that sits at the root ignore file's path, gets a
+            // sentinel, not a link.
+            let invalid = crate::util::symlink::is_root_ignore_file_path(&relative_path)
+                || target.len() > crate::util::symlink::MAX_SYMLINK_TEXT_BYTES
+                || node.size > crate::util::symlink::MAX_SYMLINK_TEXT_BYTES as u64
+                || node.size as usize != target.len()
+                || {
+                    let validation_root = self.filesystem_root.to_path_buf();
+                    let validation_link = path.clone();
+                    let validation_target = target.to_owned();
+                    lore_base::lore_spawn_blocking!(move || {
+                        crate::util::symlink::validate_stored_text(
+                            &validation_root,
+                            &validation_link,
+                            &validation_target,
+                        )
+                    })
+                    .await
+                    .internal("validating symbolic link target")?
+                    .is_err()
+                };
+            let resolution = if invalid {
+                Some(crate::util::symlink::LinkResolution::Invalid)
+            } else {
+                match self.symlink_state() {
+                    Some(state) => {
+                        match crate::util::symlink::resolve_in_tree(
+                            &state,
+                            repository.clone(),
+                            &relative_path,
+                            target,
+                        )
+                        .await
+                        {
+                            Ok(resolution) => Some(resolution),
+                            Err(_) => Some(crate::util::symlink::LinkResolution::Broken),
+                        }
+                    }
+                    None => None,
+                }
+            };
+            let reason = match resolution {
+                Some(crate::util::symlink::LinkResolution::Invalid) => {
+                    Some(crate::util::symlink::SentinelReason::Invalid)
+                }
+                Some(crate::util::symlink::LinkResolution::Broken) => {
+                    Some(crate::util::symlink::SentinelReason::Broken)
+                }
+                _ => None,
+            };
+            if let Some(reason) = reason {
+                let second_line =
+                    crate::util::symlink::sentinel_second_line(Some(target), &node.address);
+                let content = crate::util::symlink::sentinel_content(reason, &second_line);
+                lore_warn!(
+                    "Writing a sentinel at '{}' instead of the symbolic link: {}",
+                    path.display(),
+                    reason.as_str()
+                );
+                return self.write_sentinel(&path, content).await;
+            }
+            let target_path = PathBuf::from(target);
+            // Whether the link is written as a directory or a file link is decided from what its
+            // target resolves to when it is written, not stored in the node's mode. On Linux and
+            // macOS the flag plays no part in creating a symbolic link.
+            let target_is_dir = matches!(
+                resolution,
+                Some(crate::util::symlink::LinkResolution::Directory)
+            );
+            let driver = lore_io::IoDriver::global();
+            if let Some(parent) = path.parent() {
+                driver.create_dir_all(parent.to_path_buf()).await?;
+            }
+            if let Ok(existing) = driver.symlink_stat(path.clone()).await {
+                if existing.kind == StatKind::Directory {
+                    driver.remove_dir(path.clone()).await?;
+                } else {
+                    driver.remove_file(path.clone()).await?;
+                }
+            }
+            if let Err(error) = driver
+                .create_symlink(target_path, path.clone(), target_is_dir)
+                .await
+            {
+                // A file system or process that can't hold the link gets a sentinel naming it,
+                // and the operation warns, rather than failing the whole write.
+                let second_line =
+                    crate::util::symlink::sentinel_second_line(Some(target), &node.address);
+                let content = crate::util::symlink::sentinel_content(
+                    crate::util::symlink::SentinelReason::Unsupported,
+                    &second_line,
+                );
+                lore_warn!(
+                    "Writing a sentinel at '{}' instead of the symbolic link: {}",
+                    path.display(),
+                    error
+                );
+                return self.write_sentinel(&path, content).await;
+            }
+            return self.file_info(&relative_path).await;
+        }
         {
             let options = immutable::read_options_from_repository(&repository).creating_parent();
             let (_, written) =
@@ -752,7 +1110,11 @@ pub struct FileListItem {
 /// The entries of a directory a walk takes one at a time: read from the file system, or held by an
 /// operation that answers for the directory itself.
 pub enum EntryListing {
-    Os(Box<lore_io::DirStream>),
+    Os {
+        entries: Box<lore_io::DirStream>,
+        root: PathBuf,
+        directory: PathBuf,
+    },
     Items(std::vec::IntoIter<FileListItem>),
 }
 
@@ -761,7 +1123,14 @@ impl EntryListing {
     /// directory is exhausted. See [`file_list_item`].
     pub async fn next(&mut self) -> Option<Result<Option<FileListItem>, PathError>> {
         match self {
-            EntryListing::Os(entries) => entries.next().await.map(file_list_item),
+            EntryListing::Os {
+                entries,
+                root,
+                directory,
+            } => {
+                let entry = entries.next().await?;
+                Some(file_list_item_in_root(entry, root, directory).await)
+            }
             EntryListing::Items(items) => items.next().map(|item| Ok(Some(item))),
         }
     }
@@ -773,14 +1142,62 @@ impl EntryListing {
         mut passes_over: impl FnMut(&std::io::Result<lore_io::DirEntry>) -> bool,
     ) -> Option<Result<Option<FileListItem>, PathError>> {
         match self {
-            EntryListing::Os(entries) => loop {
+            EntryListing::Os {
+                entries,
+                root,
+                directory,
+            } => loop {
                 let entry = entries.next().await?;
                 if !passes_over(&entry) {
-                    return Some(file_list_item(entry));
+                    return Some(file_list_item_in_root(entry, root, directory).await);
                 }
             },
             EntryListing::Items(items) => items.next().map(|item| Ok(Some(item))),
         }
+    }
+}
+
+async fn file_list_item_in_root(
+    entry: std::io::Result<lore_io::DirEntry>,
+    root: &Path,
+    directory: &Path,
+) -> Result<Option<FileListItem>, PathError> {
+    let Ok(found) = &entry else {
+        return file_list_item(entry);
+    };
+    if !found.is_symlink {
+        return file_list_item(entry);
+    }
+    let path = directory.join(&found.file_name);
+    let root = root.to_path_buf();
+    let link_path = path.clone();
+    let normalized =
+        lore_base::lore_spawn_blocking!(move || { read_stored_link_text(&root, &link_path) })
+            .await
+            .map_err(|_error| InvalidPath {
+                path: directory.display().to_string(),
+            })?;
+    match normalized {
+        Ok(target) => {
+            let mut item = file_list_item(entry)?;
+            if let Some(item) = &mut item {
+                item.info = FileInfo::Symlink {
+                    target_is_dir: false,
+                    target_exists: true,
+                    size: target.len() as u64,
+                    mtime: item.info.mtime(),
+                };
+            }
+            Ok(item)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+            lore_warn!("Skipping symbolic link '{}': {}", path.display(), error);
+            Ok(None)
+        }
+        Err(error) => Err(InvalidPath {
+            path: format!("{} ({error})", path.display()),
+        }
+        .into()),
     }
 }
 
@@ -793,15 +1210,17 @@ pub enum PathListingResult {
     /// filename, not the full path). [`file_list_item`] turns one into a [`FileListItem`].
     Directory { listing: EntryListing },
 
-    /// The path was a regular file.
+    /// The path was a file or symbolic link.
     ///
     /// The `item.name` is the filename component of the path that was queried.
     /// For example, querying `/foo/bar/file.txt` yields `item.name = "file.txt"`.
     File { item: FileListItem },
 
+    /// The path names a symbolic link whose target escapes the repository.
+    Skipped,
+
     /// The path did not exist, was not accessible, or was a special file type (device, socket)
-    /// that we don't handle. A link is stat'd through to what it points at, so one naming a file
-    /// or a directory answers as that rather than as a kind we hold nothing for.
+    /// that the repository does not track.
     NotFound,
 
     /// The path was a directory that could not be listed, so what it holds is unknown.
@@ -827,12 +1246,10 @@ impl PathListingResult {
 
 /// Describes one listing entry.
 ///
-/// `Ok(None)` is an entry the walk carries nothing for: a name it could not read, or one whose
-/// metadata would not resolve — a broken link, or a name unlinked while the walk was running —
-/// and one the repository does not track, which is a link and anything the file system holds as
-/// neither a file nor a directory. A link is answered for by what it is rather than by what it
-/// points at, so one naming a file is skipped as the link it is. A caller enumerating what is
-/// present skips all of those; one unreadable name says nothing about the rest of the directory.
+/// `Ok(None)` is an entry the repository does not track, such as a special file, or one whose
+/// metadata could not be read. A symbolic link is reported by its own name and target text,
+/// including one whose target is missing. One unreadable name says nothing about the rest of the
+/// directory.
 ///
 /// An error is a name that is not text. Nothing can be done with such a name that is not a
 /// guess: it hashes to a node the tree does not hold, and staging it would record a name no
@@ -843,6 +1260,30 @@ pub fn file_list_item(
     let Ok(entry) = entry else {
         return Ok(None);
     };
+    if entry.is_symlink {
+        let name = entry_name(entry.file_name)?;
+        let name_hash = hash_string(name.as_str());
+        let target = entry
+            .link_target
+            .as_ref()
+            .map(|target| target.as_os_str().to_string_lossy());
+        return Ok(Some(FileListItem {
+            info: FileInfo::Symlink {
+                target_is_dir: entry
+                    .metadata
+                    .as_ref()
+                    .is_some_and(|metadata| metadata.kind == lore_io::StatKind::Directory),
+                target_exists: entry.link_target.is_some() && entry.metadata.is_some(),
+                size: target.map_or(0, |target| target.len() as u64),
+                mtime: entry
+                    .metadata
+                    .as_ref()
+                    .map_or(0, |metadata| util::fs::modified_millis(metadata.modified)),
+            },
+            name,
+            name_hash,
+        }));
+    }
     let Some(metadata) = listed_metadata(&entry) else {
         return Ok(None);
     };
@@ -899,10 +1340,89 @@ pub fn entry_name(name: std::ffi::OsString) -> Result<String, PathError> {
 /// with a directory almost every time — the walk recurses into those and compares files in place.
 pub async fn list_path(path: PathBuf) -> Result<PathListingResult, PathError> {
     let driver = lore_io::IoDriver::global();
+    let root = if let Ok(link) = driver.symlink_stat(path.clone()).await
+        && (link.reparse_point || link.kind == lore_io::StatKind::Other)
+    {
+        path.parent().unwrap_or(&path).to_path_buf()
+    } else if driver
+        .stat(path.clone())
+        .await
+        .is_ok_and(|stat| stat.kind == lore_io::StatKind::Directory)
+    {
+        path.clone()
+    } else {
+        path.parent().unwrap_or(&path).to_path_buf()
+    };
+    list_path_in_root(path, root).await
+}
+
+pub(crate) async fn list_path_in_root(
+    path: PathBuf,
+    root: PathBuf,
+) -> Result<PathListingResult, PathError> {
+    let driver = lore_io::IoDriver::global();
+
+    if let Ok(link) = driver.symlink_stat(path.clone()).await
+        && (link.reparse_point || link.kind == lore_io::StatKind::Other)
+    {
+        match driver.read_link(path.clone()).await {
+            Ok(_raw_target) => {
+                let link_path = path.clone();
+                let normalized = lore_base::lore_spawn_blocking!(move || {
+                    read_stored_link_text(&root, &link_path)
+                })
+                .await
+                .map_err(|_error| InvalidPath {
+                    path: path.display().to_string(),
+                })?;
+                let target = match normalized {
+                    Ok(target) => target,
+                    Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                        lore_warn!("Skipping symbolic link '{}': {}", path.display(), error);
+                        return Ok(PathListingResult::Skipped);
+                    }
+                    Err(error) => {
+                        return Err(InvalidPath {
+                            path: format!("{} ({error})", path.display()),
+                        }
+                        .into());
+                    }
+                };
+                let file_name = match path.file_name() {
+                    Some(name) => entry_name(name.to_os_string())?,
+                    None => String::new(),
+                };
+                let name_hash = hash_string(&file_name);
+                return Ok(PathListingResult::File {
+                    item: FileListItem {
+                        name: file_name,
+                        info: FileInfo::Symlink {
+                            target_is_dir: false,
+                            target_exists: true,
+                            size: target.len() as u64,
+                            mtime: 0,
+                        },
+                        name_hash,
+                    },
+                });
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => {}
+            Err(error) => {
+                return Err(InvalidPath {
+                    path: format!("{} ({error})", path.display()),
+                }
+                .into());
+            }
+        }
+    }
 
     if let Ok(listing) = driver.read_dir(path.as_path()).await {
         return Ok(PathListingResult::Directory {
-            listing: EntryListing::Os(Box::new(listing)),
+            listing: EntryListing::Os {
+                entries: Box::new(listing),
+                root,
+                directory: path,
+            },
         });
     }
 

@@ -110,6 +110,8 @@ use crate::event::revision_tree::LoreRevisionTreeMoveCompleteEventData;
 use crate::event::revision_tree::LoreRevisionTreeNodeInfoEventData;
 use crate::event::revision_tree::LoreRevisionTreeNodePathEventData;
 use crate::event::revision_tree::LoreRevisionTreeResolvePathCompleteEventData;
+use crate::event::revision_tree::LoreRevisionTreeSymbolicLinkGetCompleteEventData;
+use crate::event::revision_tree::LoreRevisionTreeSymbolicLinkSetCompleteEventData;
 use crate::file::audit::LoreFileAuditEventData;
 use crate::file::diff::LoreFileDiffEventData;
 use crate::file::dump::LoreFileDumpEventData;
@@ -1442,6 +1444,10 @@ pub enum LoreEvent {
     /// A file whose lock an acquisition didn't take, or couldn't read after a confirm that failed,
     /// or a lock it took that its release didn't release.
     LockFileNotAcquired(crate::lock::file::acquire::LoreLockFileNotAcquiredEventData),
+    /// A symbolic-link-set entry completed.
+    RevisionTreeSymbolicLinkSetComplete(LoreRevisionTreeSymbolicLinkSetCompleteEventData),
+    /// A symbolic-link-get entry completed.
+    RevisionTreeSymbolicLinkGetComplete(LoreRevisionTreeSymbolicLinkGetCompleteEventData),
 }
 
 /// Encodes as the event it refers to, so that a sender can encode an event it only borrows.

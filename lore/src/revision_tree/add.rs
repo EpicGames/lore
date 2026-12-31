@@ -56,6 +56,11 @@ use lore_revision::state::State;
 use lore_revision::state::StateError;
 use lore_revision::state::StateNodeChildrenIterator;
 use lore_revision::subtask;
+use lore_revision::util::path::RelativePath;
+use lore_revision::util::symlink::MAX_SYMLINK_TEXT_BYTES;
+use lore_revision::util::symlink::is_root_ignore_file_path;
+use lore_revision::util::symlink::link_depth;
+use lore_revision::util::symlink::validate_link_text;
 use lore_storage::hash::hash_string;
 use tokio::task::JoinSet;
 
@@ -270,7 +275,8 @@ fn with_generated_file_id(flags: NodeFlags, address: Address) -> Address {
 
 /// Map a `LoreNodeType` `kind` to its node flags; `None` if unsupported.
 fn node_flags_for_kind(kind: u32) -> Option<NodeFlags> {
-    if kind == LoreNodeType::File as u32 {
+    if kind == LoreNodeType::File as u32 || kind == LoreNodeType::SymbolicLink as u32 {
+        // A versioned symbolic link is a file node whose mode's symbolic-link bit is set.
         Some(NodeFlags::File)
     } else if kind == LoreNodeType::Link as u32 {
         Some(NodeFlags::Link)
@@ -667,6 +673,8 @@ async fn plan_entries<A: NodeAdds>(
     let mut taken: HashSet<(ParentRef, u64)> = HashSet::with_capacity(entries.len());
     let mut ids: HashSet<u64> = HashSet::with_capacity(entries.len());
     let mut links: Vec<usize> = Vec::new();
+    // Each entry's path, built as the batch is planned; parents always precede their entries.
+    let mut entry_paths: Vec<RelativePath> = Vec::with_capacity(entries.len());
 
     for (index, item) in entries.iter().enumerate() {
         if cancellation.check().is_err() {
@@ -730,6 +738,61 @@ async fn plan_entries<A: NodeAdds>(
             ParentRef::Existing(parent_node_id)
         };
 
+        let entry_path = match parent {
+            ParentRef::Existing(parent_node_id) => {
+                let parent_path = state
+                    .node_path(context.clone(), parent_node_id)
+                    .await
+                    .unwrap_or_default();
+                if parent_path.is_empty() {
+                    name.parse().unwrap_or_default()
+                } else {
+                    format!("{parent_path}/{name}").parse().unwrap_or_default()
+                }
+            }
+            ParentRef::Entry(target) => entry_paths[target].join(name),
+        };
+
+        // A versioned symbolic link's text is read at the call and validated at the node's path:
+        // an entry whose text is invalid there fails with INVALID_ARGUMENTS.
+        let view = A::view(item);
+        let is_symlink = view.kind == LoreNodeType::SymbolicLink as u32;
+        if is_symlink {
+            if is_root_ignore_file_path(&entry_path) {
+                return Err(reject(
+                    entry_id,
+                    index,
+                    "a symbolic link cannot sit at the root ignore file's path",
+                ));
+            }
+            let text = lore_revision::immutable::read(
+                context.clone(),
+                view.address,
+                Some(0..MAX_SYMLINK_TEXT_BYTES + 1),
+                lore_revision::immutable::read_options_from_repository(context),
+            )
+            .await;
+            let valid = match text {
+                Ok(text)
+                    if text.len() <= MAX_SYMLINK_TEXT_BYTES && text.len() as u64 == view.size =>
+                {
+                    match std::str::from_utf8(&text) {
+                        Ok(text) => validate_link_text(text, link_depth(&entry_path)).is_ok(),
+                        Err(_) => false,
+                    }
+                }
+                _ => false,
+            };
+            if !valid {
+                return Err(reject(
+                    entry_id,
+                    index,
+                    "the symbolic link's target text is invalid at its path",
+                ));
+            }
+        }
+        entry_paths.push(entry_path);
+
         let name_hash = hash_string(name);
         if !taken.insert((parent, name_hash)) {
             return Err(reject(
@@ -785,12 +848,15 @@ async fn plan_entries<A: NodeAdds>(
         }
 
         let EntryView {
-            mode,
+            mut mode,
             size,
             address,
             source_node_id,
             ..
         } = A::view(item);
+        if is_symlink {
+            mode |= NodeFileMode::SYMBOLIC_LINK;
+        }
         let (size, address) = fields_for_kind(flags, size, address);
         let address = if restore.is_some() {
             address

@@ -11360,6 +11360,14 @@ pub(crate) async fn holds_untracked_kind(
                 }
                 folded = folded || fold_eq(&name, wanted);
             }
+            Some(Ok(ListedEntry::Tracked(entry)))
+                if matches!(entry.info, FileInfo::Symlink { .. }) =>
+            {
+                if entry.name == wanted {
+                    return Some(true);
+                }
+                folded = folded || fold_eq(&entry.name, wanted);
+            }
             Some(Ok(ListedEntry::Tracked(entry))) if entry.name == wanted => {
                 return Some(false);
             }
@@ -11402,6 +11410,11 @@ impl UntrackedKinds {
             match entry {
                 Ok(ListedEntry::Untracked(name)) => {
                     kinds.untracked.insert(name);
+                }
+                Ok(ListedEntry::Tracked(entry))
+                    if matches!(entry.info, FileInfo::Symlink { .. }) =>
+                {
+                    kinds.untracked.insert(entry.name);
                 }
                 Ok(ListedEntry::Tracked(entry)) => tracked.push(entry.name),
                 Ok(ListedEntry::Unnamed) | Err(_) => {}
@@ -12212,6 +12225,64 @@ impl FileModification {
 ///
 /// [`InstanceReadOperationImpl::holds_state`]: crate::fs::filesystem_provider::InstanceReadOperationImpl::holds_state
 #[allow(clippy::too_many_arguments)]
+/// How the regular file at a symbolic link node's path compares to the node: unchanged where the
+/// whole content equals the node's text, as an older client materializes the node, or where it is
+/// a sentinel that matches the node ([`crate::util::symlink::sentinel_matches`]); modified
+/// otherwise. A recorded modified time vouches for the file where the size allows one, since a
+/// sentinel's size is never the text's length. Nothing here follows a link.
+async fn symlink_node_file_modification(
+    repository: Arc<RepositoryContext>,
+    node: &Node,
+    file_size: u64,
+    file_mtime: u64,
+    file_path: &impl WalkPath,
+    force_check_hash: bool,
+    operation: &InstanceReadOperationImpl,
+) -> Result<FileModification, StateError> {
+    use crate::util::symlink::MAX_SYMLINK_TEXT_BYTES;
+    use crate::util::symlink::sentinel_matches;
+    // A matching sentinel or text file is at most the text plus the format's fixed lines; a
+    // larger file settles by size without being read.
+    if file_size > MAX_SYMLINK_TEXT_BYTES as u64 + 256 {
+        lore_trace!("File {file_path} too large to be a symbolic link's form, modified");
+        return Ok(FileModification::ModifiedBySize);
+    }
+    let by_time = !force_check_hash && !operation.holds_state();
+    if by_time && recorded_time_matches(&repository, file_path, file_mtime).await {
+        lore_trace!("File {file_path} unmodified, recorded mtime matches");
+        return Ok(FileModification::UnmodifiedByMtime);
+    }
+    let text = crate::immutable::read(
+        repository.clone(),
+        node.address,
+        Some(0..MAX_SYMLINK_TEXT_BYTES + 1),
+        crate::immutable::read_options_from_repository(&repository),
+    )
+    .await
+    .forward_any::<StateError>("reading a symbolic link's text")?;
+    let Ok(source) = operation.content_source(&file_path.to_path()).await else {
+        return Ok(FileModification::Unreadable);
+    };
+    let content = source
+        .read_all()
+        .await
+        .forward_any::<StateError>("reading the file at a symbolic link node's path")?;
+    if content == text {
+        return Ok(FileModification::UnmodifiedByHash);
+    }
+    match std::str::from_utf8(&content) {
+        Ok(content) => Ok(
+            if sentinel_matches(content, std::str::from_utf8(&text).ok(), &node.address) {
+                FileModification::UnmodifiedByHash
+            } else {
+                FileModification::ModifiedByHash
+            },
+        ),
+        Err(_) => Ok(FileModification::ModifiedByHash),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub async fn file_modification(
     repository: Arc<RepositoryContext>,
     node: &Node,
@@ -12222,6 +12293,27 @@ pub async fn file_modification(
     operation: &InstanceReadOperationImpl,
     established: &lore_storage::ContentHashes,
 ) -> Result<FileModification, StateError> {
+    // A symbolic link node's materialized form may be a regular file: a sentinel Lore wrote, or
+    // an older client's text file. Neither holds the node's content hash, so the comparison is
+    // by text, and only a matching one counts as unchanged. A provider that holds its state
+    // answers for the tree itself and is compared by content alone.
+    if node.mode & crate::node::NodeFileMode::SYMBOLIC_LINK != 0
+        && !operation.holds_state()
+        && let Ok(info) = operation.file_info(&file_path.to_path()).await
+        && matches!(info, crate::fs::filesystem_provider::FileInfo::File { .. })
+    {
+        return symlink_node_file_modification(
+            repository,
+            node,
+            file_size,
+            file_mtime,
+            file_path,
+            force_check_hash,
+            operation,
+        )
+        .await;
+    }
+
     // Assume files are identical if size and timestamp match
     let node_size = node.size;
     if file_size != node_size {

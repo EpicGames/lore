@@ -112,6 +112,14 @@ pub enum FileInfo {
         /// Modification time as Unix timestamp in milliseconds.
         mtime: u64,
     },
+    /// A symbolic link, carrying the kind of target observed when it was staged and the target
+    /// text's byte length.
+    Symlink {
+        target_is_dir: bool,
+        target_exists: bool,
+        size: u64,
+        mtime: u64,
+    },
 }
 
 impl FileInfo {
@@ -134,6 +142,16 @@ impl FileInfo {
     }
 
     pub fn from_node_and_mtime(node: &Node, mtime: u64) -> Self {
+        if node.mode & NodeFileMode::SYMBOLIC_LINK != 0 {
+            return FileInfo::Symlink {
+                // The node's mode records no target kind: whether the link is written as a
+                // directory or a file link is decided when it is written.
+                target_is_dir: false,
+                target_exists: true,
+                size: node.size,
+                mtime,
+            };
+        }
         FileInfo::File {
             executable: Some(node.mode & NodeFileMode::Executable == NodeFileMode::Executable),
             size: node.size,
@@ -147,7 +165,7 @@ impl FileInfo {
     }
 
     pub fn is_file(&self) -> bool {
-        matches!(self, FileInfo::File { .. })
+        matches!(self, FileInfo::File { .. } | FileInfo::Symlink { .. })
     }
 
     pub fn is_dir(&self) -> bool {
@@ -157,7 +175,7 @@ impl FileInfo {
     /// The size of a file, and zero for anything else, which stores none.
     pub fn size(&self) -> u64 {
         match self {
-            FileInfo::File { size, .. } => *size,
+            FileInfo::File { size, .. } | FileInfo::Symlink { size, .. } => *size,
             _ => 0,
         }
     }
@@ -165,7 +183,7 @@ impl FileInfo {
     /// The modification time of a file, and zero for anything else, which stores none.
     pub fn mtime(&self) -> u64 {
         match self {
-            FileInfo::File { mtime, .. } => *mtime,
+            FileInfo::File { mtime, .. } | FileInfo::Symlink { mtime, .. } => *mtime,
             _ => 0,
         }
     }
@@ -183,7 +201,17 @@ impl FileInfo {
     /// [`crate::util::fs::mode_from_observed`] answers it for what was read off the
     /// metadata this describes.
     pub fn mode(&self, previous: u16) -> u16 {
-        crate::util::fs::mode_from_observed(self.is_file(), self.executable(), previous)
+        let mode = crate::util::fs::mode_from_observed(self.is_file(), self.executable(), previous);
+        match self {
+            // A symbolic link node never carries the executable bit, and no target-kind bit:
+            // the flag alone marks the node, and the mode is never rebuilt from a link's own
+            // permission bits.
+            FileInfo::Symlink { .. } => {
+                (mode & !NodeFileMode::SYMBOLIC_LINK_MASK & !NodeFileMode::Executable.bits())
+                    | NodeFileMode::SYMBOLIC_LINK
+            }
+            _ => mode & !NodeFileMode::SYMBOLIC_LINK_MASK,
+        }
     }
 
     /// Whether this carries a different mode from `previous`, which is a modification of the
@@ -1029,6 +1057,15 @@ impl std::ops::Deref for InstanceWriteOperationImpl {
 }
 
 impl InstanceReadOperationImpl {
+    /// Sets the state symbolic link nodes are resolved against when they are written, where the
+    /// operation writes to a real filesystem. Providers that answer for the tree itself resolve
+    /// against the tree they serve, and ignore this.
+    pub fn set_symlink_state(&self, state: Arc<State>) {
+        if let StaticDispatchInstanceOperation::Os(this) = &self.dispatch {
+            this.set_symlink_state(state);
+        }
+    }
+
     fn new(dispatch: StaticDispatchInstanceOperation, holds_state: bool) -> Self {
         let lists_through_operation = matches!(dispatch, StaticDispatchInstanceOperation::Swfs(_));
         Self {
@@ -1127,6 +1164,31 @@ impl InstanceReadOperationImpl {
         let mut log = self.respelling_log.lock();
         log.note_changed_in(directory);
         self.respellings.store(log.notes, Ordering::Release);
+    }
+
+    pub(crate) async fn preflight_symlinks(
+        &self,
+        file_links: bool,
+        directory_links: bool,
+    ) -> Result<(), FsError> {
+        if !file_links && !directory_links {
+            return Ok(());
+        }
+        match &self.dispatch {
+            StaticDispatchInstanceOperation::Os(operation) => {
+                operation
+                    .preflight_symlinks(file_links, directory_links)
+                    .await
+            }
+            StaticDispatchInstanceOperation::Swfs(_) => Err(NotSupported {
+                operation: "checking symbolic-link support in SWFS".to_string(),
+            }
+            .into()),
+            #[cfg(target_os = "linux")]
+            StaticDispatchInstanceOperation::Fuse(_) => Ok(()),
+            #[cfg(feature = "test-util")]
+            StaticDispatchInstanceOperation::Test(_) => Ok(()),
+        }
     }
 
     /// Whether a walk of the tree takes its directories and name probes from this operation's

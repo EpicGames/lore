@@ -214,6 +214,12 @@ pub enum LoreCommand {
     ),
     RevisionTreeLinkAdd(crate::revision_tree::link_add::LoreRevisionTreeLinkAddArgs),
     RevisionTreeLinkUpdate(crate::revision_tree::link_update::LoreRevisionTreeLinkUpdateArgs),
+    RevisionTreeSymbolicLinkSet(
+        crate::revision_tree::symbolic_link_set::LoreRevisionTreeSymbolicLinkSetArgs,
+    ),
+    RevisionTreeSymbolicLinkGet(
+        crate::revision_tree::symbolic_link_get::LoreRevisionTreeSymbolicLinkGetArgs,
+    ),
 }
 
 impl LoreCommand {

@@ -102,15 +102,20 @@ async fn list_path_yields_a_directory_listing() {
     assert_eq!(names, vec!["child".to_string()]);
 }
 
-/// A link is not a kind the repository tracks, and the listing describes what a name holds
-/// rather than what it points at, so one naming a file is skipped as the link it is.
+/// A directory listing describes each symbolic link itself, including links whose targets do not
+/// exist, rather than following or skipping the link.
 #[cfg(target_family = "unix")]
 #[tokio::test]
-async fn a_listing_skips_a_link_to_a_file_it_would_otherwise_track() {
+async fn a_listing_yields_links_by_their_own_names() {
     let dir = temp_dir();
     std::fs::write(dir.path().join("target"), b"data").expect("write target");
+    std::fs::create_dir(dir.path().join("target_dir")).expect("create target directory");
     std::os::unix::fs::symlink(dir.path().join("target"), dir.path().join("link"))
         .expect("link the target");
+    std::os::unix::fs::symlink(dir.path().join("target_dir"), dir.path().join("dir_link"))
+        .expect("link the target directory");
+    std::os::unix::fs::symlink("missing", dir.path().join("dangling"))
+        .expect("make a dangling link");
 
     let PathListingResult::Directory { mut listing } =
         list_path(dir.path().to_path_buf()).await.expect("listing")
@@ -123,7 +128,187 @@ async fn a_listing_skips_a_link_to_a_file_it_would_otherwise_track() {
             names.push(item.name);
         }
     }
-    assert_eq!(names, vec!["target".to_string()]);
+    names.sort();
+    assert_eq!(
+        names,
+        vec![
+            "dangling".to_string(),
+            "dir_link".to_string(),
+            "link".to_string(),
+            "target".to_string(),
+            "target_dir".to_string(),
+        ]
+    );
+
+    let PathListingResult::File { item } = list_path(dir.path().join("dir_link"))
+        .await
+        .expect("listing a directory link")
+    else {
+        panic!("a directory link must be listed as a link entry");
+    };
+    assert!(matches!(
+        item.info,
+        FileInfo::Symlink {
+            target_exists: true,
+            ..
+        }
+    ));
+}
+
+#[cfg(target_family = "unix")]
+#[tokio::test]
+async fn file_info_of_a_link_outside_the_repository_does_not_follow_it() {
+    let root = temp_dir();
+    let outside = temp_dir();
+    std::fs::create_dir(outside.path().join("target")).expect("create external target");
+    std::os::unix::fs::symlink(outside.path().join("target"), root.path().join("link"))
+        .expect("link outside the repository");
+
+    let operation = os_operation(root.path()).await;
+
+    assert!(matches!(
+        operation
+            .file_info(&relative("link"))
+            .await
+            .expect("link info"),
+        FileInfo::Symlink {
+            target_exists: false,
+            ..
+        }
+    ));
+}
+
+#[cfg(target_family = "unix")]
+#[tokio::test]
+async fn preflight_checks_file_and_directory_symbolic_links_without_leaving_entries() {
+    let dir = temp_dir();
+    OsFilesystem::new(dir.path())
+        .begin_operation()
+        .preflight_symlinks(true, true)
+        .await
+        .expect("the filesystem holds both symlink kinds");
+    assert_eq!(
+        std::fs::read_dir(dir.path())
+            .expect("list the probe directory")
+            .count(),
+        0
+    );
+}
+
+/// Stored target text is validated purely lexically, never by following the disk: relative,
+/// `/`-separated, every `..` ahead of every name and no more `..` than the link's depth, and no
+/// reserved or device name. Valid text that names no node is accepted, as a broken link.
+#[cfg(target_family = "unix")]
+#[test]
+fn stored_link_targets_are_validated_lexically() {
+    use lore_revision::util::symlink::validate_stored_text;
+
+    let dir = temp_dir();
+    let root = dir.path();
+    std::fs::create_dir(root.join("nested")).expect("create nested directory");
+
+    // A link directly below the root has depth 0, one in `nested` has depth 1.
+    assert!(validate_stored_text(root, &root.join("alias"), "target").is_ok());
+    assert!(validate_stored_text(root, &root.join("alias"), ".").is_ok());
+    assert!(validate_stored_text(root, &root.join("nested").join("up"), "../target").is_ok());
+    assert!(validate_stored_text(root, &root.join("nested").join("up"), "..").is_ok());
+    assert!(validate_stored_text(root, &root.join("nested").join("up"), "missing").is_ok());
+    assert!(validate_stored_text(root, &root.join("nested").join("up"), "missing/child").is_ok());
+    assert!(validate_stored_text(root, &root.join("alias"), "TARGET").is_ok());
+    assert!(
+        validate_stored_text(
+            root,
+            &root.join("vendor").join("dir").join("x"),
+            "../../target"
+        )
+        .is_ok()
+    );
+
+    let refused = |link: &std::path::Path, text: &str| {
+        assert_eq!(
+            validate_stored_text(root, link, text)
+                .expect_err("invalid text is refused")
+                .kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+    };
+    refused(&root.join("alias"), "/absolute/target");
+    refused(&root.join("alias"), "../outside");
+    refused(&root.join("nested").join("up"), "../../outside");
+    refused(&root.join("nested").join("up"), "missing/../../outside");
+    refused(&root.join("nested").join("up"), "up/..");
+    refused(&root.join("alias"), "missing/.lore/child");
+    refused(&root.join("alias"), ".lore/private");
+    refused(&root.join("alias"), ".urc/private");
+    refused(&root.join("alias"), "a//b");
+    refused(&root.join("alias"), "a/");
+    refused(&root.join("alias"), "a/./b");
+    refused(&root.join("alias"), "CON");
+    refused(&root.join("alias"), "com1.txt");
+    refused(&root.join("alias"), "LPT9");
+    refused(&root.join("alias"), "a\\b");
+    refused(&root.join("alias"), "C:/target");
+    refused(&root.join("alias"), "trail.");
+    refused(&root.join("alias"), "with\nnewline");
+    refused(&root.join("alias"), &"x".repeat(1024));
+}
+
+/// A link read from disk contributes its text without being followed: relative text as written,
+/// absolute text below the instance root turned relative, and text from anywhere else refused.
+#[cfg(target_family = "unix")]
+#[test]
+fn listed_link_targets_are_read_lexically_without_following() {
+    let dir = temp_dir();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("nested").join("dir")).expect("create nested directory");
+    std::fs::write(root.join("target"), b"parent").expect("write parent target");
+    std::os::unix::fs::symlink("../target", root.join("nested").join("dir").join("inside"))
+        .expect("make a relative link");
+    std::os::unix::fs::symlink(
+        "../../../outside",
+        root.join("nested").join("dir").join("outside"),
+    )
+    .expect("make a link that climbs past the boundary");
+    std::os::unix::fs::symlink(root.join("target"), root.join("absolute"))
+        .expect("make an absolute link inside the instance");
+    let outside = temp_dir();
+    std::os::unix::fs::symlink(outside.path().join("target"), root.join("crossing"))
+        .expect("make a link outside the instance");
+
+    assert_eq!(
+        read_stored_link_text(root, &root.join("nested").join("dir").join("inside"))
+            .expect("a relative link reads its text"),
+        "../target"
+    );
+    // From depth 2, climbing exactly to the boundary is valid: `../../target` names the
+    // boundary's own `target`.
+    std::os::unix::fs::symlink(
+        "../../target",
+        root.join("nested").join("dir").join("to_root"),
+    )
+    .expect("make a link to the boundary root's target");
+    assert_eq!(
+        read_stored_link_text(root, &root.join("nested").join("dir").join("to_root"))
+            .expect("a link that climbs exactly to the boundary is valid"),
+        "../../target"
+    );
+    assert_eq!(
+        read_stored_link_text(root, &root.join("absolute"))
+            .expect("an absolute link inside the instance"),
+        "target"
+    );
+    assert_eq!(
+        read_stored_link_text(root, &root.join("nested").join("dir").join("outside"))
+            .expect_err("a link that climbs past its boundary is refused")
+            .kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
+    assert_eq!(
+        read_stored_link_text(root, &root.join("crossing"))
+            .expect_err("a link outside the instance is refused")
+            .kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
 }
 
 /// A name a listing can yield that has no text spelling: bytes that are not UTF-8 on unix, an
@@ -164,6 +349,7 @@ fn a_listed_name_that_is_not_text_is_reported() {
         file_name: name_that_is_not_text(),
         metadata: Some(lore_io::Stat::from(&metadata)),
         is_symlink: false,
+        link_target: None,
     }));
 
     let Err(error) = listed else {
@@ -320,24 +506,24 @@ async fn names_does_not_answer_with_a_neighbouring_name() {
     );
 }
 
-/// A link is not a spelling the repository holds, so it is not reported as one even where its
-/// name is the only thing that folds to the one asked about.
+/// A link is a spelling the repository holds, so it is reported as a case variation even where
+/// its name is the only thing that folds to the one asked about.
 #[tokio::test]
 #[cfg(target_family = "unix")]
-async fn names_leaves_out_a_link() {
+async fn names_reports_a_link() {
     let dir = temp_dir();
     std::fs::write(dir.path().join("target"), b"").expect("write target");
     std::os::unix::fs::symlink(dir.path().join("target"), dir.path().join("Test.file"))
         .expect("create link");
     let operation = os_operation(dir.path()).await;
 
-    assert!(
+    assert_eq!(
         operation
             .names_folding_to(&relative(""), "test.file")
             .await
-            .expect("reading the directory must succeed")
-            .is_empty(),
-        "a link must not be reported as a case variation"
+            .expect("reading the directory must succeed"),
+        vec!["Test.file".to_string()],
+        "a link must be reported as a case variation"
     );
 }
 
@@ -513,9 +699,23 @@ async fn rename_refuses_a_directory_onto_a_file() {
     );
 }
 
+/// [`relative`] for a path below the operation root `/`, which holds both the temporary
+/// directory and `/dev/shm` without passing through a symbolic link.
+#[cfg(target_os = "linux")]
+fn relative_below_slash(path: &Path) -> RelativePath {
+    let below = path.strip_prefix("/").expect("a path below /");
+    relative(
+        below
+            .to_str()
+            .expect("a temporary path is text")
+            .replace('\\', "/")
+            .as_str(),
+    )
+}
+
 /// A move between two filesystems is no rename, so the content is copied and the source
-/// unlinked, whether or not the destination is already taken. The source is reached through a
-/// link, the two paths an operation names lying under one root.
+/// unlinked, whether or not the destination is already taken. The operation is rooted at `/`
+/// so both paths lie below one root without passing through a symbolic link.
 #[tokio::test]
 #[cfg(target_os = "linux")]
 async fn rename_carries_a_file_across_filesystems() {
@@ -524,15 +724,17 @@ async fn rename_carries_a_file_across_filesystems() {
         let Some(elsewhere) = second_filesystem_directory(dir.path()) else {
             return;
         };
-        std::os::unix::fs::symlink(&elsewhere, dir.path().join("elsewhere")).expect("link");
         std::fs::write(elsewhere.join("from"), b"carried").expect("write source");
         if occupied {
             std::fs::write(dir.path().join("to"), b"replaced").expect("write destination");
         }
-        let operation = os_operation(dir.path()).await;
+        let operation = os_operation(Path::new("/")).await;
 
         let moved = operation
-            .rename(&relative("elsewhere/from"), &relative("to"))
+            .rename(
+                &relative_below_slash(&elsewhere.join("from")),
+                &relative_below_slash(&dir.path().join("to")),
+            )
             .await;
 
         let landed = std::fs::read(dir.path().join("to")).ok();
@@ -558,17 +760,19 @@ async fn rename_carries_a_directory_across_filesystems() {
     let Some(elsewhere) = second_filesystem_directory(dir.path()) else {
         return;
     };
-    std::os::unix::fs::symlink(&elsewhere, dir.path().join("elsewhere")).expect("link");
     std::fs::create_dir_all(elsewhere.join("from").join("nested")).expect("create source");
     std::fs::write(
         elsewhere.join("from").join("nested").join("leaf"),
         b"carried",
     )
     .expect("write nested child");
-    let operation = os_operation(dir.path()).await;
+    let operation = os_operation(Path::new("/")).await;
 
     let moved = operation
-        .rename(&relative("elsewhere/from"), &relative("to"))
+        .rename(
+            &relative_below_slash(&elsewhere.join("from")),
+            &relative_below_slash(&dir.path().join("to")),
+        )
         .await;
 
     let landed = std::fs::read(dir.path().join("to").join("nested").join("leaf")).ok();

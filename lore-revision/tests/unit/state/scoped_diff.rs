@@ -653,11 +653,11 @@ async fn a_staging_diff_scoped_to_a_file_replaced_by_a_directory_stages_its_cont
     .await;
 }
 
-/// A path the tree holds as a file and the working tree as a symbolic link to a directory, which
-/// the walk over its parent skips, reads as the file deleted.
+/// A path the tree holds as a file and the working tree as a symbolic link to a directory reads
+/// as the file modified, as a tracked symbolic link, in the whole-tree and the scoped diff.
 #[cfg(unix)]
 #[tokio::test]
-async fn a_diff_scoped_to_a_file_replaced_by_a_symbolic_link_reads_it_deleted() {
+async fn a_diff_scoped_to_a_file_replaced_by_a_symbolic_link_reads_it_modified() {
     in_execution(async {
         let (repository, tempdir) = committed_repository("", &[]).await;
         write(&tempdir, "elsewhere/b.txt", b"b");
@@ -676,7 +676,7 @@ async fn a_diff_scoped_to_a_file_replaced_by_a_symbolic_link_reads_it_deleted() 
             let whole_tree = reported(&repository, &trees, None, intent).await;
             let scoped = reported(&repository, &trees, Some("a"), intent).await;
             assert_eq!(scoped, under(&whole_tree, "a"), "{intent:?}");
-            assert_eq!(scoped, [("D".to_string(), "a".to_string())], "{intent:?}");
+            assert_eq!(scoped, [("M".to_string(), "a".to_string())], "{intent:?}");
         }
     })
     .await;
