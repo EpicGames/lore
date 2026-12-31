@@ -2925,6 +2925,8 @@ Lock file
 
 Acquire lock on file(s)
 
+Leaves out a path outside your view, or one that is ignored and not in your revision: it takes and moves no lock on the file, names it and why it's left out, and doesn't fail for it. With --force, it leaves out no path, so it locks a file outside your view, and fails for one your revision doesn't hold. With --from and no paths, it moves the branch's locks whether or not your view holds the files. Against a server that doesn't serve causal locks, or with --dry-run, what you've staged decides in place of your revision
+
 **Usage:** `lore lock acquire <paths|--branch <branch>|--partial|--override-indeterminate|--owner <user>|--from <branch>>`
 
 ###### **Arguments:**
@@ -2945,6 +2947,8 @@ Acquire lock on file(s)
 
 Get lock status on file(s)
 
+Doesn't check a file outside your view, or one that is ignored and not in your revision: it names each such file and why it's left out, and someone can hold its lock. With --force, it leaves out no file. Against a server that doesn't serve causal locks, what you've staged decides in place of your revision
+
 **Usage:** `lore lock status [OPTIONS] [paths]...`
 
 ###### **Arguments:**
@@ -2961,7 +2965,9 @@ Get lock status on file(s)
 
 Query the lock status given a branch, owner or path
 
-Against a server that serves causal locks, a query shows when each lock expires, and one without --path asks only the current repository and leaves out the locks in repositories it links
+Against a server that serves causal locks, a query shows when each lock expires, and one without --path asks only the current repository and leaves out the locks in repositories it links.
+
+With --path, it doesn't check a file outside your view, or one that is ignored and not in your revision: it names the file and why it's left out, and someone can hold its lock. With --force, it leaves out no file. Against a server that serves causal locks, it can't look up a file that your revision doesn't hold, also with --force: it lists no lock, though someone can hold one. Against a server that doesn't, what you've staged decides in place of your revision
 
 **Usage:** `lore lock query [OPTIONS]`
 

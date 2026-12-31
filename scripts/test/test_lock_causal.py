@@ -14,7 +14,7 @@ from types import SimpleNamespace
 import pytest
 from error_types import INVALID_ARGUMENTS, LOCK_CONTENTION, LOCK_NOT_FOUND, LoreException
 from grpc_probe import call, repository_metadata
-from lore_parsers import parse_jsonl, parse_lock_release
+from lore_parsers import parse_jsonl, parse_lock_release, split_left_out
 from lore_server import (
     _kill_server_by_pid,
     allocate_free_port,
@@ -247,7 +247,7 @@ def test_a_release_names_the_ignored_files_it_leaves_out(
     """Through either lock service, a release names an ignored file the revision doesn't hold and
     releases the held locks on the files named with it, here by a pattern that matches both as a
     shell expands it. Where it leaves out every file, it names them and doesn't say that a lock
-    doesn't exist."""
+    doesn't exist, and where it fails for another file, it names them too."""
     if causal:
         repo = causal_repo()
     else:
@@ -271,6 +271,66 @@ def test_a_release_names_the_ignored_files_it_leaves_out(
     output = repo.run(["lock", "release", "art/build.log"])
     assert parse_lock_release(output).left_out == ["art/build.log"]
     assert "does not exist" not in output
+
+    failed = repo.run(["lock", "release", "art/build.log", "art/missing.psd"], check=False)
+    lines = failed.splitlines()
+    heading = lines.index("Lock not released, as the file is ignored, on files:")
+    assert lines[heading + 1] == "art/build.log"
+
+
+@pytest.mark.smoke
+@pytest.mark.parametrize("causal", [True, False], ids=["causal", "original"])
+def test_an_acquisition_a_status_and_a_query_name_the_files_they_leave_out(
+    causal, causal_server, new_lore_repo, scratch_dir
+):
+    """Through either lock service, an acquisition, a status and a query by path name each file
+    outside the view, and each ignored file the revision doesn't hold, once under a heading for its
+    reason, and exit with 0. The acquisition takes the lock on the file named with them alone, and a
+    forced one also that on a file outside the view."""
+    remote = {"remote_url": causal_server.remote_url} if causal else {}
+    repo: Lore = new_lore_repo(**remote)
+    repo.repository_metadata_set(["unmergeable", "psd"])
+    outside = ["art/a.psd", "art/c.psd"]
+    repo.write_commit_push(
+        "Art", {path: f"{path}\n" for path in [*outside, "kept/b.psd"]} | {".loreignore": "*.log\n"}
+    )
+    repo.sync(view=view_file(scratch_dir, "kept", ["/art/"]))
+    repo.write_files({"kept/build.log": "built\n"})
+    named = [outside[1], "kept/build.log", *outside, "kept/b.psd"]
+
+    def left_out(done: str) -> dict[str, list[str]]:
+        return {
+            f"Lock not {done}, as the file is ignored, on files:": ["kept/build.log"],
+            f"Lock not {done}, as the file is outside your view, on files:": outside,
+        }
+
+    def locked() -> list[str]:
+        output = repo.lock_status([*outside, "kept/b.psd"], json=True, force=True)
+        return sorted(event["path"] for event in parse_jsonl(output, "lockFileStatus"))
+
+    planned = split_left_out(repo.run(["lock", "acquire", *named], dry_run=True))
+    assert planned == (left_out("acquired"), ["Lock would be acquired on files:", "kept/b.psd"])
+    assert locked() == []
+
+    acquired_with = split_left_out(repo.run(["lock", "acquire", *named]))
+    assert acquired_with == (left_out("acquired"), ["Lock acquired on files:", "kept/b.psd"])
+    assert locked() == ["kept/b.psd"]
+    assert split_left_out(repo.run(["lock", "acquire", *named[:4]])) == (left_out("acquired"), [])
+
+    groups, listed = split_left_out(repo.run(["lock", "status", *named]))
+    assert (groups, listed[0], len(listed)) == (left_out("checked"), "Files locked for edit:", 2)
+    assert split_left_out(repo.run(["lock", "status", *named[:4]])) == (left_out("checked"), [])
+
+    for heading, files in left_out("checked").items():
+        query = repo.run(["lock", "query", "--path", files[0]])
+        assert split_left_out(query) == ({heading: files[:1]}, [])
+
+    status = repo.lock_status(named, json=True)
+    assert [event["path"] for event in parse_jsonl(status, "filterExclude")] == named[:4]
+
+    forced = split_left_out(repo.run(["lock", "acquire", outside[0]], force=True))
+    assert forced == ({}, ["Lock acquired on files:", outside[0]])
+    assert locked() == [outside[0], "kept/b.psd"]
 
 
 @pytest.mark.smoke
@@ -443,6 +503,25 @@ def test_locks_move_to_the_branch_their_edits_went_to(causal_repo):
 
     switched = repo.branch_switch("main")
     assert named_commands(switched) == ["lore lock acquire --from feature art/a.psd"]
+
+
+@pytest.mark.smoke
+def test_a_move_names_a_file_outside_the_view_and_leaves_its_lock(causal_repo, scratch_dir):
+    """An acquisition that moves the locks on named files names one outside the view, whose lock
+    stays on the branch that holds it, and moves the other's."""
+    repo = causal_repo()
+    repo.write_commit_push("Kept", {"kept/c.psd": "c\n"})
+    main = branch_id(repo)
+    repo.lock_acquire(["art/a.psd", "kept/c.psd"])
+    repo.branch_create("feature")
+    repo.push()
+    repo.sync(view=view_file(scratch_dir, "kept", ["/art/"]))
+
+    moved = repo.run(["lock", "acquire", "--from", "main", "art/a.psd", "kept/c.psd"])
+
+    heading = "Lock not acquired, as the file is outside your view, on files:"
+    assert split_left_out(moved)[0] == {heading: ["art/a.psd"]}
+    assert holding_branches(repo) == {"art/a.psd": main, "kept/c.psd": branch_id(repo)}
 
 
 @pytest.mark.smoke

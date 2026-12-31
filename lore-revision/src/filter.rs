@@ -2368,16 +2368,18 @@ impl FilterInstance {
 )]
 #[serde(rename_all = "camelCase")]
 pub struct LoreFilterExcludeEventData {
-    /// Reason the path was excluded.
+    /// Reason the path was excluded: `0` for an ignore rule, `1` for the view filter.
     pub reason: u8,
     /// Path that was excluded.
     pub path: LoreString,
 }
 
+/// The filter that excludes a path, as [`LoreFilterExcludeEventData::reason`] carries it to a
+/// caller of the C API, so the values are stable.
 #[derive(Clone, Copy)]
 pub enum FilterReason {
     Ignore = 0,
-    View,
+    View = 1,
 }
 
 bitflags! {

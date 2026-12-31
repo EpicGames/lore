@@ -1853,7 +1853,7 @@ typedef struct lore_file_reset_file_event_data_t {
 
 // Data for the event emitted when a path is excluded by a filter.
 typedef struct lore_filter_exclude_event_data_t {
-  // Reason the path was excluded.
+  // Reason the path was excluded: `0` for an ignore rule, `1` for the view filter.
   uint8_t reason;
   // Path that was excluded.
   struct lore_string_t path;
@@ -5966,7 +5966,7 @@ typedef struct lore_file_dependency_list_args_t {
 typedef struct lore_lock_file_acquire_args_t {
   // Paths to acquire locks on
   struct lore_string_array_t paths;
-  // Branch the locks are acquired on
+  // Branch the locks are acquired on; empty for the current branch
   struct lore_string_t branch;
   // `1` to confirm the locks the causal lock service grants in each part when it denies others,
   // and run every part, rather than take none of a part with a denial and stop; `0` otherwise.
@@ -5991,7 +5991,8 @@ typedef struct lore_lock_file_acquire_args_t {
 typedef struct lore_lock_file_status_args_t {
   // Paths to get the lock status of
   struct lore_string_array_t paths;
-  // Branch the locks were acquired on
+  // Branch the locks were acquired on; empty for the current branch. The causal lock service
+  // reports a lock whichever branch of the file's scope holds it
   struct lore_string_t branch;
 } lore_lock_file_status_args_t;
 
@@ -6012,7 +6013,8 @@ typedef struct lore_lock_file_query_args_t {
 typedef struct lore_lock_file_release_args_t {
   // Paths to release locks on
   struct lore_string_array_t paths;
-  // Branch the locks were acquired on
+  // Branch the locks were acquired on; empty for the current branch, and with `holder`, which
+  // takes no branch
   struct lore_string_t branch;
   // Owner of the lock
   struct lore_string_t owner;
@@ -11766,6 +11768,12 @@ void lore_file_dependency_list_async(const struct lore_global_args_t *globals,
 
 // Acquire exclusive locks on one or more files in the repository.
 //
+// Unless the acquisition is forced, a path that the instance's view leaves out, or that an ignore
+// rule names and the instance's revision doesn't hold, is left out: the call takes and moves no
+// lock on it, reports it through `LORE_EVENT_FILTER_EXCLUDE`, and processes the other paths as if
+// it weren't named. Where the server doesn't serve causal locks, and in a dry run, the staged tree
+// decides in place of the revision.
+//
 // Where the server serves causal locks, each path is followed through its links to the repository
 // that owns its file, and the repositories are taken one after another, each in its own
 // transactions. A repository's files go in one transaction, or, past the server's cap on the files
@@ -11847,11 +11855,11 @@ void lore_file_dependency_list_async(const struct lore_global_args_t *globals,
 // | `LORE_EVENT_LOCK_FILE_ACQUIRE_BEGIN` | `lore_lock_file_acquire_begin_event_data_t` | Starts a group of `count` acquire entries. `ignored` is `1` for locks already owned |
 // | `LORE_EVENT_LOCK_FILE_ACQUIRE` | `lore_lock_file_acquire_event_data_t` | Reports a newly locked or already-owned path, or a planned acquisition in a dry run |
 // | `LORE_EVENT_LOCK_FILE_NOT_ACQUIRED` | `lore_lock_file_not_acquired_event_data_t` | Reports a file whose lock the causal lock service didn't take, or whose lock is unknown after a confirm that failed, or, through the original lock service, a lock the call took that its release didn't release, with its reason and error code |
+// | `LORE_EVENT_FILTER_EXCLUDE` | `lore_filter_exclude_event_data_t` | Emitted for each path left out; `reason` says which filter does |
 //
-// Through the causal lock service, once the paths are resolved, each file named, but one the view
-// filter leaves out, gets one event: `LORE_EVENT_LOCK_FILE_ACQUIRE`, in a group whose `ignored` is
-// `0` for an acquired lock and `1` for one the branch already held, or
-// `LORE_EVENT_LOCK_FILE_NOT_ACQUIRED`.
+// Through the causal lock service, once the paths are resolved, each file named, but one left out,
+// gets one event: `LORE_EVENT_LOCK_FILE_ACQUIRE`, in a group whose `ignored` is `0` for an
+// acquired lock and `1` for one the branch already held, or `LORE_EVENT_LOCK_FILE_NOT_ACQUIRED`.
 //
 // Through the original lock service, if some batches succeed and others fail, Lore can emit
 // `LORE_EVENT_LOCK_FILE_RELEASE_BEGIN` and `LORE_EVENT_LOCK_FILE_RELEASE` while attempting to
@@ -11906,11 +11914,11 @@ int32_t lore_lock_file_acquire(const struct lore_global_args_t *globals,
 // | `LORE_EVENT_LOCK_FILE_ACQUIRE_BEGIN` | `lore_lock_file_acquire_begin_event_data_t` | Starts a group of `count` acquire entries. `ignored` is `1` for locks already owned |
 // | `LORE_EVENT_LOCK_FILE_ACQUIRE` | `lore_lock_file_acquire_event_data_t` | Reports a newly locked or already-owned path, or a planned acquisition in a dry run |
 // | `LORE_EVENT_LOCK_FILE_NOT_ACQUIRED` | `lore_lock_file_not_acquired_event_data_t` | Reports a file whose lock the causal lock service didn't take, or whose lock is unknown after a confirm that failed, or, through the original lock service, a lock the call took that its release didn't release, with its reason and error code |
+// | `LORE_EVENT_FILTER_EXCLUDE` | `lore_filter_exclude_event_data_t` | Emitted for each path left out; `reason` says which filter does |
 //
-// Through the causal lock service, once the paths are resolved, each file named, but one the view
-// filter leaves out, gets one event: `LORE_EVENT_LOCK_FILE_ACQUIRE`, in a group whose `ignored` is
-// `0` for an acquired lock and `1` for one the branch already held, or
-// `LORE_EVENT_LOCK_FILE_NOT_ACQUIRED`.
+// Through the causal lock service, once the paths are resolved, each file named, but one left out,
+// gets one event: `LORE_EVENT_LOCK_FILE_ACQUIRE`, in a group whose `ignored` is `0` for an
+// acquired lock and `1` for one the branch already held, or `LORE_EVENT_LOCK_FILE_NOT_ACQUIRED`.
 //
 // Through the original lock service, if some batches succeed and others fail, Lore can emit
 // `LORE_EVENT_LOCK_FILE_RELEASE_BEGIN` and `LORE_EVENT_LOCK_FILE_RELEASE` while attempting to
@@ -11921,6 +11929,11 @@ void lore_lock_file_acquire_async(const struct lore_global_args_t *globals,
                                   struct lore_event_callback_config_t callback);
 
 // Get the lock status of files in the repository.
+//
+// Unless the call is forced, a path that the instance's view leaves out, or that an ignore rule
+// names and the instance's revision doesn't hold, is left out: the call doesn't read its lock,
+// which can be held, and reports it through `LORE_EVENT_FILTER_EXCLUDE`. Where the server doesn't
+// serve causal locks, the staged tree decides in place of the revision.
 //
 // Where the server serves causal locks, each path is followed through its links to the repository
 // that owns its file, and the lock on the file is reported whichever branch of the file's scope
@@ -11953,6 +11966,7 @@ void lore_lock_file_acquire_async(const struct lore_global_args_t *globals,
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOCK_FILE_STATUS_BEGIN` | `lore_lock_file_status_begin_event_data_t` | Emitted before lock status results begin streaming |
 // | `LORE_EVENT_LOCK_FILE_STATUS` | `lore_lock_file_status_event_data_t` | Emitted for each locked file with owner and lock details |
+// | `LORE_EVENT_FILTER_EXCLUDE` | `lore_filter_exclude_event_data_t` | Emitted for each path left out; `reason` says which filter does |
 int32_t lore_lock_file_status(const struct lore_global_args_t *globals,
                               const struct lore_lock_file_status_args_t *args,
                               struct lore_event_callback_config_t callback);
@@ -11981,6 +11995,7 @@ int32_t lore_lock_file_status(const struct lore_global_args_t *globals,
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOCK_FILE_STATUS_BEGIN` | `lore_lock_file_status_begin_event_data_t` | Emitted before lock status results begin streaming |
 // | `LORE_EVENT_LOCK_FILE_STATUS` | `lore_lock_file_status_event_data_t` | Emitted for each locked file with owner and lock details |
+// | `LORE_EVENT_FILTER_EXCLUDE` | `lore_filter_exclude_event_data_t` | Emitted for each path left out; `reason` says which filter does |
 void lore_lock_file_status_async(const struct lore_global_args_t *globals,
                                  const struct lore_lock_file_status_args_t *args,
                                  struct lore_event_callback_config_t callback);
@@ -11988,6 +12003,12 @@ void lore_lock_file_status_async(const struct lore_global_args_t *globals,
 // Query which files are currently locked, optionally filtered by user or path.
 //
 // This call does not take a cancel yet.
+//
+// Unless the query is forced, a `path` that the instance's view leaves out, or that an ignore rule
+// names and the instance's revision doesn't hold, is left out: the call doesn't read its lock,
+// which can be held, reports it through `LORE_EVENT_FILTER_EXCLUDE`, and succeeds. Where the
+// server doesn't serve causal locks, the staged tree decides in place of the revision, and a query
+// that leaves its `path` out doesn't send `LORE_EVENT_LOCK_FILE_QUERY_BEGIN`.
 //
 // A query giving both `owner` and `path` fails with `LORE_ERROR_CODE_INVALID_ARGUMENTS` before
 // the remote is asked. Where the server doesn't serve causal locks, a `path` without a `branch`
@@ -12020,6 +12041,7 @@ void lore_lock_file_status_async(const struct lore_global_args_t *globals,
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOCK_FILE_QUERY_BEGIN` | `lore_lock_file_query_begin_event_data_t` | Emitted before query results begin streaming |
 // | `LORE_EVENT_LOCK_FILE_QUERY` | `lore_lock_file_query_event_data_t` | Emitted for each file matching the query, with when its lock expires where the server serves causal locks |
+// | `LORE_EVENT_FILTER_EXCLUDE` | `lore_filter_exclude_event_data_t` | Emitted where `path` is left out; `reason` says which filter does |
 int32_t lore_lock_file_query(const struct lore_global_args_t *globals,
                              const struct lore_lock_file_query_args_t *args,
                              struct lore_event_callback_config_t callback);
@@ -12048,6 +12070,7 @@ int32_t lore_lock_file_query(const struct lore_global_args_t *globals,
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOCK_FILE_QUERY_BEGIN` | `lore_lock_file_query_begin_event_data_t` | Emitted before query results begin streaming |
 // | `LORE_EVENT_LOCK_FILE_QUERY` | `lore_lock_file_query_event_data_t` | Emitted for each file matching the query, with when its lock expires where the server serves causal locks |
+// | `LORE_EVENT_FILTER_EXCLUDE` | `lore_filter_exclude_event_data_t` | Emitted where `path` is left out; `reason` says which filter does |
 void lore_lock_file_query_async(const struct lore_global_args_t *globals,
                                 const struct lore_lock_file_query_args_t *args,
                                 struct lore_event_callback_config_t callback);

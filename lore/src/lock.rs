@@ -26,7 +26,7 @@ use crate::interface::LoreString;
 pub struct LoreLockFileAcquireArgs {
     /// Paths to acquire locks on
     pub paths: LoreArray<LoreString>,
-    /// Branch the locks are acquired on
+    /// Branch the locks are acquired on; empty for the current branch
     pub branch: LoreString,
     /// `1` to confirm the locks the causal lock service grants in each part when it denies others,
     /// and run every part, rather than take none of a part with a denial and stop; `0` otherwise.
@@ -68,6 +68,7 @@ pub struct LoreLockFileAcquireArgs {
 /// | [`LoreEvent::LockFileAcquireBegin`](crate::interface::LoreEvent::LockFileAcquireBegin) | Emitted before each group of lock-acquire results |
 /// | [`LoreEvent::LockFileAcquire`](crate::interface::LoreEvent::LockFileAcquire) | Emitted for each file related to the lock-acquired report |
 /// | [`LoreEvent::LockFileNotAcquired`](crate::interface::LoreEvent::LockFileNotAcquired) | Emitted for each file whose lock the causal lock service didn't take, or whose lock is unknown |
+/// | [`LoreEvent::FilterExclude`](crate::interface::LoreEvent::FilterExclude) | Emitted for each path left out; `reason` says which filter does |
 pub fn file_acquire(
     globals: LoreGlobalArgs,
     args: LoreLockFileAcquireArgs,
@@ -110,7 +111,8 @@ fn file_acquire_local(
 pub struct LoreLockFileStatusArgs {
     /// Paths to get the lock status of
     pub paths: LoreArray<LoreString>,
-    /// Branch the locks were acquired on
+    /// Branch the locks were acquired on; empty for the current branch. The causal lock service
+    /// reports a lock whichever branch of the file's scope holds it
     pub branch: LoreString,
 }
 
@@ -134,6 +136,7 @@ pub struct LoreLockFileStatusArgs {
 /// |-------|-------------|
 /// | [`LoreEvent::LockFileStatusBegin`](crate::interface::LoreEvent::LockFileStatusBegin) | Emitted before lock status results begin streaming |
 /// | [`LoreEvent::LockFileStatus`](crate::interface::LoreEvent::LockFileStatus) | Emitted for each locked file with owner and lock details |
+/// | [`LoreEvent::FilterExclude`](crate::interface::LoreEvent::FilterExclude) | Emitted for each path left out; `reason` says which filter does |
 pub fn file_status(
     globals: LoreGlobalArgs,
     args: LoreLockFileStatusArgs,
@@ -202,6 +205,7 @@ pub struct LoreLockFileQueryArgs {
 /// |-------|-------------|
 /// | [`LoreEvent::LockFileQueryBegin`](crate::interface::LoreEvent::LockFileQueryBegin) | Emitted before query results begin streaming |
 /// | [`LoreEvent::LockFileQuery`](crate::interface::LoreEvent::LockFileQuery) | Emitted for each file matching the query |
+/// | [`LoreEvent::FilterExclude`](crate::interface::LoreEvent::FilterExclude) | Emitted where `path` is left out; `reason` says which filter does |
 pub fn file_query(
     globals: LoreGlobalArgs,
     args: LoreLockFileQueryArgs,
@@ -241,7 +245,8 @@ fn file_query_local(
 pub struct LoreLockFileReleaseArgs {
     /// Paths to release locks on
     pub paths: LoreArray<LoreString>,
-    /// Branch the locks were acquired on
+    /// Branch the locks were acquired on; empty for the current branch, and with `holder`, which
+    /// takes no branch
     pub branch: LoreString,
     /// Owner of the lock
     pub owner: LoreString,

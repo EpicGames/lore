@@ -468,8 +468,44 @@ def _without_warnings(output: str) -> list[str]:
     return [line for line in output.strip().splitlines() if not line.startswith("[Warn]")]
 
 
+#: The heading above the files a lock command leaves out, for each filter that leaves them out.
+LEFT_OUT = re.compile(
+    r"Lock not \w+, as the file is (?:ignored|outside your view), on files:"
+)
+
+
+#: The line that starts what a lock command reports of the files it doesn't leave out: the heading
+#: above them, or the message that none has a lock. Matched whole, as a file can have a name that
+#: starts or ends like one.
+RESULTS = re.compile(
+    r"Locks found:|Files locked for edit:|No lock to renew"
+    r"|Lock (?:already owned|(?:would be )?(?:acquired|released|renewed)) on files:"
+    r"|Lock (?:not acquired|not renewed|state unknown), as .+, on files:"
+    r"|Lock does not exist for (?:the other )?requested files"
+)
+
+
+def split_left_out(output: str) -> tuple[dict[str, list[str]], list[str]]:
+    """The files the text output of a lock command says it leaves out, by the heading they are
+    under, and the other lines. The command prints each heading once, before the files it
+    reports."""
+    left_out: dict[str, list[str]] = {}
+    rest: list[str] = []
+    listed = rest
+    for line in _without_warnings(output):
+        if LEFT_OUT.fullmatch(line):
+            assert line not in left_out, f"printed twice: {line}"
+            assert not any(map(RESULTS.fullmatch, rest)), "printed after results"
+            listed = left_out[line] = []
+            continue
+        if RESULTS.fullmatch(line):
+            listed = rest
+        listed.append(line)
+    return left_out, rest
+
+
 def parse_lock_acquire(output: str):
-    lines = _without_warnings(output)
+    _, lines = split_left_out(output)
     is_parsing_already_owned = False
     results = LockAcquire()
     for line in lines:
@@ -493,23 +529,21 @@ RELEASED_TOTAL = re.compile(r"Released \d+ lock\(s\)")
 
 
 def parse_lock_release(output: str):
-    lines = _without_warnings(output)
-    results = LockRelease()
-    listed = results.released
+    left_out, lines = split_left_out(output)
+    results = LockRelease(left_out=sum(left_out.values(), []))
     for line in lines:
-        if "Lock not released, as the file is ignored" in line:
-            listed = results.left_out
-        elif "Lock released on" in line:
-            listed = results.released
-        elif "Lock does not exist" in line or RELEASED_TOTAL.fullmatch(line.strip()):
+        if (
+            "Lock released on" in line
+            or "Lock does not exist" in line
+            or RELEASED_TOTAL.fullmatch(line.strip())
+        ):
             continue
-        else:
-            listed.append(line.strip())
+        results.released.append(line.strip())
     return results
 
 
 def parse_lock_query(output: str) -> list[LockQuery]:
-    lines = _without_warnings(output)
+    _, lines = split_left_out(output)
     results = []
     for line in lines:
         if "Locks found" in line:
@@ -525,7 +559,7 @@ def parse_lock_query(output: str) -> list[LockQuery]:
 
 
 def parse_lock_status(output: str) -> list[LockStatus]:
-    lines = _without_warnings(output)
+    _, lines = split_left_out(output)
     results = []
     for line in lines:
         if "Files locked for edit" in line:

@@ -10,7 +10,7 @@ type: breaking
   `LORE_ERROR_CODE_LOCK_INDETERMINATE`, from a new block, 201 to 208, which the CLI also uses as its
   exit status, or with `LORE_ERROR_CODE_FILE_NOT_FOUND` for a file not on the branch and
   `LORE_ERROR_CODE_INVALID_ARGUMENTS` for a file that isn't unmergeable. There, each file the call
-  names, but one the view filter leaves out, gets one event: acquired or already held, as before, or
+  names, but one left out, gets one event: acquired or already held, as before, or
   the new `LORE_EVENT_LOCK_FILE_NOT_ACQUIRED`, whose `lore_lock_file_not_acquired_event_data_t`
   carries the file's reason (`lore_lock_file_not_acquired_reason_t`), its error code, and the holder
   for contention or the chain latest and scope for a branch behind. A cancel ends the part being

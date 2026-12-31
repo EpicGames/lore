@@ -46,6 +46,7 @@ pub use lore_revision::auth::AuthPath;
 pub use lore_revision::auth::UnknownAuthMode;
 pub use lore_revision::file::unmergeable::LoreUnmergeableDecision;
 pub use lore_revision::file::unmergeable::LoreUnmergeableSource;
+pub use lore_revision::filter::FilterReason;
 pub use lore_revision::instance::LoreRepositoryInstanceCloneMethod;
 pub use lore_revision::instance::LoreRepositoryInstanceClonePhase;
 pub use lore_revision::instance::LoreRepositoryInstanceMountState;
@@ -4439,6 +4440,12 @@ pub type LoreLockFileAcquireArgs = crate::lock::LoreLockFileAcquireArgs;
 
 /// Acquire exclusive locks on one or more files in the repository.
 ///
+/// Unless the acquisition is forced, a path that the instance's view leaves out, or that an ignore
+/// rule names and the instance's revision doesn't hold, is left out: the call takes and moves no
+/// lock on it, reports it through `LORE_EVENT_FILTER_EXCLUDE`, and processes the other paths as if
+/// it weren't named. Where the server doesn't serve causal locks, and in a dry run, the staged tree
+/// decides in place of the revision.
+///
 /// Where the server serves causal locks, each path is followed through its links to the repository
 /// that owns its file, and the repositories are taken one after another, each in its own
 /// transactions. A repository's files go in one transaction, or, past the server's cap on the files
@@ -4520,11 +4527,11 @@ pub type LoreLockFileAcquireArgs = crate::lock::LoreLockFileAcquireArgs;
 /// | `LORE_EVENT_LOCK_FILE_ACQUIRE_BEGIN` | `lore_lock_file_acquire_begin_event_data_t` | Starts a group of `count` acquire entries. `ignored` is `1` for locks already owned |
 /// | `LORE_EVENT_LOCK_FILE_ACQUIRE` | `lore_lock_file_acquire_event_data_t` | Reports a newly locked or already-owned path, or a planned acquisition in a dry run |
 /// | `LORE_EVENT_LOCK_FILE_NOT_ACQUIRED` | `lore_lock_file_not_acquired_event_data_t` | Reports a file whose lock the causal lock service didn't take, or whose lock is unknown after a confirm that failed, or, through the original lock service, a lock the call took that its release didn't release, with its reason and error code |
+/// | `LORE_EVENT_FILTER_EXCLUDE` | `lore_filter_exclude_event_data_t` | Emitted for each path left out; `reason` says which filter does |
 ///
-/// Through the causal lock service, once the paths are resolved, each file named, but one the view
-/// filter leaves out, gets one event: `LORE_EVENT_LOCK_FILE_ACQUIRE`, in a group whose `ignored` is
-/// `0` for an acquired lock and `1` for one the branch already held, or
-/// `LORE_EVENT_LOCK_FILE_NOT_ACQUIRED`.
+/// Through the causal lock service, once the paths are resolved, each file named, but one left out,
+/// gets one event: `LORE_EVENT_LOCK_FILE_ACQUIRE`, in a group whose `ignored` is `0` for an
+/// acquired lock and `1` for one the branch already held, or `LORE_EVENT_LOCK_FILE_NOT_ACQUIRED`.
 ///
 /// Through the original lock service, if some batches succeed and others fail, Lore can emit
 /// `LORE_EVENT_LOCK_FILE_RELEASE_BEGIN` and `LORE_EVENT_LOCK_FILE_RELEASE` while attempting to
@@ -4584,11 +4591,11 @@ pub extern "C" fn lore_lock_file_acquire(
 /// | `LORE_EVENT_LOCK_FILE_ACQUIRE_BEGIN` | `lore_lock_file_acquire_begin_event_data_t` | Starts a group of `count` acquire entries. `ignored` is `1` for locks already owned |
 /// | `LORE_EVENT_LOCK_FILE_ACQUIRE` | `lore_lock_file_acquire_event_data_t` | Reports a newly locked or already-owned path, or a planned acquisition in a dry run |
 /// | `LORE_EVENT_LOCK_FILE_NOT_ACQUIRED` | `lore_lock_file_not_acquired_event_data_t` | Reports a file whose lock the causal lock service didn't take, or whose lock is unknown after a confirm that failed, or, through the original lock service, a lock the call took that its release didn't release, with its reason and error code |
+/// | `LORE_EVENT_FILTER_EXCLUDE` | `lore_filter_exclude_event_data_t` | Emitted for each path left out; `reason` says which filter does |
 ///
-/// Through the causal lock service, once the paths are resolved, each file named, but one the view
-/// filter leaves out, gets one event: `LORE_EVENT_LOCK_FILE_ACQUIRE`, in a group whose `ignored` is
-/// `0` for an acquired lock and `1` for one the branch already held, or
-/// `LORE_EVENT_LOCK_FILE_NOT_ACQUIRED`.
+/// Through the causal lock service, once the paths are resolved, each file named, but one left out,
+/// gets one event: `LORE_EVENT_LOCK_FILE_ACQUIRE`, in a group whose `ignored` is `0` for an
+/// acquired lock and `1` for one the branch already held, or `LORE_EVENT_LOCK_FILE_NOT_ACQUIRED`.
 ///
 /// Through the original lock service, if some batches succeed and others fail, Lore can emit
 /// `LORE_EVENT_LOCK_FILE_RELEASE_BEGIN` and `LORE_EVENT_LOCK_FILE_RELEASE` while attempting to
@@ -4606,6 +4613,11 @@ pub extern "C" fn lore_lock_file_acquire_async(
 pub type LoreLockFileStatusArgs = crate::lock::LoreLockFileStatusArgs;
 
 /// Get the lock status of files in the repository.
+///
+/// Unless the call is forced, a path that the instance's view leaves out, or that an ignore rule
+/// names and the instance's revision doesn't hold, is left out: the call doesn't read its lock,
+/// which can be held, and reports it through `LORE_EVENT_FILTER_EXCLUDE`. Where the server doesn't
+/// serve causal locks, the staged tree decides in place of the revision.
 ///
 /// Where the server serves causal locks, each path is followed through its links to the repository
 /// that owns its file, and the lock on the file is reported whichever branch of the file's scope
@@ -4638,6 +4650,7 @@ pub type LoreLockFileStatusArgs = crate::lock::LoreLockFileStatusArgs;
 /// |-----|-----------|-------------|
 /// | `LORE_EVENT_LOCK_FILE_STATUS_BEGIN` | `lore_lock_file_status_begin_event_data_t` | Emitted before lock status results begin streaming |
 /// | `LORE_EVENT_LOCK_FILE_STATUS` | `lore_lock_file_status_event_data_t` | Emitted for each locked file with owner and lock details |
+/// | `LORE_EVENT_FILTER_EXCLUDE` | `lore_filter_exclude_event_data_t` | Emitted for each path left out; `reason` says which filter does |
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_lock_file_status(
     globals: &LoreGlobalArgs,
@@ -4671,6 +4684,7 @@ pub extern "C" fn lore_lock_file_status(
 /// |-----|-----------|-------------|
 /// | `LORE_EVENT_LOCK_FILE_STATUS_BEGIN` | `lore_lock_file_status_begin_event_data_t` | Emitted before lock status results begin streaming |
 /// | `LORE_EVENT_LOCK_FILE_STATUS` | `lore_lock_file_status_event_data_t` | Emitted for each locked file with owner and lock details |
+/// | `LORE_EVENT_FILTER_EXCLUDE` | `lore_filter_exclude_event_data_t` | Emitted for each path left out; `reason` says which filter does |
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_lock_file_status_async(
     globals: &LoreGlobalArgs,
@@ -4685,6 +4699,12 @@ pub type LoreLockFileQueryArgs = crate::lock::LoreLockFileQueryArgs;
 /// Query which files are currently locked, optionally filtered by user or path.
 ///
 /// This call does not take a cancel yet.
+///
+/// Unless the query is forced, a `path` that the instance's view leaves out, or that an ignore rule
+/// names and the instance's revision doesn't hold, is left out: the call doesn't read its lock,
+/// which can be held, reports it through `LORE_EVENT_FILTER_EXCLUDE`, and succeeds. Where the
+/// server doesn't serve causal locks, the staged tree decides in place of the revision, and a query
+/// that leaves its `path` out doesn't send `LORE_EVENT_LOCK_FILE_QUERY_BEGIN`.
 ///
 /// A query giving both `owner` and `path` fails with `LORE_ERROR_CODE_INVALID_ARGUMENTS` before
 /// the remote is asked. Where the server doesn't serve causal locks, a `path` without a `branch`
@@ -4717,6 +4737,7 @@ pub type LoreLockFileQueryArgs = crate::lock::LoreLockFileQueryArgs;
 /// |-----|-----------|-------------|
 /// | `LORE_EVENT_LOCK_FILE_QUERY_BEGIN` | `lore_lock_file_query_begin_event_data_t` | Emitted before query results begin streaming |
 /// | `LORE_EVENT_LOCK_FILE_QUERY` | `lore_lock_file_query_event_data_t` | Emitted for each file matching the query, with when its lock expires where the server serves causal locks |
+/// | `LORE_EVENT_FILTER_EXCLUDE` | `lore_filter_exclude_event_data_t` | Emitted where `path` is left out; `reason` says which filter does |
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_lock_file_query(
     globals: &LoreGlobalArgs,
@@ -4750,6 +4771,7 @@ pub extern "C" fn lore_lock_file_query(
 /// |-----|-----------|-------------|
 /// | `LORE_EVENT_LOCK_FILE_QUERY_BEGIN` | `lore_lock_file_query_begin_event_data_t` | Emitted before query results begin streaming |
 /// | `LORE_EVENT_LOCK_FILE_QUERY` | `lore_lock_file_query_event_data_t` | Emitted for each file matching the query, with when its lock expires where the server serves causal locks |
+/// | `LORE_EVENT_FILTER_EXCLUDE` | `lore_filter_exclude_event_data_t` | Emitted where `path` is left out; `reason` says which filter does |
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_lock_file_query_async(
     globals: &LoreGlobalArgs,
