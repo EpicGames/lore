@@ -10,6 +10,7 @@ All tests use --json structured output to validate event data.
 import logging
 import os
 import shutil
+import time
 
 import pytest
 from lore_parsers import (
@@ -3061,8 +3062,8 @@ def test_scan_hashes_a_same_size_edit(new_lore_repo):
 @pytest.mark.own_vfs("tests what a scan of an ordinary working tree finds and forgets, where a virtual clone tracks every write itself")
 @pytest.mark.smoke
 def test_scan_records_mtime_after_hash_check(new_lore_repo):
-    """A file restored to its committed content has a new modified time, so the recorded
-    one no longer vouches for it and the scan measures it. Establishing the match is what
+    """A file that holds its committed content at another modified time than the recorded one
+    is measured by the scan, as that time does not vouch for it. Establishing the match is what
     lets the scan record the new time, so the next scan answers without measuring again.
 
     Without that recording the file is measured on every scan for as long as it is neither
@@ -3070,29 +3071,26 @@ def test_scan_records_mtime_after_hash_check(new_lore_repo):
     """
     repo: Lore = new_lore_repo()
 
-    original = os.urandom(4096)
-    with repo.open_file("reverted.bin", "w+b") as f:
-        f.write(original)
+    with repo.open_file("touched.bin", "w+b") as f:
+        f.write(os.urandom(4096))
     with repo.open_file("untouched.bin", "w+b") as f:
         f.write(os.urandom(4096))
     repo.stage(scan=True, offline=True)
     repo.commit(offline=True)
 
-    # Same size, different content, then the committed bytes back again. The content
-    # matches the node once more but the modified time has moved on twice.
-    with repo.open_file("reverted.bin", "w+b") as f:
-        f.write(os.urandom(4096))
-    with repo.open_file("reverted.bin", "w+b") as f:
-        f.write(original)
+    # Older than the clock the scan reads: a scan records no time that a later write could
+    # share.
+    older = time.time() - 3600
+    os.utime(os.path.join(repo.path, "touched.bin"), (older, older))
 
     output = repo.status(scan=True, json=True, offline=True)
-    assert find_status_entry(parse_status_json(output), "reverted.bin") is None, (
-        "a file restored to its committed content is not a change"
+    assert find_status_entry(parse_status_json(output), "touched.bin") is None, (
+        "a file that holds its committed content is not a change"
     )
     summary = parse_status_summary_json(output)
     assert summary is not None, "scan must emit a repositoryStatusSummary event"
     assert summary["hashChecks"] == 1, (
-        f"the restored file must be measured to establish the match, got {summary}"
+        f"the touched file must be measured to establish the match, got {summary}"
     )
 
     summary = parse_status_summary_json(repo.status(scan=True, json=True, offline=True))
