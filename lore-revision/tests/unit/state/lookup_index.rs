@@ -1747,9 +1747,9 @@ async fn build_lookup_index_honors_cancellation_and_allows_retry() {
         let walks_before_mid = step_counting::thread_walk_steps();
         let cancel_driver = async {
             // `build_lookup_index` loads block 0 (parent), block 3 (head), then suspends on block 2.
-            while holding.gets() < gets_before + 3 {
-                tokio::task::yield_now().await;
-            }
+            tokio::time::timeout(std::time::Duration::from_secs(60), holding.get_held())
+                .await
+                .expect("the build reads block 2");
             cancel_trigger.cancel();
             holding.release();
         };
@@ -2138,15 +2138,14 @@ async fn concurrent_build_cap_and_rejected_build_backoff() {
 
         let build_state = loaded.clone();
         let build_repo = held_repo.clone();
-        let gets_before = holding.gets();
         let build_task = lore_base::lore_spawn!(async move {
             build_lookup_index_with_cap_for_tests(&build_state, build_repo, racing_id, MAX_ENTRIES)
                 .await;
         });
         // `build_lookup_index` loads block 0 (parent), block 2 (head), then suspends on block 1.
-        while holding.gets() < gets_before + 3 {
-            tokio::task::yield_now().await;
-        }
+        tokio::time::timeout(std::time::Duration::from_secs(60), holding.get_held())
+            .await
+            .expect("the build reads block 1");
         // Mutate `racing_id` while the build is suspended on block 1, then release block 1.
         add(
             &loaded,

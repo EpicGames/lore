@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use lore_base::lore_spawn;
 use lore_base::runtime::LORE_CONTEXT;
+use lore_base::types::Hash;
 use lore_revision::node::*;
 use lore_revision::repository::RepositoryContext;
 use lore_revision::state::AttachOutcome;
@@ -24,9 +25,11 @@ use lore_revision::state::drop_repeated_nodes;
 use lore_storage::hash::hash_string;
 use tokio::task::JoinSet;
 
+use super::HoldingStore;
 use super::directory;
 use super::file;
 use super::null_repository;
+use super::read_back_holding;
 use crate::fs::filesystem_provider::setup_test_execution;
 use crate::helper::in_place;
 
@@ -1318,29 +1321,70 @@ async fn a_directory_beside_a_busy_one(
     (dir, busy)
 }
 
-/// Adds into `busy` from `tasks` tasks until `stop` is set.
-fn keep_adding(
-    state: &Arc<State>,
-    repository: &Arc<RepositoryContext>,
+/// [`a_directory_beside_a_busy_one`], the large directory's chain running from a third node block
+/// through a second back to the first, which holds both directories. The State reads through a
+/// store that can hold the read of the second, so a walk of that chain stops part way.
+struct StoppedMidChain {
+    store: Arc<HoldingStore>,
+    repository: Arc<RepositoryContext>,
+    state: Arc<State>,
+    dir: NodeID,
     busy: NodeID,
-    tasks: usize,
-    stop: &Arc<std::sync::atomic::AtomicBool>,
-) -> JoinSet<()> {
-    let mut adders = JoinSet::new();
-    for task in 0..tasks {
-        let (state, repository, stop) = (state.clone(), repository.clone(), stop.clone());
-        let _ = lore_spawn!(adders, async move {
-            let mut i = 0usize;
-            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                add(&state, &repository, busy, &format!("b{task}-{i}")).await;
-                i += 1;
-                if i.is_multiple_of(16) {
-                    tokio::task::yield_now().await;
-                }
-            }
-        });
+    /// The block of both directories, held because their chain change counts live in memory only.
+    block: Arc<NodeBlock>,
+    /// The stored hash of the second block.
+    second: Hash,
+}
+
+impl StoppedMidChain {
+    async fn new() -> Self {
+        let backing = null_repository().await;
+        let written = State::new();
+        let children = 2 * BLOCK_NODE_COUNT;
+        let (dir, busy) = a_directory_beside_a_busy_one(&written, &backing, children).await;
+        let (store, repository, state, block, second) = read_back_holding(&written, &backing).await;
+        assert_eq!(state.block_count(), 3);
+        Self {
+            store,
+            repository,
+            state,
+            dir,
+            busy,
+            block,
+            second,
+        }
     }
-    adders
+
+    /// The output of `walking`, which walks the large directory's chain, with a node added into
+    /// the busy one as `name` while the walk is stopped. Fails where `walking` ends without
+    /// stopping, and where the walk doesn't stop, or the add doesn't end, within a minute.
+    async fn with_an_add_during<T>(
+        &self,
+        name: &str,
+        walking: impl std::future::Future<Output = T>,
+    ) -> T {
+        self.state.evict_blocks_for_tests();
+        self.store.hold(self.second);
+        let mut walking = std::pin::pin!(walking);
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            tokio::select! {
+                biased;
+                _ = &mut walking => panic!("the walk ended without reading the second block"),
+                () = self.store.get_held() => {}
+            }
+            let adds = self.block.chain_changes(Node::index(self.busy));
+            add(&self.state, &self.repository, self.busy, name).await;
+            assert_eq!(
+                self.block.chain_changes(Node::index(self.busy)),
+                adds + 1,
+                "the add lands in the block of both directories"
+            );
+        })
+        .await
+        .expect("the add ends while the walk is stopped");
+        self.store.release();
+        walking.await
+    }
 }
 
 #[tokio::test]
@@ -1362,115 +1406,80 @@ async fn a_walk_of_an_unchanged_directory_does_not_repeat_for_adds_beside_it() {
     .await;
 }
 
-/// Runs on a multi-thread runtime, where `lore_spawn!` spawns its tasks.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+/// The chain change count a walk compares is its directory's own, so an add into another directory
+/// of the block, landing during a listing or a walk, neither reorders it nor makes it report a
+/// repeat.
+#[tokio::test]
 async fn sibling_order_holds_while_a_directory_in_the_same_block_takes_adds() {
-    const OVERLAPPED: usize = 64;
-    const MAX_LISTINGS: usize = 100_000;
     in_place(LORE_CONTEXT.scope(setup_test_execution(), async move {
-        let repository = null_repository().await;
-        let state = State::new();
-        let (dir, busy) = a_directory_beside_a_busy_one(&state, &repository, 600).await;
+        let stopped = StoppedMidChain::new().await;
+        let (state, repository, dir) = (&stopped.state, &stopped.repository, stopped.dir);
         let quiet = state
             .node_children_with_name_hash(repository.clone(), dir)
             .await
             .expect("the children must list");
-        let block = state
-            .block(repository.clone(), NodeBlock::index(busy))
+        let listed = stopped
+            .with_an_add_during(
+                "during-the-listing",
+                state.node_children_with_name_hash(repository.clone(), dir),
+            )
             .await
-            .expect("the block must load");
-        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let adders = keep_adding(&state, &repository, busy, 1, &stop);
-        let (mut listings, mut overlapped) = (0usize, 0usize);
-        let (mut reordered, mut repeated) = (None, None);
-        while overlapped < OVERLAPPED && listings < MAX_LISTINGS {
-            let adds_before = block.chain_changes(Node::index(busy));
-            let listed = state
-                .node_children_with_name_hash(repository.clone(), dir)
-                .await
-                .expect("the children must list");
-            let (_, may_repeat) = walk(state.clone(), repository.clone(), dir)
-                .await
-                .expect("the children must walk");
-            if block.chain_changes(Node::index(busy)) != adds_before {
-                overlapped += 1;
-            }
-            if listed != quiet {
-                reordered.get_or_insert(listings);
-            }
-            if may_repeat {
-                repeated.get_or_insert(listings);
-            }
-            listings += 1;
-            if listings.is_multiple_of(64) {
-                tokio::task::yield_now().await;
-            }
-        }
-        stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        adders.join_all().await;
-        assert_eq!(
-            overlapped, OVERLAPPED,
-            "adds into the other directory landed during only {overlapped} of {listings} \
-                     listings"
+            .expect("the children must list");
+        assert!(
+            listed == quiet,
+            "a listing must keep sibling order while another directory takes an add"
         );
-        assert_eq!(
-            reordered, None,
-            "a listing must keep sibling order while another directory takes adds"
+        let (walked, may_repeat) = stopped
+            .with_an_add_during(
+                "during-the-walk",
+                walk(state.clone(), repository.clone(), dir),
+            )
+            .await
+            .expect("the children must walk");
+        assert!(
+            walked
+                .iter()
+                .map(|(id, _)| id)
+                .eq(quiet.iter().map(|(id, _)| id)),
+            "a walk must keep sibling order while another directory takes an add"
         );
-        assert_eq!(
-            repeated, None,
-            "a walk must not report a repeat while another directory in its block takes \
-                     adds"
+        assert!(
+            !may_repeat,
+            "a walk must not report a repeat while another directory in its block takes an add"
         );
     }))
     .await;
 }
 
-/// Runs on a multi-thread runtime, where `lore_spawn!` spawns its tasks.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+/// The chain change count an attach publishes against is its directory's own, so an add into
+/// another directory of the block, landing after the attach read the count and before it
+/// publishes, doesn't send it back to look its name up again.
+#[tokio::test]
 async fn attaches_succeed_while_a_directory_in_the_same_block_takes_adds() {
-    const OVERLAPPED: usize = 100;
-    const MAX_ATTACHES: usize = 10_000;
     in_place(LORE_CONTEXT.scope(setup_test_execution(), async move {
-        let repository = null_repository().await;
-        let state = State::new();
-        let (dir, busy) = a_directory_beside_a_busy_one(&state, &repository, 3000).await;
-        let block = state
-            .block(repository.clone(), NodeBlock::index(busy))
+        let stopped = StoppedMidChain::new().await;
+        let (state, repository, dir) = (&stopped.state, &stopped.repository, stopped.dir);
+        let attached = stopped
+            .with_an_add_during(
+                "during-the-attach",
+                state.node_attach(repository.clone(), dir, directory("new"), "new"),
+            )
             .await
-            .expect("the block must load");
-        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let adders = keep_adding(&state, &repository, busy, 2, &stop);
-        tokio::task::yield_now().await;
-        let mut failed = Vec::new();
-        let (mut attaches, mut overlapped) = (0usize, 0usize);
-        while overlapped < OVERLAPPED && attaches < MAX_ATTACHES {
-            let name = format!("n{attaches}");
-            let adds_before = block.chain_changes(Node::index(busy));
-            let attached = state
-                .node_attach(repository.clone(), dir, directory(&name), &name)
-                .await;
-            if block.chain_changes(Node::index(busy)) != adds_before {
-                overlapped += 1;
-            }
-            if let Err(error) = attached {
-                failed.push(error);
-            }
-            attaches += 1;
-            tokio::task::yield_now().await;
-        }
-        stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        adders.join_all().await;
+            .expect("an attach must succeed beside a busy directory");
+        let AttachOutcome::Attached(id) = attached else {
+            panic!("the name is free, got {attached:?}");
+        };
         assert_eq!(
-            overlapped, OVERLAPPED,
-            "adds into the other directory landed during only {overlapped} of {attaches} \
-                     attaches"
+            state.attach_retries(),
+            0,
+            "an attach must not look its name up again for an add into another directory"
         );
-        assert!(
-            failed.is_empty(),
-            "every attach must succeed beside a busy directory, {} failed: {:?}",
-            failed.len(),
-            failed.first()
+        assert_eq!(
+            state
+                .find_subnode(repository.clone(), dir, hash_string("new"))
+                .await
+                .expect("the attached node must be found"),
+            id
         );
     }))
     .await;

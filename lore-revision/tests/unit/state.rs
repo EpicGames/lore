@@ -14,6 +14,7 @@ use lore_base::error::NotConnected;
 use lore_base::types::Address;
 use lore_base::types::Context;
 use lore_base::types::Hash;
+use lore_base::types::TypedBytes;
 use lore_base::types::ZeroHeapAlloc;
 use lore_error_set::prelude::*;
 use lore_revision::change::FileAction;
@@ -573,6 +574,36 @@ pub(crate) async fn holding_repository(
 ) -> (Arc<HoldingStore>, Arc<RepositoryContext>) {
     let (store, repository) = holding_context(backing).await;
     (store, Arc::new(repository))
+}
+
+/// `written` saved, then read back through a [`HoldingStore`] with block 0 in memory: the store,
+/// the repository reading through it, the State, block 0, and the stored hash of block 1.
+pub(crate) async fn read_back_holding(
+    written: &Arc<State>,
+    backing: &Arc<RepositoryContext>,
+) -> (
+    Arc<HoldingStore>,
+    Arc<RepositoryContext>,
+    Arc<State>,
+    Arc<NodeBlock>,
+    Hash,
+) {
+    let token = RepositoryWriteToken::in_memory(&InMemoryMarker);
+    let stored = written
+        .serialize(backing.clone(), &token)
+        .await
+        .expect("the State serializes");
+    let (store, repository) = holding_repository(backing).await;
+    let state = State::deserialize(repository.clone(), stored)
+        .await
+        .expect("the State loads");
+    let addresses = state
+        .node_block_address_list(repository.clone())
+        .await
+        .expect("the address list");
+    let block_0 = state.block(repository.clone(), 0).await.expect("block 0");
+    let block_1 = addresses.as_type_slice::<Hash>()[1];
+    (store, repository, state, block_0, block_1)
 }
 
 /// [`holding_repository`], its local reads telling a failed read apart from a miss

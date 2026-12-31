@@ -6,23 +6,18 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use lore_base::types::Hash;
-use lore_base::types::TypedBytes;
 use lore_revision::node::*;
 use lore_revision::repository::RepositoryContext;
-use lore_revision::repository::RepositoryWriteToken;
 use lore_revision::state::Detach;
 use lore_revision::state::State;
 use lore_revision::state::StateError;
 use lore_storage::hash::hash_string;
 
-use super::HoldingStore;
-use super::InMemoryMarker;
 use super::add;
 use super::directory;
 use super::file;
 use super::fill;
-use super::holding_repository;
+use super::read_back_holding;
 use super::reload;
 use super::with_state;
 
@@ -300,36 +295,6 @@ where
     (OverTwoBlocks { m, a, x }, in_block_1)
 }
 
-/// `written` saved, then read back through a [`HoldingStore`] with block 0 in memory: the store,
-/// the repository reading through it, the State, block 0, and the stored hash of block 1.
-async fn read_back_holding(
-    written: &Arc<State>,
-    backing: &Arc<RepositoryContext>,
-) -> (
-    Arc<HoldingStore>,
-    Arc<RepositoryContext>,
-    Arc<State>,
-    Arc<NodeBlock>,
-    Hash,
-) {
-    let token = RepositoryWriteToken::in_memory(&InMemoryMarker);
-    let stored = written
-        .serialize(backing.clone(), &token)
-        .await
-        .expect("the State serializes");
-    let (store, repository) = holding_repository(backing).await;
-    let state = State::deserialize(repository.clone(), stored)
-        .await
-        .expect("the State loads");
-    let addresses = state
-        .node_block_address_list(repository.clone())
-        .await
-        .expect("the address list");
-    let block_0 = state.block(repository.clone(), 0).await.expect("block 0");
-    let block_1 = addresses.as_type_slice::<Hash>()[1];
-    (store, repository, state, block_0, block_1)
-}
-
 /// A walk one of whose directory walks fails joins the others before it answers: below `m`, the
 /// walk of `a`, whose file names another parent, fails, and the walk of `b` loads block 1, which
 /// holds `b`'s file and is held until `b`'s walk asks for it. `b`'s file is still reported.
@@ -356,17 +321,12 @@ async fn a_walk_whose_directory_walk_fails_joins_the_others() {
         let (store, repository, state, _block_0, block_1) =
             read_back_holding(&written, &backing).await;
         store.hold(block_1);
-        let gets = store.gets();
 
         let ((answer, walked), ()) =
             tokio::join!(walked_below(&state, &repository, tree.m), async {
-                tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                    while store.gets() == gets {
-                        tokio::task::yield_now().await;
-                    }
-                })
-                .await
-                .expect("the walk of `b` loads block 1");
+                tokio::time::timeout(std::time::Duration::from_secs(5), store.get_held())
+                    .await
+                    .expect("the walk of `b` loads block 1");
                 store.release();
             });
 

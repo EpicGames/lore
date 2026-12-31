@@ -144,6 +144,8 @@ pub(crate) struct HoldingStore {
     /// Each hash whose gets fail, and the error they answer.
     failing: std::sync::Mutex<Vec<(Hash, lore_storage::StoreError)>>,
     released: tokio::sync::Notify,
+    /// Whether a get began to wait since the last release.
+    waiting: tokio::sync::watch::Sender<bool>,
     gets: std::sync::atomic::AtomicUsize,
 }
 
@@ -156,6 +158,7 @@ impl HoldingStore {
             refused: std::sync::Mutex::new(Vec::new()),
             failing: std::sync::Mutex::new(Vec::new()),
             released: tokio::sync::Notify::new(),
+            waiting: tokio::sync::watch::Sender::new(false),
             gets: std::sync::atomic::AtomicUsize::new(0),
         })
     }
@@ -202,15 +205,32 @@ impl HoldingStore {
     }
 
     pub(crate) fn release(&self) {
-        self.held.lock().expect("held hashes").clear();
+        {
+            let mut held = self.held.lock().expect("held hashes");
+            held.clear();
+            self.waiting.send_replace(false);
+        }
         self.released.notify_waiters();
+    }
+
+    /// Waits until a get waits to be released.
+    pub(crate) async fn get_held(&self) {
+        self.waiting
+            .subscribe()
+            .wait_for(|waiting| *waiting)
+            .await
+            .expect("the store keeps the sender");
     }
 
     async fn wait_while_held(&self, hash: &Hash) {
         loop {
             let released = self.released.notified();
-            if !self.held.lock().expect("held hashes").contains(hash) {
-                return;
+            {
+                let held = self.held.lock().expect("held hashes");
+                if !held.contains(hash) {
+                    return;
+                }
+                self.waiting.send_replace(true);
             }
             released.await;
         }
