@@ -36,10 +36,19 @@ When `context/team-workspace.md` exists, follow it before non-trivial work. It d
 2. Read `running-tests.md` before building or running a test. Build with `python3 dev.py build`, run a unit test with `python3 dev.py unit -p <crate> -- <name>`, and run any other cargo command as `python3 scripts/lore-crate-flags/cargo.py <cargo args>`. Build plainly where `running-tests.md` says to.
 3. Read `testing.md`, and write the tests with the code. A fix must start with a test that fails without it.
 4. Put a unit test in the crate's `tests/unit/`, not an inline `#[cfg(test)]` module, and one that needs its own process in `tests/standalone/`, starting with `lore_base::own_process!()`. Reach a private item only through the crate's `test-util` feature, usually with `#[lore_macro::test_pub]`. `-p lore-client` and `-p lore-server` run no tests: name `lore-client-tests` or `lore-server-tests`.
-5. Validate the finished work with `python3 dev.py unit` and `python3 dev.py check`, and run and lint the suites that `running-tests.md` names for the change in *Suites run by hand*.
+5. Validate the finished work with its tests and `python3 dev.py check`, and run and lint the suites that `running-tests.md` names for the change in *Suites run by hand*.
 6. After building, run `lore status --scan` over the whole tree. A build rewrites tracked files such as `Cargo.lock`, and CI fails a change that leaves them out.
 7. For a change to async code, you must measure the change against the base as `async-futures.md` §10 describes, and report the results in the commit message.
 8. After changing a dependency or a feature in a `Cargo.toml`, or updating `Cargo.lock`, run `python3 scripts/workspace-hack/generate.py`, then the same with `--check`.
+
+## In every iteration
+
+Speed and performance are the top priority.
+
+1. Before you push a change, assess what it costs: the reads, writes, requests, copies, allocations, locks and future size of a call, how often the call repeats, and the same for the code it replaces. A fix must not slow a path that repeats.
+2. Where the code doesn't settle a cost, count it in a unit test or with `scripts/type-sizes.py`, or measure that path at once. Run the full measurements once, on the final code.
+3. Run only the tests the change touches, those that CI skips included: `running-tests.md` says what CI runs. Show once, on the final code, that each new test fails without its part of the change.
+4. Commit and push each finished step, and always before a long test run or a review, so that no work is lost. Push what isn't ready to a branch without a CR.
 
 ## After writing code
 
@@ -53,11 +62,11 @@ Read the standards that apply again, and check the finished work against them.
 
 ## Reviewing a change
 
-You must review every change locally with the `review-change` skill (`.claude/skills/review-change/SKILL.md`) before you push it. Use the same skill to review another author's change.
+You must review every change locally with the `review-change` skill (`.claude/skills/review-change/SKILL.md`) before you submit it. Use the same skill to review another author's change.
 
 ## Submitting a change
 
-1. Run the full unit suite and the smoke tests with `python3 dev.py test`, with pytest's options after `--`, as in `python3 dev.py test -- -n 16`. Run the checks with `python3 dev.py check`.
+1. Submit only a revision on which the change's tests and `python3 dev.py check` pass.
 2. Verify the work by hand: run the changed behaviour and check the result. These steps become the CR's test plan.
 3. Commit with a message that carries no authorship or tool attribution, such as a `Written with`, `Generated with` or `Co-Authored-By` line. Record a co-author as revision metadata instead, with `lore revision metadata set co-author "<name> <email>"` before `lore commit`.
 4. Create the CR, with a description that follows `.crowd/change_request_template.md` and carries no such attribution either.
@@ -66,5 +75,3 @@ You must review every change locally with the `review-change` skill (`.claude/sk
    - List follow-up work and deferred items in one sentence each, not as work items. When there are none, add no section for them.
 
 For a pull request on GitHub, follow `CONTRIBUTING.md` for steps 3 and 4 instead: sign off every commit, and disclose the AI tools used.
-
-For a small update to a submitted CR, a full smoke test run isn't needed. CI runs the smoke tests.

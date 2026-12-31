@@ -6,7 +6,7 @@ How to build Lore for development, run its tests, and run the suites that a chan
 
 Build and run tests on the `dev` profile, one test or a full suite, unit and smoke alike. It optimizes the code, and compiles incrementally and without link-time optimization, so a rebuild after an edit is short. Don't build or test on `release`, the shipped build's profile, to iterate: it takes much longer to build, and only the nightly release workflow runs the unit suite on it. A `dev` build keeps debug assertions, and an integer overflow panics in it and wraps in `release`.
 
-While iterating, run only the tests the change touches: a unit test by its name, a smoke test by its node ID. Run the full unit suite and the smoke tests once the change is done.
+Run only the tests the change touches: a unit test by its name, a smoke test by its node ID. CI runs the full unit suite and the smoke tests, but not everywhere: Epic's internal CI on Linux, macOS and Windows, and a GitHub pull request's CI on x86-64 Linux only. Neither runs the smoke tests marked `slow`. Run a touched test that your CI skips yourself, or say in the change's description why you couldn't.
 
 `dev.py` in the repository's root is the entry point. Each subcommand prints the command it runs, runs it in the root with the arguments after the subcommand (`check` takes none), and exits with its status. On Windows, run `python dev.py`.
 
