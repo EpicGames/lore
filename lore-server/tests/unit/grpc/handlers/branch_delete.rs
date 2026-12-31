@@ -309,11 +309,11 @@ async fn a_cancelled_request_leaves_the_branch_and_sends_no_notification() {
     .await;
 }
 
-/// A delete whose read of the name's mapping fails answers the retryable `RESOURCE_EXHAUSTED` where
-/// the store sheds the read and `INTERNAL` otherwise, not that it deleted the branch, which stays
-/// live, and sends no notification.
+/// A delete whose read of the branch's metadata key or of the name's mapping fails answers the
+/// retryable `RESOURCE_EXHAUSTED` where the store sheds the read and `INTERNAL` otherwise, not that it
+/// deleted the branch, which stays live, and sends no notification.
 #[tokio::test]
-async fn a_failed_read_of_the_name_mapping_deletes_nothing() {
+async fn a_failed_read_of_the_metadata_or_the_name_mapping_deletes_nothing() {
     let repository = random::<RepositoryId>();
     let branch = BranchId::from(uuid::Uuid::now_v7());
 
@@ -333,14 +333,27 @@ async fn a_failed_read_of_the_name_mapping_deletes_nothing() {
         ));
         create_test_branch(repository_context.clone(), branch).await;
         let mapping_key = crate::util::test_support::test_branch_mapping_key();
+        let (metadata_key, _) = branch::mutable_key(
+            repository_context.salt(),
+            branch::METADATA,
+            repository,
+            branch,
+        );
 
-        for (error, code) in [
-            (StoreError::from(SlowDown), tonic::Code::ResourceExhausted),
-            (
-                StoreError::internal("injected mapping failure"),
-                tonic::Code::Internal,
-            ),
-        ] {
+        for (key, error, code) in [mapping_key, metadata_key].into_iter().flat_map(|key| {
+            [
+                (
+                    key,
+                    StoreError::from(SlowDown),
+                    tonic::Code::ResourceExhausted,
+                ),
+                (
+                    key,
+                    StoreError::internal("injected read failure"),
+                    tonic::Code::Internal,
+                ),
+            ]
+        }) {
             let mut request = Request::new(BranchDeleteRequest {
                 branch: branch.into(),
             });
@@ -352,14 +365,14 @@ async fn a_failed_read_of_the_name_mapping_deletes_nothing() {
                 request,
                 &crate::util::test_support::allow_all_authorizer(),
                 immutable_store.clone(),
-                FailingLoadStore::for_key(mutable_store.clone(), mapping_key, error),
+                FailingLoadStore::for_key(mutable_store.clone(), key, error),
                 notification_sender.clone(),
                 None,
                 &Arc::new(HookDispatcher::empty()),
                 &instrument_provider,
             )
             .await
-            .expect_err("a delete that can't read the name's mapping fails");
+            .expect_err("a delete that can't read the branch fails");
 
             assert_eq!(status.code(), code, "{status:?}");
         }

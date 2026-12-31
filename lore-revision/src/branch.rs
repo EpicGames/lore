@@ -4894,12 +4894,12 @@ pub fn delete(
 ) -> impl Future<Output = Result<ArchivedName, BranchError>> {
     async move {
         // Do not allow deleting the current branch
-        if let Ok((_revision, current_branch)) =
-            crate::instance::load_current_anchor(&repository).await
-            && current_branch == branch
-        {
+        let is_current = crate::instance::load_current_anchor(&repository)
+            .await
+            .is_ok_and(|(_revision, current_branch)| current_branch == branch);
+        if is_current {
             return Err(BranchError::from(DeleteCurrent {
-                branch: branch.to_string(),
+                branch: display_name(repository, branch).await,
             }));
         }
 
@@ -4999,13 +4999,13 @@ pub async fn archives_locally(
 /// Archives `branch` with [`archive_record`]. Refuses a protected branch, the default branch and a
 /// branch without a branch point. Checks no current anchor and sends no event. The name in the
 /// branch's metadata must map to the branch, as [`load_name_to_id`] looks it up, and otherwise the
-/// branch is archived already. A remote that refuses the lookup, or a failed read of the name's
-/// mapping or of the derived id's latest or metadata, fails the archive with that error. A branch
-/// whose local store maps its name to nothing, and whose name the remote's mapping or the id
-/// derived from the name maps to it, is archived again: the lookup caches that mapping and the
-/// remote's metadata. Metadata that says the branch is archived while its name maps to it, as an
-/// older version's restore or an archive that stopped between its swap and its release leaves it,
-/// is archived the same way.
+/// branch is archived already. A remote that refuses the lookup, or a failed read of the branch's
+/// metadata, of the name's mapping or of the derived id's latest or metadata, fails the archive
+/// with that error. A branch whose local store maps its name to nothing, and whose name the
+/// remote's mapping or the id derived from the name maps to it, is archived again: the lookup
+/// caches that mapping and the remote's metadata. Metadata that says the branch is archived while
+/// its name maps to it, as an older version's restore or an archive that stopped between its swap
+/// and its release leaves it, is archived the same way.
 ///
 /// Metadata that records a restore in progress, or one that stopped ([`RESTORING`]), is settled
 /// ([`settle_pending_restore`]): the archive swaps the record out and releases the name it names,
@@ -5258,30 +5258,15 @@ pub async fn refuse_default(
 /// The metadata of `branch`, as [`load_local_or_remote`] reads it, with its hash and whether the
 /// read was local, where [`archive_local`] may archive the branch. A protected branch and one
 /// without a branch point are refused ([`refuse_unarchivable`]), then the default branch
-/// ([`refuse_default`]). A refusal of the read passes on; metadata that can't be read otherwise, or
-/// holds no name, fails with [`BranchNotFound`] naming the branch.
+/// ([`refuse_default`]). A branch without metadata, or whose metadata holds no name, fails with
+/// [`BranchNotFound`] naming the branch, and a failed read of the metadata with its own error.
 async fn archivable_metadata(
     repository: &Arc<RepositoryContext>,
     branch: BranchId,
 ) -> Result<(Hash, bool, Metadata), BranchError> {
-    let unreadable = |err: BranchError| {
-        if is_refusal(&err) {
-            return err;
-        }
-        BranchError::BranchNotFound(
-            BranchNotFound {
-                branch: branch.to_string(),
-            }
-            .chain_err_from(err, "reading the metadata of the branch to archive"),
-        )
-    };
     let (read, read_locally) =
-        load_local_or_remote(repository.clone(), BranchValue::Metadata, branch)
-            .await
-            .map_err(unreadable)?;
-    let branch_metadata = load_metadata(repository.clone(), read)
-        .await
-        .map_err(unreadable)?;
+        load_local_or_remote(repository.clone(), BranchValue::Metadata, branch).await?;
+    let branch_metadata = load_metadata(repository.clone(), read).await?;
     refuse_unarchivable(branch, &branch_metadata)?;
     refuse_default(repository, branch, &branch_metadata).await?;
     if name(&branch_metadata).unwrap_or_default().is_empty() {

@@ -11,6 +11,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use futures::TryStreamExt;
 use lore_base::error::AddressNotFound;
+use lore_base::error::BranchNotFound;
 use lore_base::error::Cancelled;
 use lore_base::error::Disconnected;
 use lore_base::error::NotAuthorized;
@@ -24,6 +25,7 @@ use lore_base::types::BranchPoint;
 use lore_base::types::Context;
 use lore_base::types::Hash;
 use lore_error_set::FfiError;
+use lore_error_set::Internal;
 use lore_revision::change;
 use lore_revision::change::FileAction;
 use lore_revision::change::NodeChange;
@@ -57,6 +59,7 @@ use tokio::task::JoinSet;
 
 mod advance;
 mod carry;
+mod forced_create;
 mod merge_pins;
 mod merge_source;
 mod push;
@@ -5774,6 +5777,58 @@ async fn an_archive_fails_when_a_read_of_the_name_mapping_fails() {
             metadata.get_u64(ARCHIVED).is_err(),
             "the metadata records no archive"
         );
+    }))
+    .await;
+}
+
+/// An archive or a delete of a live branch that fails to read the branch's metadata fails with that
+/// read's error, not as a missing branch: where the metadata key fails to read, where the store
+/// lacks the metadata the key names, and where that isn't metadata. A branch without a metadata key
+/// is missing.
+#[tokio::test]
+async fn an_archive_fails_when_a_read_of_the_branchs_metadata_fails() {
+    Box::pin(with_execution(async {
+        let failing = Arc::new(AtomicBool::new(false));
+        let repository =
+            hooked_repository(failing_loads(KeyType::BranchMetadata, failing.clone())).await;
+        for id in [2, 3, 4] {
+            create_on(
+                &repository,
+                branch_id(id),
+                &format!("branch-{id}"),
+                vec![branch_point(1, 1)],
+            )
+            .await
+            .expect("an unclaimed name is created");
+        }
+        mutable_store_metadata(repository.clone(), branch_id(3), revision(0x5A))
+            .await
+            .expect("storing the hash of metadata the store lacks");
+        store_unreadable_metadata(&repository, branch_id(4)).await;
+
+        for (id, expected) in [
+            (2, Disconnected::FFI_CODE),
+            (3, AddressNotFound::FFI_CODE),
+            (4, Internal::FFI_CODE),
+            (5, BranchNotFound::FFI_CODE),
+        ] {
+            failing.store(id == 2, Ordering::SeqCst);
+            let archived = archive_local(repository.clone(), branch_id(id)).await;
+            let deleted = delete(repository.clone(), branch_id(id)).await;
+            failing.store(false, Ordering::SeqCst);
+
+            assert_eq!(
+                archived.err().map(|err| err.ffi_code()),
+                Some(expected),
+                "{id}"
+            );
+            assert_eq!(
+                deleted.err().map(|err| err.ffi_code()),
+                Some(expected),
+                "{id}"
+            );
+        }
+        assert_eq!(mapped(&repository, "branch-2").await, Some(branch_id(2)));
     }))
     .await;
 }

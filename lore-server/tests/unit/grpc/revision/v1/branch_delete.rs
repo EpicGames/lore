@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
 use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 
 use lore_base::error::SlowDown;
 use lore_base::runtime::LORE_CONTEXT;
@@ -18,6 +20,8 @@ use lore_server::grpc::revision::v1::branch_delete::*;
 use lore_server::hooks::HookDispatcher;
 use lore_server::hooks::HookPoint;
 use lore_storage::StoreError;
+use lore_storage::test_util::HookedStore;
+use lore_storage::test_util::StoreCall;
 use lore_telemetry::InstrumentProvider;
 use lore_transport::grpc::REPOSITORY_ID_KEY;
 use mockall::predicate::eq;
@@ -26,7 +30,6 @@ use rand::random;
 use tonic::Request;
 
 use crate::notification::testing::MockNotificationSender;
-use crate::store::test_support::FailingLoadStore;
 use crate::store::test_support::test_store_create;
 use crate::util::hook_recorder::Seen;
 use crate::util::hook_recorder::post_recording_dispatcher;
@@ -203,11 +206,12 @@ mod direct_handling {
         .await;
     }
 
-    /// A delete whose read of the name's mapping fails answers the retryable `RESOURCE_EXHAUSTED`
-    /// where the store sheds the read and `INTERNAL` otherwise, not that it deleted the branch,
-    /// which stays live, and sends no notification.
+    /// A delete whose archive fails to read the branch's metadata key or the name's mapping answers
+    /// the retryable `RESOURCE_EXHAUSTED` where the store sheds the read and `INTERNAL` otherwise,
+    /// not that it deleted the branch, which stays live, and sends no notification. The handler's
+    /// own read of the metadata, before the archive, goes through.
     #[tokio::test]
-    async fn a_failed_read_of_the_name_mapping_deletes_nothing() {
+    async fn a_failed_read_of_the_metadata_or_the_name_mapping_deletes_nothing() {
         let repository = random::<RepositoryId>();
         let branch_id = BranchId::from(uuid::Uuid::now_v7());
         let (immutable_store, mutable_store, execution) =
@@ -225,30 +229,51 @@ mod direct_handling {
                 allow_all_repositories(),
             ));
             create_test_branch(repository_context.clone(), branch_id).await;
-            let mapping_key = test_branch_mapping_key();
+            let (metadata_key, _) = branch::mutable_key(
+                repository_context.salt(),
+                branch::METADATA,
+                repository,
+                branch_id,
+            );
 
-            for (error, code) in [
-                (StoreError::from(SlowDown), tonic::Code::ResourceExhausted),
-                (
-                    StoreError::internal("injected mapping failure"),
-                    tonic::Code::Internal,
-                ),
-            ] {
-                let status = handler(
-                    make_request(repository, branch_id),
-                    &crate::util::test_support::allow_all_authorizer(),
-                    immutable_store.clone(),
-                    FailingLoadStore::for_key(mutable_store.clone(), mapping_key, error),
-                    notification_sender.clone(),
-                    None,
-                    &None, /* no forwarded requests */
-                    &Arc::new(HookDispatcher::empty()),
-                    &instrument_provider,
-                )
-                .await
-                .expect_err("a delete that can't read the name's mapping fails");
+            for (key, passes) in [(test_branch_mapping_key(), 0), (metadata_key, 1)] {
+                for (error, code) in [
+                    (StoreError::from(SlowDown), tonic::Code::ResourceExhausted),
+                    (
+                        StoreError::internal("injected read failure"),
+                        tonic::Code::Internal,
+                    ),
+                ] {
+                    let loads = AtomicUsize::new(0);
+                    let failing = HookedStore::wrap(
+                        mutable_store.clone(),
+                        move |call, loaded, _| {
+                            if call == StoreCall::Load
+                                && loaded == key
+                                && loads.fetch_add(1, Ordering::SeqCst) >= passes
+                            {
+                                return Err(error.clone());
+                            }
+                            Ok(())
+                        },
+                        None,
+                    );
+                    let status = handler(
+                        make_request(repository, branch_id),
+                        &crate::util::test_support::allow_all_authorizer(),
+                        immutable_store.clone(),
+                        failing,
+                        notification_sender.clone(),
+                        None,
+                        &None, /* no forwarded requests */
+                        &Arc::new(HookDispatcher::empty()),
+                        &instrument_provider,
+                    )
+                    .await
+                    .expect_err("a delete that can't read the branch fails");
 
-                assert_eq!(status.code(), code, "{status:?}");
+                    assert_eq!(status.code(), code, "{passes}: {status:?}");
+                }
             }
             assert_eq!(
                 branch::load_name_to_id_local(repository_context, "test-name")

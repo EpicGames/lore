@@ -120,6 +120,13 @@ def test_branch(new_lore_repo):
         repo.branch_archive("test-branch")
     assert failure.value.returncode == DELETE_PROTECTED
 
+    # Verify a forced create doesn't replace a protected branch, and says that it's protected
+    with pytest.raises(DeleteProtectedError) as failure:
+        repo.branch_create("test-branch", force=True)
+    assert failure.value.returncode == DELETE_PROTECTED
+    assert repo.has_branch("test-branch")
+    assert "On branch main" in repo.status()
+
     # Unprotect and verify we can delete the branch
     repo.branch_unprotect("test-branch")
     repo.branch_archive("test-branch")

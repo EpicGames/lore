@@ -20,6 +20,10 @@ use lore_revision::lore::RepositoryId;
 use lore_revision::repository::RemoteState;
 use lore_revision::repository::RepositoryContext;
 use lore_revision::repository::RepositoryWriteToken;
+use lore_storage::KeyType;
+use lore_storage::StoreError;
+use lore_storage::test_util::HookedStore;
+use lore_storage::test_util::StoreCall;
 use lore_transport::BranchListResponse;
 use lore_transport::BranchPushError;
 use lore_transport::BranchPushResponse;
@@ -98,6 +102,9 @@ pub(crate) enum BranchQueryAnswer {
     /// A cancel of the call at the first query, and the branch at this latest revision at every
     /// later one.
     CancelledThenLatest(Hash),
+    /// The live branch of this ID, with this metadata, whichever ID or name the query gives, and no
+    /// such branch once a delete was accepted.
+    Live(BranchId, Hash),
 }
 
 /// What a [`RefusingRevision`] answers a revision listing with.
@@ -119,15 +126,18 @@ pub(crate) enum ListingAnswer {
 }
 
 /// A remote revision service that refuses the caller on every request but a branch query, which it
-/// answers with `answer`, a revision listing, which it answers with `listing`, and a read of a
-/// branch's metadata, which it answers with what `metadata_of` holds for the branch, with
-/// `metadata` where that is set, and otherwise with `NotFound` or a lost connection where `answer`
-/// is one, and with the refusal for any other. It counts its branch queries, the listings it
-/// received and the held listings it answered.
+/// answers with `answer`, a branch delete, which it answers with `delete` where that is set, a
+/// revision listing, which it answers with `listing`, and a read of a branch's metadata, which it
+/// answers with what `metadata_of` holds for the branch, with `metadata` where that is set, and
+/// otherwise with `NotFound` or a lost connection where `answer` is one, and with the refusal for
+/// any other. It counts its branch queries, the deletes it accepted, the listings it received and
+/// the held listings it answered.
 #[derive(Default)]
 pub(crate) struct RefusingRevision {
     pub(crate) queries: AtomicUsize,
     pub(crate) answer: BranchQueryAnswer,
+    pub(crate) delete: Option<Result<(), ProtocolError>>,
+    pub(crate) deleted: AtomicUsize,
     pub(crate) listing: ListingAnswer,
     pub(crate) listings: AtomicUsize,
     pub(crate) held_answered: AtomicUsize,
@@ -186,7 +196,9 @@ impl Revision for RefusingRevision {
     }
 
     async fn branch_delete(&self, _: BranchId) -> Result<(), ProtocolError> {
-        Err(refusal())
+        self.delete.clone().unwrap_or_else(|| Err(refusal()))?;
+        self.deleted.fetch_add(1, Ordering::SeqCst);
+        Ok(())
     }
 
     async fn branch_query(
@@ -218,6 +230,16 @@ impl Revision for RefusingRevision {
             }
             BranchQueryAnswer::KnownThenCancelled(_) => {
                 return Err(ProtocolError::from(Cancelled));
+            }
+            BranchQueryAnswer::Live(..) if self.deleted.load(Ordering::SeqCst) > 0 => {
+                return Err(ProtocolError::from(NotFound));
+            }
+            BranchQueryAnswer::Live(id, metadata) => {
+                return Ok(BranchQueryResponse {
+                    id,
+                    metadata,
+                    ..Default::default()
+                });
             }
         };
         Ok(BranchQueryResponse {
@@ -321,4 +343,24 @@ pub(crate) fn token_of(repository: &RepositoryContext) -> RepositoryWriteToken {
         .try_write_token()
         .expect("The repository was opened for writing")
         .share()
+}
+
+/// `repository`, rooted at `path`, opened again without a remote, whose mutable store runs `hook`
+/// before each load, store, compare-and-swap and list it forwards.
+pub(crate) fn reopened_hooked(
+    repository: &RepositoryContext,
+    path: &Path,
+    hook: impl Fn(StoreCall, Hash, KeyType) -> Result<(), StoreError> + Send + Sync + 'static,
+) -> Arc<RepositoryContext> {
+    let store = repository
+        .try_mutable_store_arc()
+        .expect("a writable repository");
+    let args = default_repository_creation_args(
+        repository.immutable_store(),
+        HookedStore::wrap(store, hook, None),
+    )
+    .with_path(path)
+    .with_id(repository.id)
+    .with_instance_id(repository.instance_id);
+    Arc::new(RepositoryContext::new(args).with_write_token(token_of(repository)))
 }

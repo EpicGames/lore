@@ -1835,30 +1835,15 @@ fn failing_name_reads(
     passes: usize,
 ) -> Arc<RepositoryContext> {
     let loads = AtomicUsize::new(0);
-    let failing = HookedStore::wrap(
-        repository
-            .try_mutable_store_arc()
-            .expect("a writable repository"),
-        move |call, _, key_type| {
-            if call == StoreCall::Load
-                && key_type == KeyType::BranchId
-                && loads.fetch_add(1, Ordering::SeqCst) >= passes
-            {
-                return Err(StoreError::from(Disconnected));
-            }
-            Ok(())
-        },
-        None,
-    );
-    Arc::new(
-        RepositoryContext::new(
-            default_repository_creation_args(repository.immutable_store(), failing)
-                .with_path(tempdir.path())
-                .with_id(repository.id)
-                .with_instance_id(repository.instance_id),
-        )
-        .with_write_token(token_of(repository)),
-    )
+    reopened_hooked(repository, tempdir.path(), move |call, _, key_type| {
+        if call == StoreCall::Load
+            && key_type == KeyType::BranchId
+            && loads.fetch_add(1, Ordering::SeqCst) >= passes
+        {
+            return Err(StoreError::from(Disconnected));
+        }
+        Ok(())
+    })
 }
 
 /// The error code of each command that resolves a branch by name, run on `repository`, whose working

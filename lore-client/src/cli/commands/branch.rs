@@ -488,6 +488,13 @@ pub enum BranchCommands {
 
     /// Create a new branch
     ///
+    /// With --force, a branch the command finds under the name is archived, locally and, where it
+    /// can be, on the remote, and the new branch takes the name. Where the archive fails and the
+    /// name is still taken, the command creates no branch and fails with the reason, such as that
+    /// the branch is protected, that it is the default or the current branch, or that the remote
+    /// refused. Where the remote's archive fails and the name is free, as where the remote can't be
+    /// reached, the command creates the branch, and the remote may keep the old one.
+    ///
     /// Uncommitted edits come along to the new branch, and locks stay with the branch that holds
     /// them. Where the server serves causal locks, the command names each file with an edit marked
     /// dirty or staged whose lock the branch you leave holds for you, with the command that moves

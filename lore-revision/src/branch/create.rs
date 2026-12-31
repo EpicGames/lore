@@ -2,12 +2,15 @@
 // SPDX-License-Identifier: MIT
 use std::sync::Arc;
 
+use lore_base::text::fold_eq;
 use lore_base::types::BranchPoint;
 use lore_error_set::prelude::*;
 
 use super::execution_context;
 use crate::branch;
+use crate::branch::BranchError;
 use crate::branch::CreateScope;
+use crate::branch::CreatedBranch;
 use crate::errors::*;
 use crate::layer;
 use crate::lock::causal_client::moves;
@@ -77,9 +80,17 @@ pub enum CreateError {
 /// Creates the branch `branch` off the instance's current branch and makes it current. Where
 /// [`branch::create_at`] fails with [`BranchAlreadyExists`], so does the create, unless `force`
 /// replaces the branch. Its refusals and [`InvalidArguments`] are forwarded, and its other failures
-/// are reported as `Internal`; the create a forced replace retries forwards every failure, and so
-/// does the lookup of the branch to replace, but for one that finds none, which fails with
-/// [`BranchAlreadyExists`]. A restored branch is switched to, at the revision it left off at.
+/// are reported as `Internal`; the create a forced replace retries forwards every failure but the one
+/// below, and so does the lookup of the branch to replace, but for one that finds none, which fails
+/// with [`BranchAlreadyExists`]. A restored branch is switched to, at the revision it left off at.
+///
+/// A forced replace archives the branch that has the name, in the local store and, where it can, on
+/// the remote ([`branch::archive_reporting`]), then creates the new one. Where an archive failed
+/// and that create still finds the name taken, the replace fails with the archive's error and its
+/// code, the local archive's where both failed: [`DeleteProtected`], [`DeleteDefault`] or
+/// [`DeleteCurrent`] for a branch no archive takes, or the failure of the local store or the
+/// remote. Where the remote's archive failed and the create finds the name free, as where the
+/// remote can't be reached, it goes through, and the remote may keep the branch.
 ///
 /// Where `scope` names a scope, by ID or by name, the remote looks it up
 /// ([`scope::remote::resolve`]) before anything is written, and the branch's local metadata records
@@ -188,11 +199,12 @@ pub async fn create(
                                 );
                             }
                         };
-                        if stale {
+                        let failed = if stale {
                             lore_info!(
                                 "Released the name {branch}, which mapped to branch {} named otherwise",
                                 resolved.id
                             );
+                            None
                         } else {
                             // A dry run takes the branch above, so this archive reaches the remote.
                             let (archived, remote) =
@@ -200,15 +212,16 @@ pub async fn create(
                                     branch::archive_remote(&repository, resolved.id)
                                 })
                                 .await;
-                            if let Err(err) = archived {
+                            if let Err(err) = &archived {
                                 lore_debug!("Failed to delete existing local branch: {err}");
                             }
-                            if let Err(err) = remote {
+                            if let Err(err) = &remote {
                                 lore_debug!(
                                     "Failed to archive the existing branch on the remote: {err}"
                                 );
                             }
-                        }
+                            failed_archive(archived, remote)
+                        };
 
                         // Retry the creation
                         let created = branch::create_at(
@@ -224,9 +237,8 @@ pub async fn create(
                             false,
                             true, /* Create linked repositories branches */
                         )
-                        .await
-                        .forward::<CreateError>("retrying branch creation after delete")?;
-                        Some(created)
+                        .await;
+                        Some(retried_create(created, branch.as_str(), failed)?)
                     }
                     Err(err) => {
                         if !err.is_branch_not_found() {
@@ -340,6 +352,38 @@ pub extern "C" fn create_stacked_in_debug<'a>(
     force: bool,
 ) -> impl Future<Output = Result<(), CreateError>> + Send + 'a {
     create(repository, token, branch, branch_id, category, scope, force)
+}
+
+/// The failure of the archive of a branch whose results are `local` in the local store and `remote`
+/// on the remote: the local one's where both failed. [`BranchNotFound`] from the local store is no
+/// failure, as `Ok(false)` from the remote isn't: there was no live branch to archive.
+fn failed_archive(
+    local: Result<(), BranchError>,
+    remote: Result<bool, BranchError>,
+) -> Option<BranchError> {
+    local
+        .err()
+        .filter(|err| !err.is_branch_not_found())
+        .or(remote.err())
+}
+
+/// `created`, the answer of the create of `name` a forced create makes after its archive of the
+/// branch that has the name, where `archive` is that archive's failure, if any: the create fails
+/// with `archive` where it still finds the name taken. A create given the ID of a live branch of
+/// another name fails naming that branch, whatever became of the archive, and keeps its error.
+fn retried_create(
+    created: Result<CreatedBranch, BranchError>,
+    name: &str,
+    archive: Option<BranchError>,
+) -> Result<CreatedBranch, CreateError> {
+    match (created, archive) {
+        (Err(BranchError::BranchAlreadyExists(held)), Some(archive))
+            if fold_eq(&held.branch, name) =>
+        {
+            Err(archive).forward::<CreateError>("archiving the branch to replace")
+        }
+        (created, _) => created.forward::<CreateError>("retrying branch creation after delete"),
+    }
 }
 
 /// The live scope `scope` names, by ID or by name, as the remote answers it
