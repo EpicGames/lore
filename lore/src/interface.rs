@@ -4712,6 +4712,14 @@ pub type LoreLockFileReleaseArgs = crate::lock::LoreLockFileReleaseArgs;
 
 /// Release file locks previously acquired by this client.
 ///
+/// A file named in `paths` is treated the same whether or not the instance's view holds it. Unless
+/// the release is forced, a path that an ignore rule names and the instance's revision doesn't hold
+/// is left out and reported through `LORE_EVENT_FILTER_EXCLUDE`, and the other paths are processed
+/// as if it weren't named. A call that leaves out every path succeeds and sends no release event.
+/// Where the server doesn't serve causal locks, the staged tree decides in place of the revision: an
+/// ignored file staged and not committed isn't left out, and the old path of an ignored file staged
+/// or marked as moved is.
+///
 /// Where the server serves causal locks, each path is followed through its links to the repository
 /// that owns its file, and released there. A forced release with paths releases their locks whoever
 /// holds them, one with `holder` and no paths every lock that user holds in the repository, and a
@@ -4722,8 +4730,8 @@ pub type LoreLockFileReleaseArgs = crate::lock::LoreLockFileReleaseArgs;
 /// which needs a repository `Owner` or `Admin`. Against a server without authentication, which
 /// records every caller as one user, a forced release without `holder` releases every lock through
 /// `Release`. A path that names a directory fails the call with
-/// `LORE_ERROR_CODE_INVALID_PATH`, and one the instance's revision doesn't hold, or one behind a
-/// link that doesn't follow the branch, with `LORE_ERROR_CODE_FILE_NOT_FOUND`. Where the server
+/// `LORE_ERROR_CODE_INVALID_PATH`, and any other the instance's revision doesn't hold, or one behind
+/// a link that doesn't follow the branch, with `LORE_ERROR_CODE_FILE_NOT_FOUND`. Where the server
 /// doesn't serve causal locks, `holder` fails the call with `LORE_ERROR_CODE_INVALID_ARGUMENTS`.
 ///
 /// A call that fails because the server answers that its lock store is unavailable completes with
@@ -4751,6 +4759,7 @@ pub type LoreLockFileReleaseArgs = crate::lock::LoreLockFileReleaseArgs;
 /// |-----|-----------|-------------|
 /// | `LORE_EVENT_LOCK_FILE_RELEASE_BEGIN` | `lore_lock_file_release_begin_event_data_t` | Starts a group of `count` release entries. If at least one unlock request succeeds and none returns a released path, `count` is `0` and `not_found` is `1` |
 /// | `LORE_EVENT_LOCK_FILE_RELEASE` | `lore_lock_file_release_event_data_t` | Reports a released path, or a planned release in a dry run |
+/// | `LORE_EVENT_FILTER_EXCLUDE` | `lore_filter_exclude_event_data_t` | Emitted for each path left out, as an ignore rule names it and the instance's revision doesn't hold it |
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_lock_file_release(
     globals: &LoreGlobalArgs,
@@ -4784,6 +4793,7 @@ pub extern "C" fn lore_lock_file_release(
 /// |-----|-----------|-------------|
 /// | `LORE_EVENT_LOCK_FILE_RELEASE_BEGIN` | `lore_lock_file_release_begin_event_data_t` | Starts a group of `count` release entries. If at least one unlock request succeeds and none returns a released path, `count` is `0` and `not_found` is `1` |
 /// | `LORE_EVENT_LOCK_FILE_RELEASE` | `lore_lock_file_release_event_data_t` | Reports a released path, or a planned release in a dry run |
+/// | `LORE_EVENT_FILTER_EXCLUDE` | `lore_filter_exclude_event_data_t` | Emitted for each path left out, as an ignore rule names it and the instance's revision doesn't hold it |
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_lock_file_release_async(
     globals: &LoreGlobalArgs,

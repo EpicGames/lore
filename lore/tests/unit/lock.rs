@@ -26,6 +26,8 @@ use tonic::Status;
 
 use crate::call::test_support::recording_callback;
 
+mod release_view;
+
 /// The authentication address of the remote of a test that runs against an authenticating server.
 const AUTH_URL: &str = "ucs-auth://auth.invalid";
 
@@ -587,8 +589,13 @@ async fn a_denied_file_is_reported_not_acquired_with_its_reason() {
 
 /// The paths of [`PATHS`] in the instance at `root`, as a call names them.
 fn named_paths(root: &std::path::Path) -> LoreArray<LoreString> {
+    paths_in(root, &PATHS)
+}
+
+/// `paths` in the instance at `root`, as a call names them.
+fn paths_in(root: &std::path::Path, paths: &[&str]) -> LoreArray<LoreString> {
     LoreArray::from(
-        PATHS
+        paths
             .iter()
             .map(|path| LoreString::from(root.join(path).to_string_lossy().as_ref()))
             .collect::<Vec<_>>()
@@ -645,34 +652,53 @@ async fn force_release_with(
     args: lore::lock::LoreLockFileReleaseArgs,
     dry_run: bool,
 ) -> (i32, Vec<u64>, Vec<String>) {
+    let globals = LoreGlobalArgs {
+        force: 1,
+        dry_run: u8::from(dry_run),
+        ..online(root)
+    };
+    let mut release = file_release(globals, args).await;
+    release.released.sort();
+    let totals = release.reports.iter().map(|(count, _)| *count).collect();
+    (release.status, totals, release.released)
+}
+
+/// What a release delivered: its status, its reports, and the paths it reports, in order.
+#[derive(Debug, PartialEq)]
+struct Release {
+    status: i32,
+    /// The count of each release report, and whether it says that no lock was found.
+    reports: Vec<(u64, u8)>,
+    released: Vec<String>,
+    /// The paths a filter left out, each with the filter's reason.
+    left_out: Vec<(String, u8)>,
+}
+
+/// Releases locks as `globals` and `args` say.
+async fn file_release(
+    globals: LoreGlobalArgs,
+    args: lore::lock::LoreLockFileReleaseArgs,
+) -> Release {
     let (events, callback) = recording_callback();
-    let status = lore::lock::file_release(
-        LoreGlobalArgs {
-            force: 1,
-            dry_run: u8::from(dry_run),
-            ..online(root)
-        },
-        args,
-        callback,
-    )
-    .await;
-    let events = events.lock().expect("the events").clone();
-    let totals = events
-        .iter()
-        .filter_map(|event| match event {
-            LoreEvent::LockFileReleaseBegin(data) => Some(data.count),
-            _ => None,
-        })
-        .collect();
-    let mut released: Vec<String> = events
-        .iter()
-        .filter_map(|event| match event {
-            LoreEvent::LockFileRelease(data) => Some(data.path.to_string()),
-            _ => None,
-        })
-        .collect();
-    released.sort();
-    (status, totals, released)
+    let mut release = Release {
+        status: lore::lock::file_release(globals, args, callback).await,
+        reports: Vec::new(),
+        released: Vec::new(),
+        left_out: Vec::new(),
+    };
+    for event in events.lock().expect("the events").iter() {
+        match event {
+            LoreEvent::LockFileReleaseBegin(data) => {
+                release.reports.push((data.count, data.not_found));
+            }
+            LoreEvent::LockFileRelease(data) => release.released.push(data.path.to_string()),
+            LoreEvent::FilterExclude(data) => {
+                release.left_out.push((data.path.to_string(), data.reason));
+            }
+            _ => {}
+        }
+    }
+    release
 }
 
 /// A forced release through the causal lock service reads every message the server answers,
@@ -1534,36 +1560,16 @@ async fn a_release_reports_only_the_locks_it_released() {
         bytes::Bytes::from_static(&[7; 16]),
     );
     let release = |root: std::path::PathBuf| async move {
-        let (events, callback) = recording_callback();
-        let status = lore::lock::file_release(
-            online(&root),
-            lore::lock::LoreLockFileReleaseArgs {
-                paths: named_paths(&root),
-                branch: LoreString::default(),
-                owner: LoreString::default(),
-                owner_id: LoreString::default(),
-                holder: LoreString::default(),
-            },
-            callback,
-        )
-        .await;
-        assert_eq!(status, 0);
-        let events = events.lock().expect("the events").clone();
-        let begins: Vec<(u64, u8)> = events
-            .iter()
-            .filter_map(|event| match event {
-                LoreEvent::LockFileReleaseBegin(data) => Some((data.count, data.not_found)),
-                _ => None,
-            })
-            .collect();
-        let released: Vec<String> = events
-            .iter()
-            .filter_map(|event| match event {
-                LoreEvent::LockFileRelease(data) => Some(data.path.to_string()),
-                _ => None,
-            })
-            .collect();
-        (begins, released)
+        let args = lore::lock::LoreLockFileReleaseArgs {
+            paths: named_paths(&root),
+            branch: LoreString::default(),
+            owner: LoreString::default(),
+            owner_id: LoreString::default(),
+            holder: LoreString::default(),
+        };
+        let release = file_release(online(&root), args).await;
+        assert_eq!(release.status, 0);
+        (release.reports, release.released)
     };
 
     let (begins, released) = release(root.path().to_path_buf()).await;

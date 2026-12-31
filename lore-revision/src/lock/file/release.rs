@@ -23,6 +23,7 @@ use crate::lock::util::fold_batch_results;
 use crate::lock::util::lock_batch_size;
 use crate::lock::util::lock_path_node;
 use crate::lock::util::lock_tree;
+use crate::lock::util::release_path_filters;
 use crate::lore::RepositoryId;
 use crate::lore::execution_context;
 use crate::lore_debug;
@@ -118,6 +119,11 @@ pub struct LoreLockFileReleaseEventData {
 /// Releases the locks on `options.paths` that `options.branch`, the branch the instance is on
 /// where empty, holds, through the lock service the remote serves ([`lock_surface`]).
 ///
+/// The instance's view has no say in which of the paths it releases ([`release_path_filters`]).
+/// Without `--force`, it leaves out a path the ignore rules name that the instance's tree doesn't
+/// track, emitting a `LoreEvent::FilterExclude`, and fails for any other path the tree doesn't hold.
+/// Where it leaves every path out, it asks the server nothing and reports no release.
+///
 /// Through the causal lock service, each path is resolved through its links to the repository that
 /// owns its file, and released there ([`causal_client::release`]). With `--force`, the paths' locks
 /// are released whoever holds them ([`causal_client::force_release`]), and with `options.holder`
@@ -199,7 +205,8 @@ async fn release_causal(
     }
     let paths = causal_client::relative_paths(&repository, options.paths.as_slice())
         .forward::<ReleaseError>("Invalid path")?;
-    let routes = route::route(&repository, &tree, branch, &paths, force)
+    let filters = release_path_filters(force);
+    let routes = route::route(&repository, &tree, branch, &paths, filters)
         .await
         .forward::<ReleaseError>("resolving the files to release")?;
     if let Some((path, _)) = routes.no_entry.first() {
@@ -207,6 +214,10 @@ async fn release_causal(
             resource: path.clone(),
         }
         .into());
+    }
+    if routes.repositories.is_empty() {
+        lore_debug!("No paths to release lock on");
+        return Ok(());
     }
     if execution_context().globals().dry_run() {
         let paths: Vec<String> = routes
@@ -451,13 +462,10 @@ async fn release_original(
 
     let mut resources = HashSet::<lock::LockResource>::with_capacity(options.paths.len());
     let force = execution_context().globals().force();
+    let filters = release_path_filters(force);
     if !options.paths.is_empty() {
-        // When --force flag IS enabled we attempt to release a lock on all paths passed
-        // When --force flag ISN'T enabled we attempt to release a lock considering the following
-        // a)   If the path is excluded by the filter, discard it from operation
-        //      This happens when file was excluded by --view or .urcignore
-        // b)   Otherwise we verify the path is a valid node in the repository
-        // REMARK: since locks are treated as an atomic operation if anything here fails we abort
+        // Every path is checked before any lock is released, so that a path that fails the check
+        // releases none.
 
         lore_debug!("Inspecting {} path(s)", options.paths.len());
         for path in options.paths.as_slice().iter() {
@@ -467,7 +475,7 @@ async fn release_original(
             )
             .forward_with::<ReleaseError, _>(|| format!("Invalid path: {}", path.as_str()))?;
             if !force {
-                let Some(node) = lock_path_node(&repository, &state, &relative_path, false)
+                let Some(node) = lock_path_node(&repository, &state, &relative_path, filters)
                     .await
                     .forward::<ReleaseError>("checking a lock path against the filter")?
                 else {
@@ -475,7 +483,14 @@ async fn release_original(
                     continue;
                 };
 
-                if node.is_err() || relative_path.is_empty() {
+                let missing = match node {
+                    Ok(_) => false,
+                    Err(err) if err.is_node_not_found() => true,
+                    Err(err) => {
+                        return Err(err.forward::<ReleaseError>("reading a lock path's node"));
+                    }
+                };
+                if missing || relative_path.is_empty() {
                     lore_error!(
                         "Path not found in repository. Use --force if file was deleted while being locked."
                     );

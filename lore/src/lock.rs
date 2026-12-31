@@ -266,6 +266,7 @@ pub struct LoreLockFileReleaseArgs {
 /// |-------|-------------|
 /// | [`LoreEvent::LockFileReleaseBegin`](crate::interface::LoreEvent::LockFileReleaseBegin) | Emitted before each group of lock-release results |
 /// | [`LoreEvent::LockFileRelease`](crate::interface::LoreEvent::LockFileRelease) | Emitted for each file related to the lock-released report |
+/// | [`LoreEvent::FilterExclude`](crate::interface::LoreEvent::FilterExclude) | Emitted for each path left out, as an ignore rule names it and the instance's revision doesn't hold it |
 pub fn file_release(
     globals: LoreGlobalArgs,
     args: LoreLockFileReleaseArgs,

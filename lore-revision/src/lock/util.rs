@@ -4,7 +4,9 @@ use std::sync::Arc;
 
 use lore_error_set::prelude::*;
 
+use crate::filter::Filter;
 use crate::filter::FilterMode;
+use crate::filter::FilterReason;
 use crate::hash;
 use crate::lock;
 use crate::lock::LockStore;
@@ -58,45 +60,74 @@ pub async fn lock_tree(
     ))
 }
 
-/// The node `tree` holds at `path`, which a lock command names, or `None` where the filter leaves
-/// the path out, emitting a `LoreEvent::FilterExclude` there. Unless `force` puts the command past
-/// the filter, the path is asked about as the kind the tree holds there, and is past the ignore slot
-/// where the tree tracks it ([`State::tracks`]).
+/// The filters an acquisition, a status or a query of a lock asks about a path it names: the view
+/// and the ignore rules, or none where `force` puts the command past them.
+pub fn lock_path_filters(force: bool) -> FilterMode {
+    if force {
+        FilterMode::empty()
+    } else {
+        FilterMode::Full
+    }
+}
+
+/// The filters a release of a lock asks about a path it names: the ignore rules, or none where
+/// `force` puts it past them. It doesn't ask the view, since a branch holds a lock for a user,
+/// whatever the instance materializes.
+pub fn release_path_filters(force: bool) -> FilterMode {
+    lock_path_filters(force).difference(FilterMode::View)
+}
+
+/// The node `tree` holds at `path`, which a lock command names, or `None` where one of `filters`
+/// leaves the path out, emitting a `LoreEvent::FilterExclude` there. The path is asked about as the
+/// kind the tree holds there, and is past the ignore slot where the tree tracks it
+/// ([`State::tracks`]). [`lock_path_filtered`] says what the ignore rules alone answer for a path the
+/// tree doesn't hold.
 pub async fn lock_path_node(
     repository: &Arc<RepositoryContext>,
     tree: &Arc<State>,
     path: &RelativePath,
-    force: bool,
+    filters: FilterMode,
 ) -> Result<Option<Result<Node, StateError>>, StateError> {
     let node = tree.find_node(repository.clone(), path.as_str()).await;
-    if force {
-        return Ok(Some(node));
-    }
-    lock_path_filtered(repository, tree, path, node).await
+    lock_path_filtered(repository, tree, path, node, filters).await
 }
 
 /// `node`, which `tree` holds at `path`, through its links where `path` crosses one, or `None`
-/// where the filter leaves `path` out, as [`lock_path_node`] decides it without `force` for a
-/// caller that has found the node already.
+/// where one of `filters` leaves `path` out, as [`lock_path_node`] decides it, for a caller that has
+/// found the node already.
 ///
-/// The tree is read again only where the filter would leave the path out, a cold path, which is
-/// boxed.
+/// Where `filters` is the ignore rules alone, a path the tree doesn't hold is left out where they
+/// ignore a directory or a file there, whatever they include below it, and a node whose read failed
+/// is answered as it is.
+///
+/// The tree is read again only where a filter would leave out a path the tree holds, a cold path,
+/// which is boxed.
 pub async fn lock_path_filtered(
     repository: &Arc<RepositoryContext>,
     tree: &Arc<State>,
     path: &RelativePath,
     node: Result<Node, StateError>,
+    filters: FilterMode,
 ) -> Result<Option<Result<Node, StateError>>, StateError> {
     let filter = &repository.filter;
     let is_directory = Node::asked_as_directory(node.as_ref().ok());
-    if !filter.excludes_tree(path, is_directory, FilterMode::Full) {
+    if let Err(err) = &node
+        && filters == FilterMode::Ignore
+    {
+        let ignored = err.is_node_not_found()
+            && (filter.excludes(path, true, filters) || filter.excludes(path, false, filters));
+        let left_out = Filter::emit(path, ignored.then_some(FilterReason::Ignore));
+        return Ok((!left_out).then_some(node));
+    }
+    if !filter.excludes_tree(path, is_directory, filters) {
         return Ok(Some(node));
     }
     let tracked = node.is_ok()
         && Box::pin(tree.relative_path_tracked_as(repository.clone(), ROOT_NODE, path.as_str()))
             .await?
             .is_some();
-    if filter.emit_excludes(path, is_directory, FilterMode::TRACKED.at(tracked)) {
+    let filters = filters.union(FilterMode::KeepTracked).at(tracked);
+    if filter.emit_excludes(path, is_directory, filters) {
         return Ok(None);
     }
     Ok(Some(node))

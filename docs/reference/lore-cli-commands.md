@@ -2968,6 +2968,8 @@ Against a server that serves causal locks, a query without --path asks only the 
 
 Release lock on file(s)
 
+You can name a file whether or not your view holds it. A path that is ignored and not in your revision is left out and named, unless you give --force. Against a server that doesn't serve causal locks, what you've staged decides in place of your revision.
+
 With --force, release the locks on the paths, or with no paths every lock the branch holds, whoever holds them. Against a server that serves causal locks, releasing the caller's own locks needs only that the caller holds them; releasing another user's needs a repository Owner or Admin. On a server without authentication, which records every caller as one user, every lock counts as the caller's own. With paths, it reads each file's lock first, and a lock of the caller's that changes hands before its release stays held, left out of "Lock released on files:" and of the count of locks released. With no paths, a listed lock that moves to another branch, or to a user other than the one --owner names, before its release stays held and is left out likewise. With no paths, or with --holder, it releases only the current repository's locks, not those in repositories it links
 
 **Usage:** `lore lock release [OPTIONS] [paths]...`

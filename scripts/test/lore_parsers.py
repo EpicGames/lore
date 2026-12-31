@@ -113,6 +113,7 @@ class LockAcquire:
 @dataclass
 class LockRelease:
     released: list[str] = dc_field(default_factory=list)
+    left_out: list[str] = dc_field(default_factory=list)
 
 
 @dataclass
@@ -491,14 +492,18 @@ RELEASED_TOTAL = re.compile(r"Released \d+ lock\(s\)")
 
 
 def parse_lock_release(output: str):
-    if "Lock does not exist" in output:
-        return LockRelease()
     lines = _without_warnings(output)
     results = LockRelease()
+    listed = results.released
     for line in lines:
-        if "Lock released on" in line or RELEASED_TOTAL.fullmatch(line.strip()):
+        if "Lock not released, as the file is ignored" in line:
+            listed = results.left_out
+        elif "Lock released on" in line:
+            listed = results.released
+        elif "Lock does not exist" in line or RELEASED_TOTAL.fullmatch(line.strip()):
             continue
-        results.released.append(line.strip())
+        else:
+            listed.append(line.strip())
     return results
 
 

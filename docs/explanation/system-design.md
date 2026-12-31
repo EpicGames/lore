@@ -1342,7 +1342,8 @@ The rule is simple: operations on *committed state* consult the view only; opera
   perfectly legitimate committed paths. Resetting to a revision is one of them, so the ignore
   file has no say in what a reset restores or removes.
 - Operations on the working directory or staging area - staging, status, locking - filter through
-  both. The view limits what the operation sees on disk; the ignore file then further excludes
+  both, except that releasing a lock does not consult the view. The view limits what the operation
+  sees on disk; the ignore file then further excludes
   things the user has declared shouldn't be staged. The ignore file is asked only about paths the
   tree does not hold yet: a path already staged or committed keeps flowing through staging, status
   and locking like any other. A change staged outside the view, for example by a merge, is still
@@ -1351,6 +1352,10 @@ The rule is simple: operations on *committed state* consult the view only; opera
 This split is what keeps `.loreignore` from breaking earlier history: a newly-added ignore
 rule does not retroactively excise committed files, because committed-state operations consult
 the view only.
+
+A release does not consult the view because the remote keeps a lock for a branch and a user, not for
+an instance. The view may have changed since the lock was taken, or another instance may have taken it,
+and the lock blocks others either way.
 
 #### 12.5 Lazy fetch
 

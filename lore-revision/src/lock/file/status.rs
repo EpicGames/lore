@@ -22,6 +22,7 @@ use crate::lock::causal_client::route;
 use crate::lock::util::assemble_resource_for_path;
 use crate::lock::util::fold_batch_results;
 use crate::lock::util::lock_batch_size;
+use crate::lock::util::lock_path_filters;
 use crate::lock::util::lock_path_node;
 use crate::lock::util::lock_tree;
 use crate::lore_debug;
@@ -154,7 +155,7 @@ async fn status_causal(
     let paths = causal_client::relative_paths(&repository, options.paths.as_slice())
         .forward::<StatusError>("Invalid path")?;
     let force = execution_context().globals().force();
-    let routes = route::route(&repository, &tree, branch, &paths, force)
+    let routes = route::route(&repository, &tree, branch, &paths, lock_path_filters(force))
         .await
         .forward::<StatusError>("resolving the files to report")?;
     causal_client::status(&remote, &routes)
@@ -184,13 +185,13 @@ async fn status_original(
     let mut resources = HashSet::<lock::LockResource>::with_capacity(options.paths.len());
 
     lore_debug!("Inspecting {} path(s)", options.paths.len());
-    let force = execution_context().globals().force();
+    let filters = lock_path_filters(execution_context().globals().force());
     for path in options.paths.as_slice().iter() {
         let relative_path =
             RelativePath::new_from_user_path(repository.require_path()?, path.as_str())
                 .forward_with::<StatusError, _>(|| format!("Invalid path: {}", path.as_str()))?;
 
-        let Some(node) = lock_path_node(&repository, &state, &relative_path, force)
+        let Some(node) = lock_path_node(&repository, &state, &relative_path, filters)
             .await
             .forward::<StatusError>("checking a lock path against the filter")?
         else {

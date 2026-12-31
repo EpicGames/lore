@@ -49,6 +49,10 @@ pub enum LockFileCommands {
 
     /// Release lock on file(s)
     ///
+    /// You can name a file whether or not your view holds it. A path that is ignored and not in your
+    /// revision is left out and named, unless you give --force. Against a server that doesn't serve
+    /// causal locks, what you've staged decides in place of your revision.
+    ///
     /// With --force, release the locks on the paths, or with no paths every lock the branch holds,
     /// whoever holds them. Against a server that serves causal locks, releasing the caller's own
     /// locks needs only that the caller holds them; releasing another user's needs a repository
@@ -365,14 +369,20 @@ fn handle_lock_release(globals: LoreGlobalArgs, args: &FileLockReleaseArgs) -> u
 
     let released_events = released.clone();
     let release_globals = globals.clone();
+    let first_left_out = std::sync::Once::new();
     let callback = output_formatter().unwrap_or(Some(
         (Box::new(move |event: &LoreEvent| match event {
             LoreEvent::LockFileReleaseBegin(data) => {
                 released_events.store(data.count, std::sync::atomic::Ordering::Relaxed);
                 let globals = &release_globals;
                 if data.not_found != 0 {
+                    let files = if first_left_out.is_completed() {
+                        "the other requested files"
+                    } else {
+                        "requested files"
+                    };
                     println!(
-                        "{}Lock does not exist for requested files{}",
+                        "{}Lock does not exist for {files}{}",
                         LogStyles::WARNING,
                         anstyle::Reset
                     );
@@ -386,6 +396,16 @@ fn handle_lock_release(globals: LoreGlobalArgs, args: &FileLockReleaseArgs) -> u
                 }
             }
             LoreEvent::LockFileRelease(data) => {
+                println!("{}", display_path(data.path.as_str()));
+            }
+            LoreEvent::FilterExclude(data) => {
+                first_left_out.call_once(|| {
+                    println!(
+                        "{}Lock not released, as the file is ignored, on files:{}",
+                        LogStyles::WARNING,
+                        anstyle::Reset
+                    );
+                });
                 println!("{}", display_path(data.path.as_str()));
             }
             _ => {}

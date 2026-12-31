@@ -8,11 +8,13 @@ use serde::Serialize;
 use crate::auth;
 use crate::branch;
 use crate::errors::*;
+use crate::filter::FilterMode;
 use crate::interface::LoreString;
 use crate::lock::causal_client;
 use crate::lock::causal_client::LockSurface;
 use crate::lock::causal_client::lock_surface;
 use crate::lock::causal_client::route;
+use crate::lock::util::lock_path_filters;
 use crate::lock::util::lock_path_node;
 use crate::lock::util::lock_tree;
 use crate::lore::BranchId;
@@ -134,7 +136,7 @@ pub async fn query(
             let (state, current_branch) = lock_tree(&repository)
                 .await
                 .forward_any::<QueryError>("Failed to deserialize state")?;
-            if lock_path_node(&repository, &state, &relative_path, false)
+            if lock_path_node(&repository, &state, &relative_path, FilterMode::Full)
                 .await
                 .forward_any::<QueryError>("checking a lock path against the filter")?
                 .is_none()
@@ -264,7 +266,7 @@ async fn query_path(
         tree,
         branch.unwrap_or(current_branch),
         std::slice::from_ref(&path),
-        force,
+        lock_path_filters(force),
     )
     .await
     .forward_any::<QueryError>("resolving the file to query")?;

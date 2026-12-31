@@ -9,6 +9,7 @@ use lore_error_set::prelude::*;
 
 use crate::branch;
 use crate::errors::*;
+use crate::filter::FilterMode;
 use crate::link::resolve_link_chain;
 use crate::lock::util::lock_path_filtered;
 use crate::lore::BranchId;
@@ -122,7 +123,7 @@ struct Mount {
 /// Routes `paths`, which name files of `repository` through `tree`, a committed revision of it on
 /// `branch`, to the repositories that own the files: each path's links are followed down to the
 /// innermost repository, whose committed revision its node is read in, and the path routed there
-/// as [`route_path`] describes. A path the filter leaves out has no route.
+/// as [`route_path`] describes. A path one of `filters` leaves out has no route.
 ///
 /// Each link on the way to a repository is resolved for the first path that crosses it, and its
 /// mount recorded: a later path starts at the deepest mount recorded that it is below. Each path
@@ -142,7 +143,7 @@ pub async fn route(
     tree: &Arc<State>,
     branch: BranchId,
     paths: &[RelativePath],
-    force: bool,
+    filters: FilterMode,
 ) -> Result<Routes, RouteError> {
     let mut mounts = vec![Mount {
         path: RelativePath::new(),
@@ -162,7 +163,7 @@ pub async fn route(
         let mount = deepest_mount(&index, path);
         let (owner, node) = resolve_below(&mut mounts, &mut index, mount, path).await?;
         let owner = &mounts[owner];
-        match route_path(repository, tree, owner, node, path, force).await? {
+        match route_path(repository, tree, owner, node, path, filters).await? {
             PathRoute::Entry(entry) => {
                 let at = owning_repository(&mut routes, &mounts, owner)?;
                 routes.repositories[at].entries.push(entry);
@@ -286,16 +287,16 @@ enum PathRoute {
     Entry(LockEntry),
     /// The path has no entry, for the reason given.
     NoEntry(NoEntry),
-    /// The filter leaves the path out.
+    /// A filter leaves the path out.
     Excluded,
 }
 
 /// Routes `path`, whose links resolve to `owner` and, where its names resolve, `node` there.
 ///
-/// Unless `force`, the path's node is read first and the path checked against the filter, which
+/// Where `filters` names any, the path's node is read first and the path checked against them, which
 /// needs the read. A path behind a link that doesn't follow its parent's branches is then a
-/// [`NoEntry::Unfollowed`], as the link alone decides it, and under `force` it costs no read.
-/// Otherwise the node is read where the filter didn't read it: a node the revision doesn't have is
+/// [`NoEntry::Unfollowed`], as the link alone decides it, and with no filter it costs no read.
+/// Otherwise the node is read where the check didn't read it: a node the revision doesn't have is
 /// a [`NoEntry::NotInRevision`], any other read failure fails the routing, and a node other than a
 /// file fails as [`InvalidPath`].
 async fn route_path(
@@ -304,12 +305,13 @@ async fn route_path(
     owner: &Mount,
     node: Option<NodeID>,
     path: &RelativePath,
-    force: bool,
+    filters: FilterMode,
 ) -> Result<PathRoute, RouteError> {
-    let filtered = if force {
+    let filtered = if filters.is_empty() {
         None
     } else {
-        let Some(found) = lock_path_filtered(repository, tree, path, read_node(owner, node).await)
+        let found = read_node(owner, node).await;
+        let Some(found) = lock_path_filtered(repository, tree, path, found, filters)
             .await
             .forward_any::<RouteError>("checking a lock path against the filter")?
         else {

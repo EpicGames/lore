@@ -1,6 +1,6 @@
 ---
-status: accepted
-date: 2026-11-13
+status: superseded by [ADR-00078](00078-lock-release-does-not-ask-view.md)
+date: 2026-12-30
 amended: 2026-11-11
 ---
 

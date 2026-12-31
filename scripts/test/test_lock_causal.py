@@ -3,15 +3,17 @@
 """`lore lock` against a server that serves causal locks, and a client of the original lock
 service beside it."""
 
+import glob
 import hashlib
 import logging
 import re
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 from error_types import LOCK_CONTENTION, LoreException
 from grpc_probe import call, repository_metadata
-from lore_parsers import parse_jsonl
+from lore_parsers import parse_jsonl, parse_lock_release
 from lore_server import (
     _kill_server_by_pid,
     allocate_free_port,
@@ -25,6 +27,7 @@ from protobuf_wire import (
     field_string,
     parse_fields,
 )
+from test_utils import view_file
 
 from lore import Lore
 
@@ -173,6 +176,73 @@ def test_a_forced_release_without_authentication_releases_the_callers_own_locks(
     assert held(repo, ["art/a.psd", "art/b.psd"]) == ["art/b.psd"]
     assert released_counts(repo.run(["lock", "release"], force=True)) == [1]
     assert held(repo, ["art/a.psd", "art/b.psd"]) == []
+
+
+@pytest.mark.own_vfs("links a repository, which a virtual clone does not hold")
+@pytest.mark.smoke
+@pytest.mark.parametrize("causal", [True, False], ids=["causal", "original"])
+def test_a_release_releases_locks_outside_the_view(
+    causal, causal_server, new_lore_repo, scratch_dir
+):
+    """Through either lock service, a release of held locks releases those on a file the view leaves
+    out, on one it keeps, and on one below a link it leaves out."""
+    remote = {"remote_url": causal_server.remote_url} if causal else {}
+    linked: Lore = new_lore_repo(**remote)
+    repo: Lore = new_lore_repo(**remote)
+    for each in (linked, repo):
+        each.repository_metadata_set(["unmergeable", "psd"])
+    linked.write_commit_push("Linked", {"c.psd": "c\n"})
+    repo.write_commit_push("Art", {"art/a.psd": "a\n", "kept/b.psd": "b\n"})
+    repo.link_add("lib", linked.get_id(), "/")
+    repo.commit("Link")
+    repo.push()
+    paths = ["art/a.psd", "kept/b.psd", "lib/c.psd"]
+    repo.lock_acquire(paths)
+    repo.sync(view=view_file(scratch_dir, "kept", ["/art/", "/lib/"]))
+    assert not repo.file_exists("art/a.psd") and not repo.file_exists("lib/c.psd")
+
+    def locked() -> list[str]:
+        output = repo.lock_status(paths, json=True, force=True)
+        return sorted(event["path"] for event in parse_jsonl(output, "lockFileStatus"))
+
+    assert locked() == paths
+    released = parse_jsonl(repo.lock_release(paths, json=True), "lockFileRelease")
+    assert sorted(event["path"] for event in released) == paths
+    assert locked() == []
+
+
+@pytest.mark.smoke
+@pytest.mark.parametrize("causal", [True, False], ids=["causal", "original"])
+def test_a_release_names_the_ignored_files_it_leaves_out(
+    causal, causal_repo, new_lore_repo
+):
+    """Through either lock service, a release names an ignored file the revision doesn't hold and
+    releases the held locks on the files named with it, here by a pattern that matches both as a
+    shell expands it. Where it leaves out every file, it names them and doesn't say that a lock
+    doesn't exist."""
+    if causal:
+        repo = causal_repo()
+    else:
+        repo: Lore = new_lore_repo()
+        repo.write_commit_push("Art", {"art/a.psd": "a\n", "art/b.psd": "b\n"})
+    repo.write_commit_push("Ignore", {".loreignore": "*.log\n"})
+    repo.write_files({"art/build.log": "built\n"})
+    repo.lock_acquire(["art/a.psd", "art/b.psd"])
+
+    matched = sorted(glob.glob("art/*", root_dir=repo.path))
+    assert [Path(path).name for path in matched] == ["a.psd", "b.psd", "build.log"]
+    release = repo.lock_release(matched)
+    assert release.released == ["art/a.psd", "art/b.psd"]
+    assert release.left_out == ["art/build.log"]
+
+    output = repo.run(["lock", "release", *matched])
+    again = parse_lock_release(output)
+    assert (again.released, again.left_out) == ([], ["art/build.log"])
+    assert "the other requested files" in output
+
+    output = repo.run(["lock", "release", "art/build.log"])
+    assert parse_lock_release(output).left_out == ["art/build.log"]
+    assert "does not exist" not in output
 
 
 @pytest.mark.smoke
