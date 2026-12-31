@@ -5150,7 +5150,7 @@ pub async fn branch_switch(
     let by_id = Context::from_str(&branch).is_ok();
     let branch = branch::resolve(repository.clone(), branch.as_str())
         .await
-        .forward::<RepositoryError>("Invalid branch")?;
+        .forward::<RepositoryError>("resolving branch")?;
 
     let branch_metadata = branch::metadata(repository.clone(), branch.id)
         .await
@@ -5713,8 +5713,10 @@ async fn layer_branch_switch(
                 }
                 Err(err) if err.is_branch_already_exists() => {
                     // Name conflict — check if name maps to the same ID
-                    if let Ok(existing_id) =
-                        branch::load_name_to_id(layer_repository.clone(), branch_name).await
+                    if let Some(existing_id) =
+                        branch::find_name_id(layer_repository.clone(), branch_name)
+                            .await
+                            .forward::<RepositoryError>("looking up the branch name in the layer")?
                     {
                         if existing_id != branch_id {
                             // Different ID, generate unique name with suffix and retry

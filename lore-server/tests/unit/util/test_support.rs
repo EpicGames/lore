@@ -66,6 +66,11 @@ pub const PUSH_ANY: lore_server::grpc::handlers::branch_push::PushAccess =
         push_protected: true,
     };
 
+/// The key of the mapping of the name [`create_test_branch`] gives its branch.
+pub fn test_branch_mapping_key() -> Hash {
+    lore_storage::hash::hash_function_arg(repository::SALT_LORE, branch::ID, "test-name")
+}
+
 /// Creates the default branch with one revision, and `branch`, named `test-name`, off that
 /// revision, and answers the revision.
 pub async fn create_test_branch(

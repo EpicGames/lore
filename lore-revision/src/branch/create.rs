@@ -77,8 +77,9 @@ pub enum CreateError {
 /// Creates the branch `branch` off the instance's current branch and makes it current. Where
 /// [`branch::create_at`] fails with [`BranchAlreadyExists`], so does the create, unless `force`
 /// replaces the branch. Its refusals and [`InvalidArguments`] are forwarded, and its other failures
-/// are reported as `Internal`; the create a forced replace retries forwards every failure. A
-/// restored branch is switched to, at the revision it left off at.
+/// are reported as `Internal`; the create a forced replace retries forwards every failure, and so
+/// does the lookup of the branch to replace, but for one that finds none, which fails with
+/// [`BranchAlreadyExists`]. A restored branch is switched to, at the revision it left off at.
 ///
 /// Where `scope` names a scope, by ID or by name, the remote looks it up
 /// ([`scope::remote::resolve`]) before anything is written, and the branch's local metadata records
@@ -228,20 +229,14 @@ pub async fn create(
                         Some(created)
                     }
                     Err(err) => {
-                        return Err(forward_refusal_or(
-                            err,
-                            "resolving branch for force-recreate",
-                            |err| {
-                                CreateError::BranchAlreadyExists(
-                                    BranchAlreadyExists {
-                                        branch: branch.clone(),
-                                    }
-                                    .chain_err_from(
-                                        err,
-                                        "failed to resolve branch for force-recreate",
-                                    ),
-                                )
-                            },
+                        if !err.is_branch_not_found() {
+                            return Err(err).forward("resolving branch for force-recreate");
+                        }
+                        return Err(CreateError::BranchAlreadyExists(
+                            BranchAlreadyExists {
+                                branch: branch.clone(),
+                            }
+                            .chain_err_from(err, "failed to resolve branch for force-recreate"),
                         ));
                     }
                 }

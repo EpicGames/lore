@@ -332,6 +332,71 @@ async fn a_store_failure_fails_the_create_as_internal() {
     .await;
 }
 
+/// A create with a live branch's id and another name, whose read of the mapping of the branch's own
+/// name is throttled, answers the retryable `RESOURCE_EXHAUSTED` and renames nothing.
+#[tokio::test]
+async fn a_throttled_read_of_the_old_name_renames_nothing() {
+    let repository = random::<RepositoryId>();
+    let branch_id = BranchId::from(uuid::Uuid::now_v7());
+    let (immutable_store, mutable_store, execution) =
+        test_store_create().await.expect("Failed to create stores");
+    let notification_sender = Arc::new(MockNotificationSender::new());
+    let instrument_provider = TestInstrumentProvider {};
+
+    Box::pin(LORE_CONTEXT.scope(execution.clone(), async move {
+        let repository_context = Arc::new(RepositoryContext::new_server_context(
+            immutable_store.clone(),
+            mutable_store.clone(),
+            repository,
+            allow_all_repositories(),
+        ));
+        crate::util::test_support::create_test_branch(repository_context.clone(), branch_id).await;
+        let mapping_key = crate::util::test_support::test_branch_mapping_key();
+        let mut request = Request::new(BranchCreateRequest {
+            branch: branch_id.into(),
+            name: "renamed".into(),
+            creator: "alice".into(),
+            created: 1,
+            category: "default".into(),
+            stack: vec![],
+            revision_deprecated: None,
+            parent_deprecated: None,
+        });
+        request.metadata_mut().insert_bin(
+            REPOSITORY_ID_KEY,
+            tonic::metadata::BinaryMetadataValue::from_bytes(repository.data()),
+        );
+
+        let err = handler(
+            request,
+            &crate::util::test_support::allow_all_authorizer(),
+            immutable_store.clone(),
+            FailingLoadStore::for_key(
+                mutable_store,
+                mapping_key,
+                StoreError::from(lore_base::error::SlowDown),
+            ),
+            notification_sender.clone(),
+            &Arc::new(HookDispatcher::empty()),
+            &instrument_provider,
+        )
+        .await
+        .expect_err("the read of the old name is throttled");
+
+        assert_eq!(err.code(), tonic::Code::ResourceExhausted, "got {err:?}");
+        for (name, held) in [("test-name", Some(branch_id)), ("renamed", None)] {
+            assert_eq!(
+                branch::load_name_to_id_local(repository_context.clone(), name)
+                    .await
+                    .ok(),
+                held,
+                "{name}"
+            );
+        }
+    }))
+    .await;
+}
+
 /// A cancelled create answers CANCELLED before it writes the branch or notifies of it.
 #[tokio::test]
 async fn a_cancelled_create_writes_no_branch() {

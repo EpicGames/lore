@@ -18,10 +18,12 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::OnceLock;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
 use lore_base::error::Cancelled;
+use lore_base::error::Disconnected;
 use lore_base::runtime::LORE_CONTEXT;
 use lore_base::types::BranchPoint;
 use lore_base::types::Hash;
@@ -46,17 +48,20 @@ use lore_revision::lore::BranchId;
 use lore_revision::lore::RepositoryId;
 use lore_revision::node::ROOT_NODE;
 use lore_revision::relay::EventDispatcher;
+use lore_revision::repository::BranchSwitchOptions;
 use lore_revision::repository::RepositoryContext;
 use lore_revision::revision::sync;
 use lore_revision::revision::sync::SyncError;
 use lore_revision::revision::sync::SyncOptions;
 use lore_revision::state::LayerMountInfo;
 use lore_revision::state::State;
+use lore_storage::KeyType;
 use lore_storage::StoreError;
 use lore_storage::test_util::HookedImmutableStore;
 use lore_storage::test_util::HookedStore;
 use lore_storage::test_util::ImmutableCall;
 use lore_storage::test_util::StoreCall;
+use lore_storage::test_util::answered;
 use lore_transport::Connection;
 use lore_transport::ProtocolError;
 use serde::Serialize;
@@ -66,6 +71,7 @@ use crate::commit::cancel_tests::Records;
 use crate::commit::cancel_tests::outcome;
 use crate::commit::cancel_tests::sweep;
 use crate::commit::cancel_tests::swept;
+use crate::dirty_move_fixture::record_branch_metadata;
 use crate::helper::*;
 use crate::refusal::BranchQueryAnswer;
 use crate::refusal::RefusingRevision;
@@ -2157,6 +2163,94 @@ async fn a_reset_puts_a_file_back_where_the_mount_below_is_absent() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_commit_of_the_layer_whose_branch_latest_read_fails_commits_nothing() {
     assert_a_failed_latest_read_stops_the_layer_commit(|layer, _| layer).await;
+}
+
+/// A branch switch that finds the branch's name taken in a layer, and whose lookup of that name's
+/// mapping there then fails, fails with the read's error. The create in the layer reads the mapping
+/// first, and the lookup second.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_switch_whose_lookup_of_a_name_taken_in_a_layer_fails_returns_that_error() {
+    const NAME: &str = "feature";
+    let (immutable_store, mutable_store, execution) =
+        test_store_create().await.expect("Failed to create stores");
+    let layer = Arc::new(OnceLock::new());
+    let watched = layer.clone();
+    let reads = Arc::new(AtomicUsize::new(0));
+    let counted = reads.clone();
+    let mutable_store: Arc<dyn lore_storage::MutableStore> = HookedStore::wrap(
+        mutable_store,
+        |_, _, _| Ok(()),
+        answered(move |_, partition, call, _, key_type| {
+            let fails = call == StoreCall::Load
+                && key_type == KeyType::BranchId
+                && watched.get() == Some(&partition)
+                && counted.fetch_add(1, Ordering::SeqCst) == 1;
+            async move {
+                if fails {
+                    return Err(StoreError::from(Disconnected));
+                }
+                Ok(())
+            }
+        }),
+    );
+
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let fixture = Fixture::create(immutable_store, mutable_store).await;
+        let source = fixture.source.repository.clone();
+        let instance = fixture.instance.repository.clone();
+        let target = BranchId::from([2; 16]);
+        record_branch_metadata(&fixture.source).await;
+        for (repository, token, id) in [
+            (
+                &source,
+                &fixture.source.write_token,
+                BranchId::from([1; 16]),
+            ),
+            (&instance, &fixture.instance.write_token, target),
+        ] {
+            let (revision, current) =
+                lore_revision::instance::load_current_anchor_boxed(repository)
+                    .await
+                    .expect("Failed to load current anchor");
+            branch::create(
+                repository.clone(),
+                token,
+                id,
+                NAME,
+                branch::default_category(),
+                "creator",
+                1,
+                vec![BranchPoint {
+                    branch: current,
+                    revision,
+                }],
+                false,
+                false,
+            )
+            .await
+            .expect("Failed to create the branch");
+        }
+        layer.set(source.id).expect("the layer is watched once");
+
+        let switched = Box::pin(lore_revision::repository::branch_switch(
+            instance,
+            &fixture.instance.write_token,
+            target.to_string(),
+            BranchSwitchOptions {
+                local: true,
+                ..Default::default()
+            },
+        ))
+        .await;
+
+        assert!(
+            switched.as_ref().is_err_and(|err| err.is_disconnected()),
+            "got {:?}",
+            switched.err()
+        );
+        assert_eq!(reads.load(Ordering::SeqCst), 2);
+    }))
+    .await;
 }
 
 /// A commit of the layer alone whose read of the latest its revision replaces, the layer

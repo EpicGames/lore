@@ -1177,16 +1177,7 @@ pub async fn reset_to_last_merged(
     let branch_name = branch.to_string();
     let branch = branch::resolve(repository.clone(), branch.as_str())
         .await
-        .map_err(|err| {
-            forward_refusal_or_cancel(err, "resolving branch for last-merged reset", |err| {
-                ResetError::BranchNotFound(
-                    BranchNotFound {
-                        branch: branch_name.clone(),
-                    }
-                    .chain_err_from(err, "branch for last-merged reset not found"),
-                )
-            })
-        })?;
+        .forward::<ResetError>("resolving branch for last-merged reset")?;
 
     let branch_current = current_branch;
     if branch.id == branch_current {

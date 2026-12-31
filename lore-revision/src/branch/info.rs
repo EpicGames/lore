@@ -121,7 +121,7 @@ pub(crate) async fn info(
 
     let branch_resolved = branch::resolve(repository.clone(), branch_name.as_str())
         .await
-        .map_matched_err("Nothing known about branch", |m| match m {
+        .map_matched_err("resolving branch info", |m| match m {
             branch::MatchedBranchError::BranchNotFound(_) => InfoError::from(NotFound),
             other => other.forward::<InfoError>("resolving branch info"),
         })?;

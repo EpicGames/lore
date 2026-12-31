@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 use std::sync::Arc;
 
+use lore_base::error::SlowDown;
 use lore_base::runtime::LORE_CONTEXT;
 use lore_proto::lore::revision::v1::BranchDeleteRequest;
 use lore_proto::lore::revision::v1::BranchDeleteResponse;
@@ -16,6 +17,7 @@ use lore_server::grpc::get_write_token;
 use lore_server::grpc::revision::v1::branch_delete::*;
 use lore_server::hooks::HookDispatcher;
 use lore_server::hooks::HookPoint;
+use lore_storage::StoreError;
 use lore_telemetry::InstrumentProvider;
 use lore_transport::grpc::REPOSITORY_ID_KEY;
 use mockall::predicate::eq;
@@ -24,6 +26,7 @@ use rand::random;
 use tonic::Request;
 
 use crate::notification::testing::MockNotificationSender;
+use crate::store::test_support::FailingLoadStore;
 use crate::store::test_support::test_store_create;
 use crate::util::hook_recorder::Seen;
 use crate::util::hook_recorder::post_recording_dispatcher;
@@ -32,6 +35,7 @@ use crate::util::test_support::create_test_branch;
 use crate::util::test_support::drop_at_gated_load;
 use crate::util::test_support::gate_metadata_loads;
 use crate::util::test_support::stop_restore_after_claim;
+use crate::util::test_support::test_branch_mapping_key;
 use crate::util::test_support::wait_for_message;
 
 #[derive(Clone)]
@@ -195,6 +199,64 @@ mod direct_handling {
                 .await
                 .expect("the archived branch keeps its metadata");
             assert!(metadata.get_string(branch::RESTORING).is_err());
+        }))
+        .await;
+    }
+
+    /// A delete whose read of the name's mapping fails answers the retryable `RESOURCE_EXHAUSTED`
+    /// where the store sheds the read and `INTERNAL` otherwise, not that it deleted the branch,
+    /// which stays live, and sends no notification.
+    #[tokio::test]
+    async fn a_failed_read_of_the_name_mapping_deletes_nothing() {
+        let repository = random::<RepositoryId>();
+        let branch_id = BranchId::from(uuid::Uuid::now_v7());
+        let (immutable_store, mutable_store, execution) =
+            test_store_create().await.expect("Failed to create stores");
+
+        // No expectation is set, so a notification fails the test.
+        let notification_sender = Arc::new(MockNotificationSender::new());
+        let instrument_provider = TestInstrumentProvider {};
+
+        Box::pin(LORE_CONTEXT.scope(execution.clone(), async move {
+            let repository_context = Arc::new(RepositoryContext::new_server_context(
+                immutable_store.clone(),
+                mutable_store.clone(),
+                repository,
+                allow_all_repositories(),
+            ));
+            create_test_branch(repository_context.clone(), branch_id).await;
+            let mapping_key = test_branch_mapping_key();
+
+            for (error, code) in [
+                (StoreError::from(SlowDown), tonic::Code::ResourceExhausted),
+                (
+                    StoreError::internal("injected mapping failure"),
+                    tonic::Code::Internal,
+                ),
+            ] {
+                let status = handler(
+                    make_request(repository, branch_id),
+                    &crate::util::test_support::allow_all_authorizer(),
+                    immutable_store.clone(),
+                    FailingLoadStore::for_key(mutable_store.clone(), mapping_key, error),
+                    notification_sender.clone(),
+                    None,
+                    &None, /* no forwarded requests */
+                    &Arc::new(HookDispatcher::empty()),
+                    &instrument_provider,
+                )
+                .await
+                .expect_err("a delete that can't read the name's mapping fails");
+
+                assert_eq!(status.code(), code, "{status:?}");
+            }
+            assert_eq!(
+                branch::load_name_to_id_local(repository_context, "test-name")
+                    .await
+                    .ok(),
+                Some(branch_id),
+                "the branch keeps its name"
+            );
         }))
         .await;
     }

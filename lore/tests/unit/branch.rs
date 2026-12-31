@@ -21,7 +21,13 @@ use lore_revision::interface::LoreGlobalArgs;
 use lore_revision::relay::EventDispatcher;
 use lore_revision::repository::RemoteState;
 use lore_revision::repository::RepositoryContext;
+use lore_revision::state::allow_all_repositories;
 use lore_revision::test_util::context_with_state;
+use lore_storage::KeyType;
+use lore_storage::StoreError;
+use lore_storage::test_util::HookedStore;
+use lore_storage::test_util::StoreCall;
+use lore_transport::Connection;
 use lore_transport::ProtocolError;
 
 use crate::call::test_support::recording_callback;
@@ -179,6 +185,74 @@ async fn metadata_set_fails_with_a_refused_branch_lookup() {
         }
     }
     assert!(differing.is_empty(), "{differing:#?}");
+}
+
+/// `lore branch metadata set --branch` fails as internal where the remote's query for the branch
+/// fails, not as an invalid branch argument.
+#[tokio::test]
+async fn metadata_set_fails_with_a_failed_query_of_the_branch() {
+    let set = under_globals(LoreGlobalArgs::default(), async {
+        let connection = Connection::detached_revision(
+            Vec::new(),
+            Ok(()),
+            Default::default(),
+            NamingRevision::new(QueryAnswer::SlowDown),
+        );
+        let repository = context_with_state(RemoteState::Connected(connection)).await;
+        metadata_set_impl(
+            repository,
+            LoreBranchMetadataSetArgs {
+                branch: LoreString::from("feature"),
+                ..Default::default()
+            },
+        )
+        .await
+    })
+    .await;
+
+    assert!(
+        set.as_ref().is_err_and(|err| err.is_internal()),
+        "got {set:?}"
+    );
+}
+
+/// `lore branch metadata set --branch` fails with the store's error where the local store fails to
+/// read the branch's name, not as an invalid branch argument.
+#[tokio::test]
+async fn metadata_set_fails_with_a_failed_read_of_the_branch_name() {
+    let set = under_globals(LoreGlobalArgs::default(), async {
+        let (immutable, mutable) = lore_revision::repository::create_client_memory_stores()
+            .await
+            .expect("in-memory stores should be creatable");
+        let failing = HookedStore::wrap(
+            mutable,
+            |call, _, key_type| match (call, key_type) {
+                (StoreCall::Load, KeyType::BranchId) => Err(StoreError::from(Disconnected)),
+                _ => Ok(()),
+            },
+            None,
+        );
+        let repository = Arc::new(RepositoryContext::new_null_context(
+            immutable,
+            failing,
+            allow_all_repositories(),
+        ));
+        metadata_set_impl(
+            repository,
+            LoreBranchMetadataSetArgs {
+                branch: LoreString::from("feature"),
+                ..Default::default()
+            },
+        )
+        .await
+    })
+    .await;
+
+    assert_eq!(
+        set.as_ref().err().map(FfiError::ffi_code),
+        Some(Disconnected.ffi_code()),
+        "got {set:?}"
+    );
 }
 
 /// What [`archive_over_remote`] observed of an archive of `feature`.

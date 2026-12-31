@@ -271,6 +271,39 @@ async fn a_stopped_restore_is_settled_by_the_next_restore_or_archive() {
     .await;
 }
 
+/// Of two archives that settle two stopped restores of one branch, the one that settles the restore
+/// that had claimed its name archives the branch, though the other, which settled the restore that
+/// hadn't, reads the metadata again before the name is released.
+#[tokio::test]
+async fn an_archive_leaves_a_claim_to_the_archive_that_settled_it() {
+    use BranchStep::*;
+    Box::pin(with_execution(async {
+        let repository = null_repository().await;
+        Start::Archived.prepare(&repository).await;
+        stop_at(&repository, create(RACED, BEE), RestoreRecorded).await;
+        let mut unclaimed = Racer::new(archive(RACED));
+        advance_to(&mut unclaimed, &repository, PendingRestoreSettled).await;
+        stop_at(&repository, create(RACED, SEA), RestoreNameClaimed).await;
+        let mut claimed = Racer::new(archive(RACED));
+        advance_to(&mut claimed, &repository, PendingRestoreSettled).await;
+
+        let nothing_archived = finish(&mut unclaimed, &repository).await;
+        let archived = finish(&mut claimed, &repository).await;
+
+        assert!(
+            nothing_archived
+                .as_ref()
+                .is_err_and(|err| err.is_branch_not_found()),
+            "got {nothing_archived:?}"
+        );
+        assert!(archived.is_ok(), "got {archived:?}");
+        for name in [OLD, BEE, SEA] {
+            assert_eq!(mapped(&repository, name).await, None, "{name}");
+        }
+    }))
+    .await;
+}
+
 /// An archive that looked up a name a failed restore had claimed, which the restore then released,
 /// swaps the metadata, and a restore under the name, or under the name in another case, that reads
 /// the archived metadata claims it and finishes before the archive releases it: the archive leaves

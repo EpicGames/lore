@@ -75,6 +75,7 @@ use lore_revision::revision::history::require_remote_latest;
 use lore_revision::revision::restore::RestoreOptions;
 use lore_revision::stage::StageOptions;
 use lore_revision::state::State;
+use lore_storage::KeyType;
 use lore_storage::StoreError;
 use lore_storage::test_util::HookedStore;
 use lore_storage::test_util::StoreCall;
@@ -134,13 +135,15 @@ fn refusing_connection(repository: RepositoryId) -> Arc<Connection> {
 /// A protocol whose server advertises no authentication, and which refuses the caller the connect
 /// of every service but these, where set: the admin service, which it answers with `admin`, the
 /// repository service, which it answers with `repository`, and the revision service of the
-/// repository `served` names, which it answers with the service beside it. It records the
-/// repository of each revision service connect.
+/// repository `served` names, which it answers with the service beside it. It fails every other
+/// connect of the revision service with `revision_failure` in place of the refusal, where set. It
+/// records the repository of each revision service connect.
 #[derive(Default)]
 pub(crate) struct RefusingProtocol {
     admin: Option<Arc<dyn Admin>>,
     repository: Option<Arc<dyn Repository>>,
     served: Option<(RepositoryId, Arc<dyn Revision>)>,
+    revision_failure: Option<ProtocolError>,
     revision_connects: parking_lot::Mutex<Vec<RepositoryId>>,
 }
 
@@ -195,7 +198,7 @@ impl Protocol for RefusingProtocol {
         self.revision_connects.lock().push(repository);
         match &self.served {
             Some((served, revision)) if *served == repository => Ok(revision.clone()),
-            _ => Err(refusal()),
+            _ => Err(self.revision_failure.clone().unwrap_or_else(refusal)),
         }
     }
 
@@ -1820,6 +1823,146 @@ async fn a_revision_named_on_a_refused_branch_fails_the_command() {
         expect_refused(&mut differing, "file reset", reset.await);
 
         assert!(differing.is_empty(), "{differing:#?}");
+    }))
+    .await;
+}
+
+/// `repository`, rooted at `tempdir`, opened again without a remote over a mutable store whose loads
+/// of a branch name's mapping fail with `Disconnected` after the first `passes`.
+fn failing_name_reads(
+    repository: &RepositoryContext,
+    tempdir: &TempDir,
+    passes: usize,
+) -> Arc<RepositoryContext> {
+    let loads = AtomicUsize::new(0);
+    let failing = HookedStore::wrap(
+        repository
+            .try_mutable_store_arc()
+            .expect("a writable repository"),
+        move |call, _, key_type| {
+            if call == StoreCall::Load
+                && key_type == KeyType::BranchId
+                && loads.fetch_add(1, Ordering::SeqCst) >= passes
+            {
+                return Err(StoreError::from(Disconnected));
+            }
+            Ok(())
+        },
+        None,
+    );
+    Arc::new(
+        RepositoryContext::new(
+            default_repository_creation_args(repository.immutable_store(), failing)
+                .with_path(tempdir.path())
+                .with_id(repository.id)
+                .with_instance_id(repository.instance_id),
+        )
+        .with_write_token(token_of(repository)),
+    )
+}
+
+/// The error code of each command that resolves a branch by name, run on `repository`, whose working
+/// tree is `tempdir`, with `name`: a file history, a reset to the last merge and a branch reset.
+async fn codes_of_commands_naming(
+    repository: &Arc<RepositoryContext>,
+    tempdir: &TempDir,
+    name: &str,
+) -> [(&'static str, Option<i32>); 3] {
+    let token = token_of(repository);
+    let file = tempdir.path().join("seed.txt");
+    let listed = history::history(
+        repository.clone(),
+        file.to_string_lossy().to_string(),
+        HistoryOptions {
+            revision: None,
+            branch: Some(name.to_string()),
+            length: 1,
+            depth: 0,
+        },
+    )
+    .await;
+    let reset_to_merge = reset::reset_to_last_merged(
+        repository.clone(),
+        &token,
+        path_arguments(tempdir.path(), &["seed.txt"]),
+        LoreString::from(name),
+        ResetMergeSide::default(),
+        ResetOptions::default(),
+    )
+    .await;
+    let reset =
+        branch::reset::reset(repository.clone(), &token, name.to_string(), String::new()).await;
+    [
+        ("file history", listed.err().map(|err| err.ffi_code())),
+        (
+            "last-merged reset",
+            reset_to_merge.err().map(|err| err.ffi_code()),
+        ),
+        ("branch reset", reset.err().map(|err| err.ffi_code())),
+    ]
+}
+
+/// A command naming a branch whose name the local store fails to read fails with the read's error,
+/// not as if the branch didn't exist. The forced create reads the name first, finding it taken, and
+/// then looks its branch up.
+#[tokio::test]
+async fn a_failed_read_of_a_branch_name_fails_the_command() {
+    Box::pin(with_execution(async {
+        let (repository, tempdir) = committed_repository("", &[]).await;
+        create_feature_branch(repository.clone())
+            .await
+            .expect("creating the feature branch");
+        let failing = failing_name_reads(&repository, &tempdir, 0);
+        let taken = failing_name_reads(&repository, &tempdir, 1);
+
+        let codes = codes_of_commands_naming(&failing, &tempdir, "feature").await;
+        let created = create_branch_on_instance(&taken, "feature", None, "", true).await;
+
+        let expected = Some(Disconnected.ffi_code());
+        assert_eq!(codes.map(|(_, code)| code), [expected; 3], "{codes:?}");
+        assert_eq!(created.err().map(|err| err.ffi_code()), expected);
+    }))
+    .await;
+}
+
+/// A command naming a branch the local store doesn't map fails as internal where its query of the
+/// remote for the name fails, and with the connection's error where the revision service can't be
+/// reached: not as if the branch didn't exist, or for a forced create under the ID of another
+/// branch, as if it did.
+#[tokio::test]
+async fn a_failed_query_of_the_remote_for_a_branch_name_fails_the_command() {
+    Box::pin(with_execution(async {
+        let (repository, tempdir) = committed_repository("", &[]).await;
+        create_feature_branch(repository.clone())
+            .await
+            .expect("creating the feature branch");
+        let feature = branch::load_name_to_id_local(repository.clone(), "feature")
+            .await
+            .expect("the instance holds the feature branch");
+        let failed_query = Connection::detached_revision(
+            Vec::new(),
+            Ok(()),
+            repository.id,
+            Arc::new(RefusingRevision::answering(BranchQueryAnswer::Disconnected)),
+        );
+        let failed_service = Connection::detached_protocol(Arc::new(RefusingProtocol {
+            revision_failure: Some(ProtocolError::from(Disconnected)),
+            ..RefusingProtocol::default()
+        }));
+        for (connection, code) in [
+            (failed_query, Internal::FFI_CODE),
+            (failed_service, Disconnected.ffi_code()),
+        ] {
+            let failing = reopened(&repository, &tempdir, Ok(connection));
+
+            let codes = codes_of_commands_naming(&failing, &tempdir, "unmapped").await;
+            let created =
+                create_branch_on_instance(&failing, "unmapped", Some(feature), "", true).await;
+
+            let expected = Some(code);
+            assert_eq!(codes.map(|(_, code)| code), [expected; 3], "{codes:?}");
+            assert_eq!(created.err().map(|err| err.ffi_code()), expected);
+        }
     }))
     .await;
 }

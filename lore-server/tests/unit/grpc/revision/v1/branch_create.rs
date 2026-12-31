@@ -50,6 +50,7 @@ mod input_length_validation {
 
 use std::sync::Arc;
 
+use lore_base::error::SlowDown;
 use lore_base::runtime::LORE_CONTEXT;
 use lore_proto::lore::revision::v1::BranchCreateRequest;
 use lore_proto::lore::revision::v1::BranchCreateResponse;
@@ -512,6 +513,57 @@ mod direct_handling {
             .expect_err("the metadata read fails");
 
             assert_eq!(err.code(), tonic::Code::Internal, "got {err:?}");
+        }))
+        .await;
+    }
+
+    /// A create with a live branch's id and another name, whose read of the mapping of the branch's
+    /// own name is throttled, answers the retryable `RESOURCE_EXHAUSTED` and renames nothing.
+    #[tokio::test]
+    async fn a_throttled_read_of_the_old_name_renames_nothing() {
+        let repository = random::<RepositoryId>();
+        let branch_id = BranchId::from(uuid::Uuid::now_v7());
+        let (immutable_store, mutable_store, execution) =
+            test_store_create().await.expect("Failed to create stores");
+        let notification_sender = Arc::new(MockNotificationSender::new());
+        let instrument_provider = TestInstrumentProvider {};
+
+        Box::pin(LORE_CONTEXT.scope(execution.clone(), async move {
+            let repository_context = Arc::new(RepositoryContext::new_server_context(
+                immutable_store.clone(),
+                mutable_store.clone(),
+                repository,
+                allow_all_repositories(),
+            ));
+            crate::util::test_support::create_test_branch(repository_context.clone(), branch_id)
+                .await;
+            let mapping_key = crate::util::test_support::test_branch_mapping_key();
+            let mut request = create_request(repository, "renamed");
+            request.get_mut().id = branch_id.into();
+
+            let err = handler(
+                request,
+                &crate::util::test_support::allow_all_authorizer(),
+                immutable_store.clone(),
+                FailingLoadStore::for_key(mutable_store, mapping_key, StoreError::from(SlowDown)),
+                notification_sender.clone(),
+                &None, /* no forwarded requests */
+                &Arc::new(HookDispatcher::empty()),
+                &instrument_provider,
+            )
+            .await
+            .expect_err("the read of the old name is throttled");
+
+            assert_eq!(err.code(), tonic::Code::ResourceExhausted, "got {err:?}");
+            for (name, held) in [("test-name", Some(branch_id)), ("renamed", None)] {
+                assert_eq!(
+                    branch::load_name_to_id_local(repository_context.clone(), name)
+                        .await
+                        .ok(),
+                    held,
+                    "{name}"
+                );
+            }
         }))
         .await;
     }

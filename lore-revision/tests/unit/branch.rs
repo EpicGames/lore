@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
@@ -10,6 +11,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use futures::TryStreamExt;
 use lore_base::error::AddressNotFound;
+use lore_base::error::Cancelled;
 use lore_base::error::Disconnected;
 use lore_base::error::NotAuthorized;
 use lore_base::lore_spawn;
@@ -48,6 +50,7 @@ use lore_storage::MutableStore;
 use lore_storage::ReadOptions;
 use lore_storage::StoreError;
 use lore_storage::WriteOptions;
+use lore_storage::hash_function_arg;
 use lore_transport::ProtocolError;
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
@@ -61,6 +64,7 @@ mod races;
 mod repin;
 
 use lore_revision::branch::*;
+use lore_revision::test_util::BranchStep;
 use lore_revision::util::path::RelativePathBuf;
 use lore_storage::test_util::Answered;
 use lore_storage::test_util::HookedImmutableStore;
@@ -69,6 +73,11 @@ use lore_storage::test_util::ImmutableCall;
 use lore_storage::test_util::StoreCall;
 use lore_storage::test_util::answered;
 
+use crate::branch_races::BEE;
+use crate::branch_races::OLD;
+use crate::branch_races::RACED;
+use crate::branch_races::SEA;
+use crate::branch_races::Start;
 use crate::helper::committed_repository;
 use crate::helper::create_branch_on_instance;
 use crate::helper::forced_execution;
@@ -2672,6 +2681,50 @@ fn missing_loads(
     }
 }
 
+/// A hook that fails a load of a key of type `failed` with `Disconnected` while `failing` is set.
+fn failing_loads(
+    failed: KeyType,
+    failing: Arc<AtomicBool>,
+) -> impl Fn(StoreCall, Hash, KeyType) -> Result<(), StoreError> + Send + Sync + 'static {
+    move |call: StoreCall, _key: Hash, key_type: KeyType| {
+        if call == StoreCall::Load && key_type == failed && failing.load(Ordering::SeqCst) {
+            return Err(StoreError::from(Disconnected));
+        }
+        Ok(())
+    }
+}
+
+/// A hook that fails with `Disconnected` the load numbered `nth`, from zero, of those of a key of
+/// type `failed` it sees while `armed` is set.
+fn failing_nth_load(
+    failed: KeyType,
+    armed: Arc<AtomicBool>,
+    nth: usize,
+) -> impl Fn(StoreCall, Hash, KeyType) -> Result<(), StoreError> + Send + Sync + 'static {
+    let disconnected = || StoreError::from(Disconnected);
+    failing_numbered_loads(failed, armed, nth..nth + 1, disconnected)
+}
+
+/// [`failing_nth_load`] for each load numbered in `numbers`, with the error `error` makes.
+fn failing_numbered_loads(
+    failed: KeyType,
+    armed: Arc<AtomicBool>,
+    numbers: std::ops::Range<usize>,
+    error: impl Fn() -> StoreError + Send + Sync + 'static,
+) -> impl Fn(StoreCall, Hash, KeyType) -> Result<(), StoreError> + Send + Sync + 'static {
+    let loads = AtomicUsize::new(0);
+    move |call: StoreCall, _key: Hash, key_type: KeyType| {
+        if call == StoreCall::Load
+            && key_type == failed
+            && armed.load(Ordering::SeqCst)
+            && numbers.contains(&loads.fetch_add(1, Ordering::SeqCst))
+        {
+            return Err(error());
+        }
+        Ok(())
+    }
+}
+
 /// The calls a [`recording_hook`] saw, in order.
 type RecordedCalls = Arc<Mutex<Vec<(StoreCall, KeyType)>>>;
 
@@ -5085,17 +5138,8 @@ async fn a_rename_of_a_branch_reading_as_live_looks_its_old_name_up_once() {
 async fn a_restore_whose_metadata_read_fails_writes_nothing() {
     Box::pin(with_execution(async {
         let failing = Arc::new(AtomicBool::new(false));
-        let fail = failing.clone();
-        let repository = hooked_repository(move |call, _key, key_type| {
-            if fail.load(Ordering::SeqCst)
-                && call == StoreCall::Load
-                && key_type == KeyType::BranchMetadata
-            {
-                return Err(StoreError::from(Disconnected));
-            }
-            Ok(())
-        })
-        .await;
+        let repository =
+            hooked_repository(failing_loads(KeyType::BranchMetadata, failing.clone())).await;
         archive_branch(&repository, branch_id(2), "archived").await;
         let archived = metadata_hash(repository.clone(), branch_id(2))
             .await
@@ -5377,17 +5421,9 @@ async fn a_create_fails_when_a_read_of_the_name_mapping_fails() {
     Box::pin(with_execution(async {
         let remote = Arc::new(PagedRemote::new(branch_id(7), Hash::default()));
         for (failing, remote, cached) in [(1, None, None), (2, Some(remote), Some(branch_id(7)))] {
-            let loads = Arc::new(AtomicUsize::new(0));
-            let (client, _) = hooked_client(remote, move |call, _key, key_type| {
-                if call == StoreCall::Load
-                    && key_type == KeyType::BranchId
-                    && loads.fetch_add(1, Ordering::SeqCst) + 1 == failing
-                {
-                    return Err(StoreError::from(Disconnected));
-                }
-                Ok(())
-            })
-            .await;
+            let armed = Arc::new(AtomicBool::new(true));
+            let hook = failing_nth_load(KeyType::BranchId, armed, failing - 1);
+            let (client, _) = hooked_client(remote, hook).await;
 
             let created = create_root(&client, branch_id(7), CLAIMED_NAME).await;
 
@@ -5435,6 +5471,73 @@ async fn a_lookup_cache_leaves_a_claim_made_after_its_read() {
                 "{shape}"
             );
         }
+    }))
+    .await;
+}
+
+/// A lookup whose read of the name's local mapping fails, other than as not found, fails with that
+/// error, with a remote that maps the name as without one, and neither asks the remote nor writes a
+/// mapping.
+#[tokio::test]
+async fn a_lookup_fails_when_a_read_of_the_name_mapping_fails() {
+    Box::pin(with_execution(async {
+        let remote = Arc::new(PagedRemote::new(branch_id(7), Hash::default()));
+        for (shape, connected) in [("offline", None), ("remote", Some(remote.clone()))] {
+            let failing = Arc::new(AtomicBool::new(true));
+            let (client, _) =
+                hooked_client(connected, failing_loads(KeyType::BranchId, failing.clone())).await;
+
+            let found = load_name_to_id(client.clone(), CLAIMED_NAME).await;
+            let resolved = resolve(client.clone(), CLAIMED_NAME).await;
+
+            assert!(
+                found.as_ref().is_err_and(|err| err.is_disconnected()),
+                "{shape}: got {found:?}"
+            );
+            assert!(
+                resolved.as_ref().is_err_and(|err| err.is_disconnected()),
+                "{shape}: got {resolved:?}"
+            );
+            failing.store(false, Ordering::SeqCst);
+            assert_eq!(mapped(&client, CLAIMED_NAME).await, None, "{shape}");
+        }
+        assert_eq!(remote.queried_names(), Vec::<String>::new());
+    }))
+    .await;
+}
+
+/// The create of a branch in a linked repository whose read of the name's local mapping fails,
+/// other than as not found, fails with that error and creates nothing on the remote, where the
+/// name may be taken.
+#[tokio::test]
+async fn a_linked_branch_create_fails_when_a_read_of_the_name_mapping_fails() {
+    Box::pin(with_execution(async {
+        let remote = Arc::new(PagedRemote::new(branch_id(7), Hash::default()).deleted());
+        let failing = Arc::new(AtomicBool::new(true));
+        let (linked, _) = hooked_client(
+            Some(remote.clone()),
+            failing_loads(KeyType::BranchId, failing),
+        )
+        .await;
+        let connection = linked.remote().await.expect("the remote is connected");
+
+        let created = lore_revision::link::create_branch(
+            linked,
+            connection,
+            branch_id(7),
+            CLAIMED_NAME,
+            default_category(),
+            branch_id(1),
+            revision(1),
+        )
+        .await
+        .map(|created| created.revision);
+
+        assert!(
+            created.as_ref().is_err_and(|err| err.is_disconnected()),
+            "got {created:?}"
+        );
+        assert_eq!(remote.created_scopes(), []);
     }))
     .await;
 }
@@ -5625,6 +5728,505 @@ async fn a_delete_fails_when_the_mapping_changed_after_its_read() {
             );
             assert_eq!(mapped(&repository, CLAIMED_NAME).await, held, "{changed}");
         }
+    }))
+    .await;
+}
+
+/// An archive or a delete of a live branch whose read of the name's mapping fails, other than as not
+/// found, fails with that error, not as archived already or as a missing branch, and the branch
+/// stays live.
+#[tokio::test]
+async fn an_archive_fails_when_a_read_of_the_name_mapping_fails() {
+    Box::pin(with_execution(async {
+        let failing = Arc::new(AtomicBool::new(false));
+        let repository = hooked_repository(failing_loads(KeyType::BranchId, failing.clone())).await;
+        create_on(
+            &repository,
+            branch_id(2),
+            CLAIMED_NAME,
+            vec![branch_point(1, 1)],
+        )
+        .await
+        .expect("an unclaimed name is created");
+        failing.store(true, Ordering::SeqCst);
+
+        let archived = archive_local(repository.clone(), branch_id(2)).await;
+        let deleted = delete(repository.clone(), branch_id(2)).await;
+
+        assert!(
+            archived.as_ref().is_err_and(|err| err.is_disconnected()),
+            "got {archived:?}"
+        );
+        assert!(
+            deleted.as_ref().is_err_and(|err| err.is_disconnected()),
+            "got {deleted:?}"
+        );
+        failing.store(false, Ordering::SeqCst);
+        assert_eq!(
+            mapped(&repository, CLAIMED_NAME).await,
+            Some(branch_id(2)),
+            "the name still maps to the branch"
+        );
+        let metadata = lore_revision::branch::metadata(repository, branch_id(2))
+            .await
+            .expect("the branch keeps its metadata");
+        assert!(
+            metadata.get_u64(ARCHIVED).is_err(),
+            "the metadata records no archive"
+        );
+    }))
+    .await;
+}
+
+/// An archive or a delete of a branch whose metadata says it is archived while its name still maps to
+/// it, as an archive that stopped before its release leaves it, fails with the error of a failed
+/// read of the mapping, not as archived already or as a missing branch.
+#[tokio::test]
+async fn an_archive_of_a_branch_still_mapped_fails_when_a_read_of_the_name_mapping_fails() {
+    Box::pin(with_execution(async {
+        let failing = Arc::new(AtomicBool::new(false));
+        let repository = hooked_repository(failing_loads(KeyType::BranchId, failing.clone())).await;
+        archive_branch(&repository, branch_id(2), CLAIMED_NAME).await;
+        claim_name(
+            repository.clone(),
+            CLAIMED_NAME,
+            BranchId::default(),
+            branch_id(2),
+        )
+        .await
+        .expect("an unclaimed name is claimed");
+        failing.store(true, Ordering::SeqCst);
+
+        let archived = archive_local(repository.clone(), branch_id(2)).await;
+        let deleted = delete(repository.clone(), branch_id(2)).await;
+
+        failing.store(false, Ordering::SeqCst);
+        assert!(
+            archived.as_ref().is_err_and(|err| err.is_disconnected()),
+            "got {archived:?}"
+        );
+        assert!(
+            deleted.as_ref().is_err_and(|err| err.is_disconnected()),
+            "got {deleted:?}"
+        );
+        assert_eq!(mapped(&repository, CLAIMED_NAME).await, Some(branch_id(2)));
+    }))
+    .await;
+}
+
+/// An archive that has a stopped restore to settle, and whose read of the mapping of the branch's
+/// own name fails, fails with that error before it settles, as its dry run does: the restore stays
+/// recorded and its name claimed. A dry run whose read succeeds leaves them too, and answers that it
+/// would archive the branch. The next archive settles the restore and answers that it archived the
+/// branch.
+#[tokio::test]
+async fn an_archive_that_cannot_read_the_name_mapping_leaves_a_stopped_restore() {
+    Box::pin(with_execution(async {
+        let failing = Arc::new(AtomicBool::new(false));
+        let repository = hooked_repository(failing_loads(KeyType::BranchId, failing.clone())).await;
+        let raced = branch_id(RACED);
+        Start::Stopped.prepare(&repository).await;
+        let stopped = metadata_hash(repository.clone(), raced)
+            .await
+            .expect("the stopped restore recorded itself");
+        let execution = |dry_run| {
+            test_execution_with(LoreGlobalArgs {
+                dry_run,
+                ..Default::default()
+            })
+        };
+        failing.store(true, Ordering::SeqCst);
+
+        for dry_run in [1, 0] {
+            let deleted = LORE_CONTEXT
+                .scope(execution(dry_run), delete(repository.clone(), raced))
+                .await;
+
+            assert!(
+                deleted.as_ref().is_err_and(|err| err.is_disconnected()),
+                "dry run {dry_run}: got {deleted:?}"
+            );
+            assert_eq!(
+                metadata_hash(repository.clone(), raced).await.ok(),
+                Some(stopped),
+                "dry run {dry_run}"
+            );
+        }
+        failing.store(false, Ordering::SeqCst);
+        let deleted = LORE_CONTEXT
+            .scope(execution(1), delete(repository.clone(), raced))
+            .await;
+        assert_eq!(
+            deleted.ok(),
+            Some(ArchivedName {
+                name: OLD.to_string(),
+                local: true
+            })
+        );
+        assert_eq!(
+            metadata_hash(repository.clone(), raced).await.ok(),
+            Some(stopped)
+        );
+        assert_eq!(mapped(&repository, BEE).await, Some(raced));
+        let archived = archive_local(repository.clone(), raced).await;
+        assert_eq!(archived.ok(), Some(Archived::Now));
+        assert_eq!(mapped(&repository, BEE).await, None);
+    }))
+    .await;
+}
+
+/// An archive that settles a stopped restore, and whose lookup of the branch's own name fails after
+/// the settle, answers that it archived the branch where the name didn't map to it before, or mapped
+/// to it only by the restore's claim. Where the name maps to the branch otherwise, which then stays
+/// live, the archive fails with the error, and the next one archives the branch.
+#[tokio::test]
+async fn an_archive_whose_lookup_fails_after_its_settle_still_answers_what_it_archived() {
+    Box::pin(with_execution(async {
+        let raced = branch_id(RACED);
+        for (start, own_name_held) in [
+            (Start::Stopped, false),
+            (Start::StoppedUnderOld, false),
+            (Start::Stopped, true),
+        ] {
+            let case = format!("{start:?}, own name held: {own_name_held}");
+            let armed = Arc::new(AtomicBool::new(false));
+            let repository =
+                hooked_repository(failing_nth_load(KeyType::BranchId, armed.clone(), 1)).await;
+            start.prepare(&repository).await;
+            if own_name_held {
+                claim_name(repository.clone(), OLD, BranchId::default(), raced)
+                    .await
+                    .expect("an unclaimed name is claimed");
+            }
+            armed.store(true, Ordering::SeqCst);
+
+            let first = archive_local(repository.clone(), raced).await;
+
+            if own_name_held {
+                assert!(
+                    first.as_ref().is_err_and(|err| err.is_disconnected()),
+                    "{case}: got {first:?}"
+                );
+                let next = archive_local(repository.clone(), raced).await;
+                assert_eq!(next.ok(), Some(Archived::Now), "{case}");
+            } else {
+                assert_eq!(first.ok(), Some(Archived::Now), "{case}");
+            }
+            for name in [BEE, OLD] {
+                assert_eq!(mapped(&repository, name).await, None, "{case}: {name}");
+            }
+        }
+    }))
+    .await;
+}
+
+/// The writes another writer makes after a call of the archive: the call and the type of its key,
+/// then each key with its value and type, or with `None` for the value it held before the last one.
+type LaterWrites = (StoreCall, KeyType, Vec<(Hash, Option<Hash>, KeyType)>);
+
+/// Archives the raced branch, archived already, over a restore under [`BEE`] that stopped at
+/// `stopped`. Once the archive's settle released [`BEE`], where it was claimed, another writer
+/// writes the metadata and the claim of the restore `later`, and where it's edited, changes the
+/// metadata before the archive swaps it and changes it back after ([`LaterRestore::is_edited`]).
+/// The reads of a name mapping that `later` names fail ([`LaterRestore::failing_reads`]). Answers
+/// the repository beside the archive's answer.
+async fn archive_beside_a_later_restore(
+    stopped: BranchStep,
+    later: LaterRestore,
+) -> (Arc<RepositoryContext>, Result<Archived, BranchError>) {
+    let armed = Arc::new(AtomicBool::new(false));
+    let later_writes = Arc::new(Mutex::new(VecDeque::<LaterWrites>::new()));
+    let pending = later_writes.clone();
+    let replaced = Arc::new(Mutex::new(Hash::default()));
+    let repository = answering_repository(
+        failing_numbered_loads(
+            KeyType::BranchId,
+            armed.clone(),
+            later.failing_reads(),
+            move || match later {
+                LaterRestore::StoppedCancelled => StoreError::from(Cancelled),
+                _ => StoreError::from(Disconnected),
+            },
+        ),
+        answered(
+            move |inner: Arc<dyn MutableStore>, partition, call, _key, key_type| {
+                let writes = pending
+                    .lock()
+                    .expect("the later writes")
+                    .pop_front_if(|(after, of, _writes)| (*after, *of) == (call, key_type))
+                    .map(|(_after, _of, writes)| writes);
+                let replaced = replaced.clone();
+                async move {
+                    for (key, value, key_type) in writes.into_iter().flatten() {
+                        let held = inner.clone().load(partition, key, key_type).await;
+                        let before = std::mem::replace(
+                            &mut *replaced.lock().expect("the replaced value"),
+                            held.unwrap_or_default(),
+                        );
+                        let value = value.unwrap_or(before);
+                        inner.clone().store(partition, key, value, key_type).await?;
+                    }
+                    Ok(())
+                }
+            },
+        ),
+    )
+    .await;
+    let raced = branch_id(RACED);
+    Start::Archived.prepare(&repository).await;
+    crate::branch_races::stop_at(
+        &repository,
+        crate::branch_races::create(RACED, BEE),
+        stopped,
+    )
+    .await;
+    let (metadata_key, metadata_type) = mutable_key(SALT_LORE, METADATA, repository.id, raced);
+    let restored = write_restore_metadata(&repository, later).await;
+    let restored = restored.map(|metadata| (metadata_key, Some(metadata), metadata_type));
+    let claims = later.claims().iter().map(|name| {
+        (
+            hash_function_arg(SALT_LORE, ID, name),
+            Some(Hash::from_context(raced)),
+            KeyType::BranchId,
+        )
+    });
+    let mut writes = VecDeque::from([(
+        StoreCall::CompareAndSwap,
+        KeyType::BranchId,
+        restored.into_iter().chain(claims).collect(),
+    )]);
+    if later.is_edited() {
+        let edit = write_branch_metadata(&repository, raced, OLD, &[("edited", "yes")]).await;
+        writes.extend([
+            (
+                StoreCall::Load,
+                KeyType::BranchId,
+                vec![(metadata_key, Some(edit), metadata_type)],
+            ),
+            (
+                StoreCall::CompareAndSwap,
+                metadata_type,
+                vec![(metadata_key, None, metadata_type)],
+            ),
+        ]);
+    }
+    *later_writes.lock().expect("the later writes") = writes;
+    armed.store(true, Ordering::SeqCst);
+
+    let archived = archive_local(repository.clone(), raced).await;
+
+    assert!(
+        later_writes.lock().expect("the later writes").is_empty(),
+        "the other writer wrote"
+    );
+    (repository, archived)
+}
+
+/// An archive whose first settle releases a claim, and that then finds a second stopped restore,
+/// settles that one too where its read of the branch's own name before it fails, and answers that it
+/// archived the branch, unless its lookup of the name then fails as well: nothing tells it that the
+/// name maps to nothing.
+#[tokio::test]
+async fn an_archive_that_settles_two_restores_answers_what_the_first_settle_archived() {
+    Box::pin(with_execution(async {
+        for (later, answers) in [
+            (LaterRestore::Stopped, true),
+            (LaterRestore::StoppedUnclaimed, true),
+            (LaterRestore::StoppedUnreadable, false),
+        ] {
+            let (repository, archived) =
+                archive_beside_a_later_restore(BranchStep::RestoreNameClaimed, later).await;
+
+            if answers {
+                assert_eq!(
+                    archived.as_ref().ok(),
+                    Some(&Archived::Now),
+                    "{later:?}: got {archived:?}"
+                );
+            } else {
+                assert!(
+                    archived.as_ref().is_err_and(|err| err.is_disconnected()),
+                    "{later:?}: got {archived:?}"
+                );
+            }
+            for name in [BEE, SEA] {
+                assert_eq!(mapped(&repository, name).await, None, "{later:?}: {name}");
+            }
+        }
+    }))
+    .await;
+}
+
+/// An archive whose first settle released nothing, as the restore it settled hadn't claimed its name,
+/// and whose read of the branch's own name before the second settle fails, fails with that error and
+/// leaves the second stopped restore as it is. The next one settles it and answers that it archived
+/// the branch.
+#[tokio::test]
+async fn an_archive_that_released_nothing_fails_when_its_next_read_of_the_name_fails() {
+    Box::pin(with_execution(async {
+        let (repository, archived) =
+            archive_beside_a_later_restore(BranchStep::RestoreRecorded, LaterRestore::Stopped)
+                .await;
+
+        assert!(
+            archived.as_ref().is_err_and(|err| err.is_disconnected()),
+            "got {archived:?}"
+        );
+        assert_eq!(mapped(&repository, SEA).await, Some(branch_id(RACED)));
+        let next = archive_local(repository.clone(), branch_id(RACED)).await;
+        assert_eq!(next.ok(), Some(Archived::Now));
+        assert_eq!(mapped(&repository, SEA).await, None);
+    }))
+    .await;
+}
+
+/// An archive cancelled between its settles leaves the second stopped restore as it is, and the next
+/// one settles it.
+#[tokio::test]
+async fn an_archive_cancelled_after_its_first_settle_leaves_the_second_restore() {
+    Box::pin(with_execution(async {
+        let (repository, archived) = archive_beside_a_later_restore(
+            BranchStep::RestoreNameClaimed,
+            LaterRestore::StoppedCancelled,
+        )
+        .await;
+
+        assert!(
+            archived.as_ref().is_err_and(|err| err.is_cancelled()),
+            "got {archived:?}"
+        );
+        assert_eq!(mapped(&repository, SEA).await, Some(branch_id(RACED)));
+        let next = archive_local(repository.clone(), branch_id(RACED)).await;
+        assert_eq!(next.ok(), Some(Archived::Now));
+        assert_eq!(mapped(&repository, SEA).await, None);
+    }))
+    .await;
+}
+
+/// An archive whose lookup of the branch's name fails, after its settle released a claim and
+/// another restore then claimed the name, fails with that error and leaves the name mapped. So it
+/// does where the restore finished, and where an edit of the metadata failed the archive's swap and
+/// was undone before the archive read it again, though the metadata is then what the restore, or
+/// the archive's own settle, wrote. The next one archives the branch.
+#[tokio::test]
+async fn an_archive_whose_lookup_fails_after_another_restore_claimed_the_name_fails() {
+    Box::pin(with_execution(async {
+        for later in [
+            LaterRestore::Finished,
+            LaterRestore::Edited,
+            LaterRestore::LateClaim,
+        ] {
+            let (repository, archived) =
+                archive_beside_a_later_restore(BranchStep::RestoreNameClaimed, later).await;
+
+            assert!(
+                archived.as_ref().is_err_and(|err| err.is_disconnected()),
+                "{later:?}: got {archived:?}"
+            );
+            assert_eq!(
+                mapped(&repository, OLD).await,
+                Some(branch_id(RACED)),
+                "{later:?}"
+            );
+            let next = archive_local(repository.clone(), branch_id(RACED)).await;
+            assert_eq!(next.ok(), Some(Archived::Now), "{later:?}");
+            assert_eq!(mapped(&repository, OLD).await, None, "{later:?}");
+        }
+    }))
+    .await;
+}
+
+/// An archive whose lookup of the branch's name fails, after its settle released a claim, fails with
+/// that error where another writer has named the branch otherwise since, and that name still maps to
+/// the branch: a restore that finished, whose archive stopped before it released the name, or
+/// metadata that also records a stopped restore, which the archive settles. The next archive
+/// releases the name.
+#[tokio::test]
+async fn an_archive_whose_lookup_of_a_later_name_fails_fails() {
+    Box::pin(with_execution(async {
+        for later in [LaterRestore::ArchiveStopped, LaterRestore::StoppedUnderOld] {
+            let (repository, archived) =
+                archive_beside_a_later_restore(BranchStep::RestoreNameClaimed, later).await;
+
+            assert!(
+                archived.as_ref().is_err_and(|err| err.is_disconnected()),
+                "{later:?}: got {archived:?}"
+            );
+            assert_eq!(
+                mapped(&repository, SEA).await,
+                Some(branch_id(RACED)),
+                "{later:?}"
+            );
+            let next = archive_local(repository.clone(), branch_id(RACED)).await;
+            assert_eq!(next.ok(), Some(Archived::Now), "{later:?}");
+            assert_eq!(mapped(&repository, SEA).await, None, "{later:?}");
+        }
+    }))
+    .await;
+}
+
+/// An archive that settles a stopped restore, and whose lookup of the branch's name the remote then
+/// refuses, or answers as cancelled, fails with that error.
+#[tokio::test]
+async fn an_archive_whose_lookup_is_refused_after_its_settle_reports_the_refusal() {
+    Box::pin(with_execution(async {
+        for refusal in [
+            ProtocolError::from(NotAuthorized),
+            ProtocolError::from(Cancelled),
+        ] {
+            let stores = client_stores().await;
+            // Stores the repository's metadata too, so that the default-branch check asks no remote.
+            branch_named_elsewhere(&stores.writer, false).await;
+            Start::Stopped.prepare(&stores.writer).await;
+            let raced = branch_id(RACED);
+            let cancelled = refusal.is_cancelled();
+            let remote = PagedRemote::new(raced, revision(1)).refusing(refusal);
+            let client = writing_client_on(&stores, Some(Arc::new(remote)));
+
+            let archived = archive_local(client, raced).await;
+
+            assert!(
+                archived.as_ref().is_err_and(|err| if cancelled {
+                    err.is_cancelled()
+                } else {
+                    err.is_not_authorized()
+                }),
+                "cancelled {cancelled}: got {archived:?}"
+            );
+            assert_eq!(mapped(&stores.writer, BEE).await, None);
+        }
+    }))
+    .await;
+}
+
+/// A create that names a live branch by its id under another name, and whose lookup of the branch's
+/// own name fails, fails with that error and renames nothing. The create reads the mapping of the
+/// name it is given first, and that of the branch's own name second.
+#[tokio::test]
+async fn a_create_under_another_name_fails_when_a_read_of_the_old_name_fails() {
+    Box::pin(with_execution(async {
+        let armed = Arc::new(AtomicBool::new(false));
+        let repository =
+            hooked_repository(failing_nth_load(KeyType::BranchId, armed.clone(), 1)).await;
+        create_on(
+            &repository,
+            branch_id(2),
+            CLAIMED_NAME,
+            vec![branch_point(1, 1)],
+        )
+        .await
+        .expect("an unclaimed name is created");
+        armed.store(true, Ordering::SeqCst);
+
+        let created = create_root(&repository, branch_id(2), "renamed").await;
+
+        armed.store(false, Ordering::SeqCst);
+        assert!(
+            created.as_ref().is_err_and(|err| err.is_disconnected()),
+            "got {created:?}"
+        );
+        assert_eq!(mapped(&repository, CLAIMED_NAME).await, Some(branch_id(2)));
+        assert_eq!(mapped(&repository, "renamed").await, None);
     }))
     .await;
 }
@@ -6523,17 +7125,7 @@ async fn a_reset_that_stores_or_fails_to_store_the_latest_clears_the_last_sync()
 async fn claim_name_unless_held_fails_when_its_read_of_the_mapping_fails() {
     Box::pin(with_execution(async {
         let failing = Arc::new(AtomicBool::new(true));
-        let fail = failing.clone();
-        let repository = hooked_repository(move |call, _key, key_type| {
-            if fail.load(Ordering::SeqCst)
-                && call == StoreCall::Load
-                && key_type == KeyType::BranchId
-            {
-                return Err(StoreError::from(Disconnected));
-            }
-            Ok(())
-        })
-        .await;
+        let repository = hooked_repository(failing_loads(KeyType::BranchId, failing.clone())).await;
 
         let claimed = claim_name_unless_held(repository.clone(), CLAIMED_NAME, branch_id(2)).await;
 
@@ -6674,7 +7266,6 @@ mod resolve_through_the_remote {
     use std::path::PathBuf;
 
     use lore_base::error::BranchNotFound;
-    use lore_base::error::Cancelled;
     use lore_base::error::Disconnected;
     use lore_base::error::NotAuthenticated;
     use lore_base::error::NotAuthorized;
@@ -7383,14 +7974,8 @@ async fn store_latest_succeeds_when_the_latest_history_write_fails() {
     .await;
 }
 
-/// Writes, through `writer`, branch metadata of `id` named `name` that `entries` extends, each a
-/// key and its String value, and returns its hash.
-async fn write_branch_metadata(
-    writer: &Arc<RepositoryContext>,
-    id: BranchId,
-    name: &str,
-    entries: &[(&str, &str)],
-) -> Hash {
+/// Metadata of the branch `id` named `name`, with a branch point.
+fn named_metadata(id: BranchId, name: &str) -> lore_revision::metadata::Metadata {
     let mut metadata = lore_revision::metadata::Metadata::new();
     metadata_populate(
         &mut metadata,
@@ -7402,6 +7987,101 @@ async fn write_branch_metadata(
         vec![branch_point(1, 1)],
     )
     .expect("populating the branch's metadata");
+    metadata
+}
+
+/// A restore of the archived raced branch by another writer.
+#[derive(Clone, Copy, Debug)]
+enum LaterRestore {
+    /// Stopped after its claim of [`SEA`].
+    Stopped,
+    /// Stopped before its claim of [`SEA`].
+    StoppedUnclaimed,
+    /// [`LaterRestore::Stopped`], where every later read of a name mapping fails.
+    StoppedUnreadable,
+    /// [`LaterRestore::Stopped`], where the next read of a name mapping is cancelled.
+    StoppedCancelled,
+    /// Stopped after its claim of [`OLD`], of the branch named [`SEA`], which maps to it too.
+    StoppedUnderOld,
+    /// Finished as [`OLD`].
+    Finished,
+    /// [`LaterRestore::Finished`], then its metadata changed and changed back.
+    Edited,
+    /// Settled before the archive and claiming [`OLD`] after it, which changes no metadata, then the
+    /// metadata changed and changed back.
+    LateClaim,
+    /// Finished as [`SEA`], and archived by an archive that stopped before it released the name.
+    ArchiveStopped,
+}
+
+impl LaterRestore {
+    /// The names that map to the branch.
+    fn claims(self) -> &'static [&'static str] {
+        match self {
+            Self::StoppedUnclaimed => &[],
+            Self::Stopped
+            | Self::StoppedUnreadable
+            | Self::StoppedCancelled
+            | Self::ArchiveStopped => &[SEA],
+            Self::StoppedUnderOld => &[OLD, SEA],
+            Self::Finished | Self::Edited | Self::LateClaim => &[OLD],
+        }
+    }
+
+    /// Whether an edit changes the metadata before the archive swaps it, and is undone after.
+    fn is_edited(self) -> bool {
+        matches!(self, Self::Edited | Self::LateClaim)
+    }
+
+    /// The archive's reads of a name mapping that fail, numbered from zero, the one before its first
+    /// settle.
+    fn failing_reads(self) -> std::ops::Range<usize> {
+        match self {
+            Self::StoppedUnderOld | Self::Edited | Self::LateClaim => 2..3,
+            Self::StoppedUnreadable => 1..3,
+            _ => 1..2,
+        }
+    }
+}
+
+/// Writes, through `writer`, the metadata of the raced branch that `later` leaves, and returns its
+/// hash, `None` where it changes none.
+async fn write_restore_metadata(
+    writer: &Arc<RepositoryContext>,
+    later: LaterRestore,
+) -> Option<Hash> {
+    let (named, archived, (entry, value)) = match later {
+        LaterRestore::Stopped
+        | LaterRestore::StoppedUnclaimed
+        | LaterRestore::StoppedCancelled
+        | LaterRestore::StoppedUnreadable => (OLD, 1, (RESTORING, Some(SEA))),
+        LaterRestore::StoppedUnderOld => (SEA, 1, (RESTORING, Some(OLD))),
+        LaterRestore::Finished | LaterRestore::Edited => (OLD, 1, (RESTORED, None)),
+        LaterRestore::ArchiveStopped => (SEA, 3, (ARCHIVED, None)),
+        LaterRestore::LateClaim => return None,
+    };
+    let mut metadata = named_metadata(branch_id(RACED), named);
+    metadata
+        .set_u64(ARCHIVED, archived)
+        .expect("sets the archive time");
+    match value {
+        Some(name) => metadata.set_string(entry, name),
+        None => metadata.set_u64(entry, archived.max(2)),
+    }
+    .expect("sets the restore's entry");
+    let stored = metadata.serialize(writer.clone()).await;
+    Some(stored.expect("storing the branch's metadata"))
+}
+
+/// Writes, through `writer`, branch metadata of `id` named `name` that `entries` extends, each a
+/// key and its String value, and returns its hash.
+async fn write_branch_metadata(
+    writer: &Arc<RepositoryContext>,
+    id: BranchId,
+    name: &str,
+    entries: &[(&str, &str)],
+) -> Hash {
+    let mut metadata = named_metadata(id, name);
     for (key, value) in entries {
         metadata.set_string(key, value).expect("setting an entry");
     }

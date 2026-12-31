@@ -130,20 +130,9 @@ pub async fn reset(
     };
 
     let by_id = Context::from_str(&branch).is_ok();
-    let branch = match branch::resolve(repository.clone(), branch.as_str()).await {
-        Ok(resolved) => resolved,
-        Err(err) if is_refusal(&err) => {
-            return Err(err).forward_any("resolving branch");
-        }
-        Err(err) => {
-            return Err(ResetError::BranchNotFound(
-                BranchNotFound {
-                    branch: branch.clone(),
-                }
-                .chain_err_from(err, "resolving branch"),
-            ));
-        }
-    };
+    let branch = branch::resolve(repository.clone(), branch.as_str())
+        .await
+        .forward::<ResetError>("resolving branch")?;
 
     let branch_metadata = branch::metadata(repository.clone(), branch.id)
         .await

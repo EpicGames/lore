@@ -852,10 +852,10 @@ pub fn claim_name_unless_held(
 /// The id `name` maps to: `name` itself when it parses as a non-zero id, else the mapping in the
 /// local store, then the remote's, then the id derived from `name` when the local store holds a
 /// latest revision for it and no metadata that says it is archived or names it otherwise. A failed
-/// read of the local mapping counts as none. A remote that refuses the caller fails the lookup, as
-/// do a cancel of the call and a failed read of the derived id's latest, metadata key or metadata
-/// blob, and a name found nowhere answers `BranchNotFound`. A mapping found at the remote, or a
-/// derived one, is cached as `load_name_to_id_unmapped` describes.
+/// read of the local mapping fails the lookup without asking the remote. A remote that refuses the
+/// caller fails it too, as do a cancel of the call and a failed read of the derived id's latest,
+/// metadata key or metadata blob, and a name found nowhere answers `BranchNotFound`. A mapping
+/// found at the remote, or a derived one, is cached as `load_name_to_id_unmapped` describes.
 ///
 /// Not an `async fn`, which would hold a second copy of its arguments.
 #[allow(clippy::manual_async_fn)]
@@ -865,6 +865,23 @@ pub fn load_name_to_id(
 ) -> impl Future<Output = Result<Context, BranchError>> {
     futures::FutureExt::map(load_name_to_id_located(repository, name), |found| {
         found.map(|(id, _from_remote)| id)
+    })
+}
+
+/// The id `name` maps to, as [`load_name_to_id`] looks it up, `None` where it finds no branch. A
+/// lookup that fails otherwise fails.
+///
+/// Returns the lookup's future with its answer mapped, without a future of its own.
+pub(crate) fn find_name_id(
+    repository: Arc<RepositoryContext>,
+    name: &str,
+) -> impl Future<Output = Result<Option<Context>, BranchError>> {
+    futures::FutureExt::map(load_name_to_id(repository, name), |found| {
+        absent_unless(
+            found,
+            |err: &BranchError| !err.is_branch_not_found(),
+            "looking up the branch name",
+        )
     })
 }
 
@@ -884,8 +901,8 @@ fn load_name_to_id_located(
             return Ok((id, false));
         }
 
-        if let Ok(id) = load_name_to_id_local(repository.clone(), name.as_ref()).await {
-            return Ok((id, false));
+        if let Some(held) = local_mapped_id(repository.clone(), name.as_ref()).await? {
+            return Ok((held, false));
         }
 
         load_name_to_id_unmapped(repository, name.as_ref()).await
@@ -1049,12 +1066,8 @@ pub async fn lookup_name_local_unwritten(
     repository: Arc<RepositoryContext>,
     name: &str,
 ) -> Result<Option<NamedBranch>, BranchError> {
-    // A block of its own, so the future holds no mapping while it reads the derived id.
-    {
-        let held = local_name_mapping(repository.clone(), name).await?;
-        if !held.is_zero() {
-            return Ok(Some(NamedBranch::Mapped(held)));
-        }
+    if let Some(held) = local_mapped_id(repository.clone(), name).await? {
+        return Ok(Some(NamedBranch::Mapped(held)));
     }
     Ok(live_fallback_id(repository, name)
         .await?
@@ -1106,6 +1119,19 @@ fn local_name_mapping(
     record::name_mapping::<Branches>(repository, name)
 }
 
+/// The id the mapping of `name` holds in the local store, `None` for a name without one. A read
+/// that fails other than as not found fails.
+///
+/// Returns the read's future with its answer mapped, without a future of its own.
+fn local_mapped_id(
+    repository: Arc<RepositoryContext>,
+    name: &str,
+) -> impl Future<Output = Result<Option<Context>, BranchError>> {
+    futures::FutureExt::map(local_name_mapping(repository, name), |held| {
+        held.map(|held| (!held.is_zero()).then_some(held))
+    })
+}
+
 /// Strict local-only name-to-ID lookup. Checks only the mutable store for the
 /// name-to-ID mapping. No remote query, no `fallback_id` derivation. A name without a mapping
 /// fails with [`BranchNotFound`].
@@ -1115,15 +1141,13 @@ pub fn load_name_to_id_local(
     repository: Arc<RepositoryContext>,
     name: &str,
 ) -> impl Future<Output = Result<Context, BranchError>> {
-    futures::FutureExt::map(
-        record::name_mapping::<Branches>(repository, name),
-        move |held| match held {
-            Ok(held) if held.is_zero() => Err(BranchError::from(BranchNotFound {
+    futures::FutureExt::map(local_mapped_id(repository, name), move |held| {
+        held?.ok_or_else(|| {
+            BranchError::from(BranchNotFound {
                 branch: name.to_string(),
-            })),
-            held => held,
-        },
-    )
+            })
+        })
+    })
 }
 
 /// The remote's answers to branch queries, by repository and branch, kept for a call that arms
@@ -1892,9 +1916,9 @@ fn queried_status(
 }
 
 /// Default branch resolution: prefer local, fall back to remote. A name lookup that fails other
-/// than as not found fails the resolution, as a refusal or a failed read of the derived id's latest
-/// or metadata does ([`load_name_to_id`]). A cancel of the call fails it too, the read of a
-/// branch's latest included.
+/// than as not found fails the resolution, as a refusal or a failed read of the name's mapping or
+/// of the derived id's latest or metadata does ([`load_name_to_id`]). A cancel of the call fails it
+/// too, the read of a branch's latest included.
 ///
 /// `load_name_to_id` opportunistically writes the discovered name->id and
 /// metadata mappings to the local mutable store via `try_write_mutable_store`;
@@ -1908,11 +1932,7 @@ async fn resolve_default(
 ) -> Result<BranchStatus, BranchError> {
     let id = if let Ok(id) = Context::from_str(branch) {
         id
-    } else if let Some(id) = absent_unless::<_, _, BranchError>(
-        branch::load_name_to_id(repository.clone(), branch).await,
-        |err| !err.is_branch_not_found(),
-        "looking up the branch name",
-    )? {
+    } else if let Some(id) = find_name_id(repository.clone(), branch).await? {
         id
     } else {
         let remote = repository.remote_unless_cancelled().await.map_err(|err| {
@@ -3617,17 +3637,13 @@ async fn refuse_live_old_name(
     branch: BranchId,
     old_name: &str,
 ) -> Result<(), BranchError> {
-    match load_name_to_id(repository, old_name).await {
-        Ok(held) if held == branch => {
-            lore_debug!("Branch ID {branch} already exists under name '{old_name}'");
-            Err(BranchError::from(BranchAlreadyExists {
-                branch: old_name.to_string(),
-            }))
-        }
-        Ok(_) => Ok(()),
-        Err(err) if err.is_branch_not_found() => Ok(()),
-        Err(err) => Err(err),
+    if find_name_id(repository, old_name).await? == Some(branch) {
+        lore_debug!("Branch ID {branch} already exists under name '{old_name}'");
+        return Err(BranchError::from(BranchAlreadyExists {
+            branch: old_name.to_string(),
+        }));
     }
+    Ok(())
 }
 
 /// Fails with [`BranchAlreadyExists`] naming `name` unless `held`, the id a claim of `name` from
@@ -4983,12 +4999,13 @@ pub async fn archives_locally(
 /// Archives `branch` with [`archive_record`]. Refuses a protected branch, the default branch and a
 /// branch without a branch point. Checks no current anchor and sends no event. The name in the
 /// branch's metadata must map to the branch, as [`load_name_to_id`] looks it up, and otherwise the
-/// branch is archived already. A remote that refuses the lookup, or a failed read of the derived
-/// id's latest or metadata, fails the archive with that error. A branch whose local store maps its
-/// name to nothing, and whose name the remote's mapping or the id derived from the name maps to it,
-/// is archived again: the lookup caches that mapping and the remote's metadata. Metadata that says
-/// the branch is archived while its name maps to it, as an older version's restore or an archive
-/// that stopped between its swap and its release leaves it, is archived the same way.
+/// branch is archived already. A remote that refuses the lookup, or a failed read of the name's
+/// mapping or of the derived id's latest or metadata, fails the archive with that error. A branch
+/// whose local store maps its name to nothing, and whose name the remote's mapping or the id
+/// derived from the name maps to it, is archived again: the lookup caches that mapping and the
+/// remote's metadata. Metadata that says the branch is archived while its name maps to it, as an
+/// older version's restore or an archive that stopped between its swap and its release leaves it,
+/// is archived the same way.
 ///
 /// Metadata that records a restore in progress, or one that stopped ([`RESTORING`]), is settled
 /// ([`settle_pending_restore`]): the archive swaps the record out and releases the name it names,
@@ -4996,13 +5013,20 @@ pub async fn archives_locally(
 /// the record stayed, is archived as above. A metadata key that changed since the archive read it,
 /// as a restore, a protect or a metadata edit leaves it, sends the archive back to its read. A
 /// [`RELEASED`] name other than the branch's own, which a settled restore had claimed, is released
-/// before the lookup ([`unmarked`]), and the entry stays for the next restore to release again and
-/// remove. A branch whose name doesn't map to it then answers [`Archived::Already`], unless this
-/// archive's settle released a name that mapped to the branch, the claim of the restore it settled:
-/// the branch read as live under that name, and answers [`Archived::Now`]. So of two archives that
-/// settle one restore, one archives the branch, and an archive that settles a restore stopped
-/// before its claim answers [`Archived::Already`], as does one that releases only a [`RELEASED`]
-/// name, the claim of a restore settled before.
+/// before the lookup ([`unmarked`]) where the archive settled none itself, and the entry stays for
+/// the next restore to release again and remove. A branch whose name doesn't map to it then answers
+/// [`Archived::Already`], unless this archive's settle released a name that mapped to the branch,
+/// the claim of the restore it settled: the branch read as live under that name, and answers
+/// [`Archived::Now`]. So of two archives that settle one restore, one archives the branch, and an
+/// archive that settles a restore stopped before its claim answers [`Archived::Already`], as does
+/// one that releases only a [`RELEASED`] name, the claim of a restore settled before.
+///
+/// The archive reads the mapping of the branch's own name before each settle. A failed read fails
+/// the archive before it releases any name, so a later archive can still answer [`Archived::Now`].
+/// Once a settle has released a claim, a read that fails, other than as refused or cancelled, counts
+/// as the name mapping to the branch. A lookup that fails after a settle released the last name that
+/// mapped to the branch answers [`Archived::Now`] where nothing changed the metadata since
+/// ([`reads_as_unmapped`]). Otherwise it fails the archive with its error.
 ///
 /// Returns the archive's future with its answer, without a future of its own.
 pub fn archive_local(
@@ -5014,12 +5038,58 @@ pub fn archive_local(
     })
 }
 
+/// What the settles of an archive left of the names that mapped to its branch.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SettledNames {
+    /// It settled no restore.
+    Unsettled,
+    /// It settled restores and released no claim.
+    Unclaimed,
+    /// It released a claim. `own_name_held` says whether the branch's own name may map to it: it did
+    /// at the last settle, other than by the claim that settle released, or another writer changed
+    /// the metadata since.
+    Released { own_name_held: bool },
+}
+
+impl SettledNames {
+    /// Whether a settle released a claim.
+    fn released(self) -> bool {
+        matches!(self, Self::Released { .. })
+    }
+
+    /// What is known of the names once another writer changed the branch's metadata.
+    fn changed(self) -> Self {
+        if self.released() {
+            Self::Released {
+                own_name_held: true,
+            }
+        } else {
+            self
+        }
+    }
+
+    /// Whether the settles released the last name that mapped to the branch, and nothing changed its
+    /// metadata since.
+    fn all_released(self) -> bool {
+        matches!(
+            self,
+            Self::Released {
+                own_name_held: false
+            }
+        )
+    }
+}
+
 /// [`archive_local`] with the branch's name and whether the archive changes the branch's names in
 /// the local store, as [`ArchivedName::local`] says, which stops before each write where
 /// `discards`, as a client's dry run does, answering [`Archived::Now`]. A dry run that finds a
-/// restore to settle answers whether the local store holds the metadata the settle would swap.
+/// restore to settle reads the mapping of the branch's own name, as the archive does before the
+/// settle, and answers whether the local store holds the metadata the settle would swap.
 ///
-/// Not an `async fn`, which would hold a second copy of its arguments.
+/// Not an `async fn`, which would hold a second copy of its arguments. It copies the name a restore
+/// claims from the metadata after it reads the mapping of the branch's own name, so the future holds
+/// no copy across the read. The hash a settle wrote is kept where the hash the archive reads is,
+/// until the next read compares the two, so the future holds one hash.
 #[allow(clippy::manual_async_fn)]
 fn archive_loop(
     repository: Arc<RepositoryContext>,
@@ -5027,20 +5097,33 @@ fn archive_loop(
     discards: bool,
 ) -> impl Future<Output = Result<(Archived, String, bool), BranchError>> {
     async move {
-        let mut settled = false;
-        let mut released_name = false;
+        let mut read = Hash::default();
+        let mut names = SettledNames::Unsettled;
         let archived = loop {
-            let (read, read_locally, branch_metadata) =
-                archivable_metadata(&repository, branch).await?;
+            let (read_locally, branch_metadata) = {
+                let (found, read_locally, branch_metadata) =
+                    archivable_metadata(&repository, branch).await?;
+                if found != read {
+                    names = names.changed();
+                }
+                read = found;
+                (read_locally, branch_metadata)
+            };
             let branch_name = name(&branch_metadata).unwrap_or_default().to_string();
             #[cfg(feature = "test-util")]
             crate::test_util::branch_step(crate::test_util::BranchStep::ArchiveMetadataRead).await;
-            if let Some(pending) = restoring(&branch_metadata) {
+            if restoring(&branch_metadata).is_some() {
+                let held = match local_name_mapping(repository.clone(), &branch_name).await {
+                    Ok(held) => held == branch,
+                    Err(err) if names.released() && !refused_or_cancelled(&err) => true,
+                    Err(err) => return Err(err),
+                };
                 if discards {
                     break (Archived::Now, branch_name, read_locally);
                 }
-                let pending = pending.to_string();
-                if let Some((_settled, released)) = settle_pending_restore(
+                let pending = restoring(&branch_metadata).unwrap_or_default().to_string();
+                let own_name_held = held && !fold_eq(&pending, &branch_name);
+                if let Some((written, released)) = settle_pending_restore(
                     repository.clone(),
                     branch,
                     read,
@@ -5050,12 +5133,16 @@ fn archive_loop(
                 )
                 .await?
                 {
-                    settled = true;
-                    released_name |= released;
+                    read = written;
+                    names = if released || names.released() {
+                        SettledNames::Released { own_name_held }
+                    } else {
+                        SettledNames::Unclaimed
+                    };
                 }
                 continue;
             }
-            if !settled
+            if names == SettledNames::Unsettled
                 && !discards
                 && let Some(marked) = released(&branch_metadata)
                 && !fold_eq(marked, &branch_name)
@@ -5066,18 +5153,18 @@ fn archive_loop(
             let (mapped, from_remote) =
                 match load_name_to_id_located(repository.clone(), &branch_name).await {
                     Ok((held, from_remote)) => (held == branch, from_remote),
-                    Err(err) if err.is_branch_not_found() => (false, false),
+                    Err(err) if reads_as_unmapped(&err, names.all_released()) => (false, false),
                     Err(err) => return Err(err),
                 };
             if !mapped {
-                if released_name {
+                if names.released() {
                     break (Archived::Now, branch_name, true);
                 }
                 break (Archived::Already, branch_name, false);
             }
             // The remote's mapping may name the id derived from the name, whose metadata the local
             // store holds and the archive swaps there.
-            let local = released_name
+            let local = names.released()
                 || !from_remote
                 || (read_locally && branch == fallback_id(&branch_name));
             #[cfg(feature = "test-util")]
@@ -5101,12 +5188,25 @@ fn archive_loop(
                     lore_debug!(
                         "Branch {branch} changed since the archive read it as {branch_name}"
                     );
+                    names = names.changed();
                 }
                 Err(err) => return Err(err),
             }
         };
         Ok(archived)
     }
+}
+
+/// Whether an archive takes `err`, which its lookup of the branch's own name failed with, as the
+/// name mapping to nothing. It does where the lookup found no branch, and where `names_released`
+/// says that this archive's settles released every name that mapped to the branch, and that the
+/// metadata it then read is what its last settle wrote. A restore changes the metadata before it
+/// claims a name, so only one settled before its claim can map a name to the branch there, as it can
+/// right after a lookup. Failing would lose the answer [`Archived::Now`]: a later archive, with no
+/// claim left to release, can answer [`Archived::Already`]. A refusal or a cancel of the call fails
+/// the archive.
+fn reads_as_unmapped(err: &BranchError, names_released: bool) -> bool {
+    err.is_branch_not_found() || (names_released && !refused_or_cancelled(err))
 }
 
 /// The name an archive's refusal of `branch`, whose metadata is `metadata`, names: its name, or its

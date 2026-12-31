@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 use std::sync::Arc;
 
+use lore_base::error::SlowDown;
 use lore_base::runtime::LORE_CONTEXT;
 use lore_base::types::BranchPoint;
 use lore_base::types::Hash;
@@ -21,6 +22,7 @@ use lore_server::grpc::handlers::branch_push::PushHandler;
 use lore_server::grpc::handlers::branch_push::PushReport;
 use lore_server::hooks::HookDispatcher;
 use lore_server::hooks::HookPoint;
+use lore_storage::StoreError;
 use lore_telemetry::InstrumentProvider;
 use lore_transport::grpc::REPOSITORY_ID_KEY;
 use mockall::predicate::eq;
@@ -29,6 +31,7 @@ use rand::random;
 use tonic::Request;
 
 use crate::notification::testing::MockNotificationSender;
+use crate::store::test_support::FailingLoadStore;
 use crate::store::test_support::test_store_create;
 
 #[derive(Clone)]
@@ -302,6 +305,71 @@ async fn a_cancelled_request_leaves_the_branch_and_sends_no_notification() {
         branch::metadata(repository_context.clone(), branch)
             .await
             .expect("the branch is still there");
+    }))
+    .await;
+}
+
+/// A delete whose read of the name's mapping fails answers the retryable `RESOURCE_EXHAUSTED` where
+/// the store sheds the read and `INTERNAL` otherwise, not that it deleted the branch, which stays
+/// live, and sends no notification.
+#[tokio::test]
+async fn a_failed_read_of_the_name_mapping_deletes_nothing() {
+    let repository = random::<RepositoryId>();
+    let branch = BranchId::from(uuid::Uuid::now_v7());
+
+    let (immutable_store, mutable_store, execution) =
+        test_store_create().await.expect("Failed to create stores");
+
+    // No expectation is set, so a notification fails the test.
+    let notification_sender = Arc::new(MockNotificationSender::new());
+    let instrument_provider = TestInstrumentProvider {};
+
+    Box::pin(LORE_CONTEXT.scope(execution.clone(), async move {
+        let repository_context = Arc::new(RepositoryContext::new_server_context(
+            immutable_store.clone(),
+            mutable_store.clone(),
+            repository,
+            allow_all_repositories(),
+        ));
+        create_test_branch(repository_context.clone(), branch).await;
+        let mapping_key = crate::util::test_support::test_branch_mapping_key();
+
+        for (error, code) in [
+            (StoreError::from(SlowDown), tonic::Code::ResourceExhausted),
+            (
+                StoreError::internal("injected mapping failure"),
+                tonic::Code::Internal,
+            ),
+        ] {
+            let mut request = Request::new(BranchDeleteRequest {
+                branch: branch.into(),
+            });
+            request.metadata_mut().insert_bin(
+                REPOSITORY_ID_KEY,
+                tonic::metadata::BinaryMetadataValue::from_bytes(repository.data()),
+            );
+            let status = handler(
+                request,
+                &crate::util::test_support::allow_all_authorizer(),
+                immutable_store.clone(),
+                FailingLoadStore::for_key(mutable_store.clone(), mapping_key, error),
+                notification_sender.clone(),
+                None,
+                &Arc::new(HookDispatcher::empty()),
+                &instrument_provider,
+            )
+            .await
+            .expect_err("a delete that can't read the name's mapping fails");
+
+            assert_eq!(status.code(), code, "{status:?}");
+        }
+        assert_eq!(
+            branch::load_name_to_id_local(repository_context, "test-name")
+                .await
+                .ok(),
+            Some(branch),
+            "the branch keeps its name"
+        );
     }))
     .await;
 }

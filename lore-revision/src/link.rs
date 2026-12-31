@@ -541,13 +541,16 @@ pub async fn create_branch(
         });
     }
 
-    let branch_name =
-        if let Ok(_previous_id) = branch::load_name_to_id(repository.clone(), branch_name).await {
-            lore_debug!("Link branch with name {branch_name} already exists, appending branch ID");
-            std::borrow::Cow::Owned(format!("{branch_name}-{branch_id}"))
-        } else {
-            std::borrow::Cow::Borrowed(branch_name)
-        };
+    let name_taken = branch::find_name_id(repository.clone(), branch_name)
+        .await
+        .forward::<LinkError>("looking up the branch name in the linked repository")?
+        .is_some();
+    let branch_name = if name_taken {
+        lore_debug!("Link branch with name {branch_name} already exists, appending branch ID");
+        std::borrow::Cow::Owned(format!("{branch_name}-{branch_id}"))
+    } else {
+        std::borrow::Cow::Borrowed(branch_name)
+    };
 
     // A dry run reports the branch at the revision it would start at, creating nothing on the
     // remote.
