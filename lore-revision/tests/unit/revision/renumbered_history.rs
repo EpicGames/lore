@@ -21,7 +21,9 @@ use lore_revision::commit::test_util::second_parent_diffs;
 use lore_revision::commit::test_util::second_parent_diffs_stopped;
 use lore_revision::interface::LoreFileAction;
 use lore_revision::lore::RepositoryId;
+use lore_revision::node::NodeBlock;
 
+use super::caught_up::commit_diverged_sync;
 use super::instance::Edit;
 use super::instance::Instance;
 use super::instance::commit_edits;
@@ -1844,12 +1846,69 @@ async fn the_second_parent_weave_runs_one_diff_for_a_merged_file_and_a_delta_cha
     .await;
 }
 
+/// A sync merges an edit and an add below a directory whose own directory is in a later node block, on
+/// a line that renamed another directory, so that each directory is looked up by its path. The two
+/// files and the directories above them, which merging changed, have the last change on the fetched
+/// line that the fetched revision records of them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sync_gives_a_directory_below_one_in_a_later_block_the_fetched_history() {
+    run(
+        "a_sync_gives_a_directory_below_one_in_a_later_block_the_fetched_history",
+        &TREE,
+        |instance| async move {
+            let base = commit_renumbering(
+                &instance,
+                &[Edit::Write("Beside/b.txt", "base")],
+                vec![Renumbering {
+                    path: "Dir".into(),
+                    to: RenumberTarget::FreshBlock,
+                }],
+            )
+            .await;
+            let block_of = async |path| {
+                let node = node_id_at(&instance, base, path).await;
+                NodeBlock::index(node.expect("The base holds it"))
+            };
+            assert!(block_of("Dir/Sub").await < block_of("Dir").await);
+            create_branch(&instance, "remote").await;
+            let edits = [
+                Edit::Write("Dir/Sub/c.txt", "remote"),
+                Edit::Write("Dir/Sub/added.txt", "added"),
+            ];
+            commit_edits(&instance, &edits, "Remote").await;
+            let remote =
+                commit_edits(&instance, &[Edit::Write("Top.txt", "remote")], "Remote").await;
+            switch_to(&instance, branch::DEFAULT_DEFAULT_NAME).await;
+            let edits = [
+                Edit::Move("Beside", "Renamed"),
+                Edit::Write("Dir/b.txt", "local"),
+            ];
+            let local = commit_edits(&instance, &edits, "Local").await;
+
+            let merged = commit_diverged_sync(&instance, local, remote).await;
+            for path in ["Dir", "Dir/Sub", "Dir/Sub/c.txt", "Dir/Sub/added.txt"] {
+                let recorded = parent_history(&instance, remote, path, 0).await;
+                assert_eq!(
+                    parent_history(&instance, merged, path, 0).await,
+                    recorded,
+                    "{path}"
+                );
+            }
+        },
+    )
+    .await;
+}
+
 /// The weave of a merge reconciling divergent history checks for a cancel before it reads the
-/// second parent and in each of its loops that record a change here: the nodes the merge changed
-/// and the first parent's delta, whose counterparts it finds in the first parent, and the nodes the
-/// merge changed, the second parent's delta and the deferred changes of that delta, whose
-/// counterparts it finds in the second parent, where none is left unfound. A cancel at each of
-/// those checks fails it with `Cancelled`.
+/// second parent and in each of its loops that record a change here: the node the merge changed, the
+/// one block whose directories it compares, as the first parent has one, the two blocks in which the
+/// merged tree and the first parent differ, the block of the directory above the file the merge
+/// leaves as the first parent holds it under another node ID, that file, the one pair of blocks
+/// between which the two files take their history from the first parent, and the one change of the
+/// first parent's delta; then the node the merge changed, the four changes of the second parent's
+/// delta and the one deferred of them, whose counterparts it finds in the second parent, where none is
+/// left unfound. The blocks are all read by one loop. A cancel at each of those checks fails it with
+/// `Cancelled`.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_weave_of_a_divergent_merge_stops_at_a_cancel_before_each_change() {
     run(
@@ -1857,17 +1916,31 @@ async fn the_weave_of_a_divergent_merge_stops_at_a_cancel_before_each_change() {
         &TREE,
         |instance| async move {
             create_branch(&instance, "remote").await;
-            commit_edits(&instance, &[Edit::Write("Dir/a.txt", "edited")], "Remote").await;
+            commit_edits(
+                &instance,
+                &[
+                    Edit::Write("Dir/a.txt", "edited"),
+                    Edit::Write("Dir/b.txt", "alike"),
+                ],
+                "Remote",
+            )
+            .await;
             let remote =
                 commit_edits(&instance, &[Edit::Write("Top.txt", "remote")], "Remote").await;
             switch_to(&instance, branch::DEFAULT_DEFAULT_NAME).await;
+            let mut renumberings = giving_the_moved_files_id_to_another();
+            renumberings.push(Renumbering {
+                path: "Dir/b.txt".into(),
+                to: RenumberTarget::FreshBlock,
+            });
             let local = commit_renumbering(
                 &instance,
                 &[
                     Edit::Move("Dir/a.txt", "Dir/z.txt"),
                     Edit::Write("Dir/a.txt", "another file"),
+                    Edit::Write("Dir/b.txt", "alike"),
                 ],
-                giving_the_moved_files_id_to_another(),
+                renumberings,
             )
             .await;
             let merged =
@@ -1887,8 +1960,8 @@ async fn the_weave_of_a_divergent_merge_stops_at_a_cancel_before_each_change() {
                     .await
                     .map(drop)
                 },
-                6,
                 8,
+                15,
             )
             .await;
         },

@@ -42,6 +42,7 @@ use crate::lore_warn;
 use crate::node::NodeBlockData;
 use crate::node::NodeBlockFormat;
 use crate::repository::RepositoryContext;
+use crate::runtime::check_cancelled;
 use crate::state::State;
 use crate::state::StateError;
 use crate::state::block::NODE_NAME_MAX_SIZE;
@@ -253,6 +254,11 @@ static NEVER: LazyLock<StopWhen> = LazyLock::new(|| Arc::new(|| false));
 /// Node blocks a block warm-up has in flight, each fetched with its name table after it and its
 /// file-metadata block beside it.
 const BLOCKS_IN_FLIGHT: usize = 512;
+
+/// Indices whose blocks [`fetch_differing_blocks`] fetches between two checks for a cancel, each at
+/// most a node block and a file-metadata block of each tree, so that a cancel waits for no more than
+/// [`BLOCKS_IN_FLIGHT`] blocks and their name tables.
+const INDICES_PER_FETCH: usize = BLOCKS_IN_FLIGHT / 4;
 
 /// What a block warm-up asked for of each kind, the content bytes of the node blocks it read, the
 /// payload bytes it fetched of the other kinds, and its fetches that failed.
@@ -467,9 +473,16 @@ async fn warm_block_indices(
 #[lore_macro::test_pub]
 fn differing_blocks<'a>(from: &'a [Hash], to: &'a [Hash]) -> impl Iterator<Item = Address> + 'a {
     (0..from.len().max(to.len()))
-        .filter(move |&index| from.get(index) != to.get(index))
-        .flat_map(move |index| [block_address(from, index), block_address(to, index)])
+        .filter_map(move |index| differing_addresses(from, to, index))
         .flatten()
+        .flatten()
+}
+
+/// The addresses of the blocks the lists `from` and `to` hold at `index`, the one `from` holds
+/// first, where they differ.
+fn differing_addresses(from: &[Hash], to: &[Hash], index: usize) -> Option<[Option<Address>; 2]> {
+    let addresses = [block_address(from, index), block_address(to, index)];
+    (addresses[0] != addresses[1]).then_some(addresses)
 }
 
 /// [`warm_differing_blocks`] in a task of its own.
@@ -509,6 +522,115 @@ impl DifferingBlocksWarmUp {
             lore_warn!("The warm-up of the blocks two trees differ in failed: {error}");
         }
     }
+}
+
+/// An index at which two trees store another node block or another file-metadata block
+/// ([`fetch_differing_blocks`]).
+#[lore_macro::test_pub]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DifferingBlock {
+    pub(crate) index: usize,
+    /// Whether the node blocks differ.
+    pub(crate) nodes: bool,
+    /// Whether the file-metadata blocks differ.
+    pub(crate) file_metadata: bool,
+}
+
+/// The indices at which `from` and `to` store another node block or another file-metadata block, in
+/// order, as last stored: a block stored at one address holds the same in both. An index only the
+/// longer tree has is among them, as a node of the other can have its counterpart there. Fetches the
+/// blocks a comparison of the two there reads and the local store lacks ([`fetch_blocks`]),
+/// [`INDICES_PER_FETCH`] indices at a time. A repository that can't fetch
+/// ([`immutable::may_cache`]) fetches none, and a block that can't be fetched is left to its read. A
+/// cancel of the call before a fetch fails it with `Cancelled`.
+#[lore_macro::test_pub]
+pub(crate) async fn fetch_differing_blocks(
+    repository: &Arc<RepositoryContext>,
+    from: &State,
+    to: &State,
+) -> Result<Vec<DifferingBlock>, StateError> {
+    fetch_differing_blocks_in_chunks(repository, from, to, INDICES_PER_FETCH).await
+}
+
+/// [`fetch_differing_blocks`], fetching the blocks of `chunk` indices at a time.
+#[lore_macro::test_pub]
+async fn fetch_differing_blocks_in_chunks(
+    repository: &Arc<RepositoryContext>,
+    from: &State,
+    to: &State,
+    chunk: usize,
+) -> Result<Vec<DifferingBlock>, StateError> {
+    let (from, to) = tokio::try_join!(
+        from.block_address_lists(repository.clone()),
+        to.block_address_lists(repository.clone()),
+    )?;
+    let lists @ [from_nodes, from_metadata, to_nodes, to_metadata] =
+        [&from.0, &from.1, &to.0, &to.1].map(|list| list.as_type_slice::<Hash>());
+    let count = lists.map(<[Hash]>::len).into_iter().max().unwrap_or(0);
+    let differing: Vec<_> = (0..count)
+        .map(|index| DifferingBlock {
+            index,
+            nodes: differing_addresses(from_nodes, to_nodes, index).is_some(),
+            file_metadata: differing_addresses(from_metadata, to_metadata, index).is_some(),
+        })
+        .filter(|block| block.nodes || block.file_metadata)
+        .collect();
+    if immutable::may_cache(repository) {
+        for chunk in differing.chunks(chunk) {
+            check_cancelled()?;
+            let nodes = chunk
+                .iter()
+                .flat_map(|&DifferingBlock { index, nodes, .. }| {
+                    let to = nodes.then(|| block_address(to_nodes, index));
+                    [block_address(from_nodes, index), to.flatten()]
+                });
+            let histories = chunk
+                .iter()
+                .filter_map(|block| differing_addresses(from_metadata, to_metadata, block.index));
+            let fetched = fetch_blocks(
+                repository,
+                nodes.flatten().collect(),
+                histories.flatten().flatten().collect(),
+            );
+            if let Err(error) = fetched.await {
+                check_cancelled()?;
+                lore_debug!("Fetching the blocks two trees differ in failed: {error}");
+            }
+        }
+    }
+    Ok(differing)
+}
+
+/// Fetches the node blocks `nodes`, each with the name table it names, and the file-metadata blocks
+/// `file_metadata`, where the local store lacks them, all at once. The first fetch that fails fails
+/// it, once every other ended.
+async fn fetch_blocks(
+    repository: &Arc<RepositoryContext>,
+    nodes: Vec<Address>,
+    file_metadata: Vec<Address>,
+) -> Result<(), StateError> {
+    let never_stopped = CancellationToken::new();
+    let mut in_flight = InFlight::default();
+    let chunk = nodes.len().max(1);
+    let (started, histories) = tokio::join!(
+        start_lacking_blocks(
+            repository,
+            nodes.into_iter(),
+            chunk,
+            &never_stopped,
+            &mut in_flight
+        ),
+        immutable::cache(repository.clone(), file_metadata, true),
+    );
+    let (_, warmed) = in_flight.end(started).await?;
+    histories.forward::<StateError>("Fetching the file-metadata blocks two trees differ in")?;
+    if warmed.failures > 0 {
+        return Err(StateError::internal(format!(
+            "{} node blocks or name tables couldn't be fetched",
+            warmed.failures
+        )));
+    }
+    Ok(())
 }
 
 /// The address of the block `hashes` holds at `index`: `None` for a zero hash, or an index past

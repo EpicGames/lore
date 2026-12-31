@@ -40,6 +40,7 @@ use crate::fs::filesystem_provider::InstanceWriteOperationImpl;
 use crate::fs::filesystem_provider::with_read_operation;
 use crate::fs::filesystem_provider::with_write_operation;
 use crate::fs::realize;
+use crate::immutable;
 use crate::infer::ConflictMarkers;
 use crate::interface::LoreArray;
 use crate::interface::LoreEvent;
@@ -76,6 +77,7 @@ use crate::node::ROOT_NODE;
 use crate::path::emit_path_ignore;
 use crate::repository::RepositoryContext;
 use crate::repository::RepositoryWriteToken;
+use crate::repository::prefetch;
 use crate::revision::CarriedFolder;
 use crate::revision::DiffResult;
 use crate::revision::LinkSettlement;
@@ -798,9 +800,10 @@ async fn prepare_merge(
         // full-tree.
         Some(repository.filter.clone()),
         link_settlement,
-    )
-    .await
-    .forward::<MergeError>("running diff3 for merge")?;
+    );
+    let (diff, fetched) = tokio::join!(diff, Box::pin(fetch_for_weave(&repository, &source)));
+    let diff = diff.forward::<MergeError>("running diff3 for merge")?;
+    fetched?;
 
     let mut diff = prepare_diff(&repository, diff);
     diff.changes_links |=
@@ -812,6 +815,40 @@ async fn prepare_merge(
         current,
         resumed: None,
     })
+}
+
+/// Fetches the blocks the commit of the merge `source` describes compares with those of its first
+/// parent to record that parent's history ([`prefetch::fetch_differing_blocks`]). Only a merge of a
+/// branch into itself, which reconciles divergent history, compares any. None are fetched in a dry
+/// run or where the repository can't fetch, and what can't be fetched is left to the commit. A
+/// cancel of the call fails it with `Cancelled`.
+async fn fetch_for_weave(
+    repository: &Arc<RepositoryContext>,
+    source: &MergeSource,
+) -> Result<(), MergeError> {
+    if source.source_branch != source.current_branch
+        || execution_context().globals().dry_run()
+        || !immutable::may_cache(repository)
+    {
+        return Ok(());
+    }
+    let fetched = async {
+        let (tree, first_parent) = tokio::try_join!(
+            State::deserialize(repository.clone(), source.current_signature),
+            State::deserialize(repository.clone(), source.revision),
+        )?;
+        prefetch::fetch_differing_blocks(repository, &tree, &first_parent).await
+    };
+    match fetched.await {
+        Err(error) if error.is_cancelled() => {
+            Err(error).forward::<MergeError>("fetching the blocks two trees differ in")
+        }
+        Err(error) => {
+            lore_debug!("Fetching the blocks two trees differ in failed: {error}");
+            Ok(())
+        }
+        Ok(_) => Ok(()),
+    }
 }
 
 /// The merge of `pin`, a revision of `repository`, into `current_signature` on `current_branch`,
@@ -1155,6 +1192,8 @@ pub async fn merge_start(
 
             if !has_conflicts && !unresolved_pins && !dry_run && !options.no_commit {
                 signature = auto_commit_merge(repository, token, options).await?;
+            } else {
+                read_ahead_of_commit(&repository, &state_staged, state_current.revision()).await;
             }
 
             Ok(signature)
@@ -1549,6 +1588,7 @@ async fn merge_start_link(
         return auto_commit_merge(repository, token, options).await;
     }
 
+    read_ahead_of_links(&outcome.reconciling).await;
     Ok(signature)
 }
 
@@ -3260,6 +3300,7 @@ async fn merge_start_all(
             .flat_map(|merged| merged.missing_branches)
             .collect();
         create_nested_branches(&missing, branch).await?;
+        read_ahead_of_links(&nested.reconciling).await;
         return Ok(signature);
     }
 
@@ -4252,6 +4293,9 @@ struct LinkMergeOutcome {
     pending_conflicts: Vec<PendingConflictRealize>,
     /// Created once the merge can no longer fail.
     missing_branches: Vec<NestedMissingBranches>,
+    /// The merges of linked repositories that reconcile divergent history, each with its staged
+    /// revision, to [read ahead](read_ahead_of_links) where the merge is left staged.
+    reconciling: Vec<(Arc<RepositoryContext>, Hash)>,
 }
 
 impl LinkMergeOutcome {
@@ -4260,6 +4304,7 @@ impl LinkMergeOutcome {
         self.unresolved_pins |= other.unresolved_pins;
         self.pending_conflicts.extend(other.pending_conflicts);
         self.missing_branches.extend(other.missing_branches);
+        self.reconciling.extend(other.reconciling);
     }
 }
 
@@ -4372,6 +4417,7 @@ async fn write_repository_merge(
     reached: &mut FirstReaches,
 ) -> Result<(Hash, Option<ConflictRealizeContext>, LinkMergeOutcome), MergeError> {
     let link_branch = merge.source.current_branch;
+    let built_on = merge.source.current_signature;
     let result = apply_prepared_merge(
         link_context.clone(),
         write.token,
@@ -4396,6 +4442,9 @@ async fn write_repository_merge(
         None => (result.signature, LinkMergeOutcome::default()),
     };
     outcome.has_conflicts |= result.has_conflicts;
+    if result.state_staged.reconciles_divergent_history(built_on) {
+        outcome.reconciling.push((link_context.clone(), signature));
+    }
     Ok((signature, result.conflict_context, outcome))
 }
 
@@ -6011,6 +6060,7 @@ async fn finalize_main_merge(
     (state_base, state_source, chosen): (&Arc<State>, &Arc<State>, &[NodeID]),
     dry_run: bool,
 ) -> Result<Hash, MergeError> {
+    let staged_on = main_merge.source.current_signature;
     let MergeRepositoryResult {
         signature: _,
         mut has_conflicts,
@@ -6210,7 +6260,42 @@ async fn finalize_main_merge(
         return auto_commit_merge(repository, token, options).await;
     }
 
+    read_ahead_of_commit(&repository, &state_staged, staged_on).await;
+    read_ahead_of_links(&nested.reconciling).await;
     Ok(state_staged.revision())
+}
+
+/// [Reads ahead](read_ahead) of the commit of `state`, a merge staged on `built_on` and left staged,
+/// where it [reconciles divergent history](State::reconciles_divergent_history).
+async fn read_ahead_of_commit(repository: &Arc<RepositoryContext>, state: &State, built_on: Hash) {
+    if state.reconciles_divergent_history(built_on) {
+        read_ahead(repository, state.revision()).await;
+    }
+}
+
+/// [Reads ahead](read_ahead) of the commits of `merges`, the linked repositories' merges that
+/// [reconcile divergent history](LinkMergeOutcome::reconciling), where the merge is left staged: one
+/// that commits at once commits them too. Reads [`link::MAX_CONCURRENT_LINK_TASKS`] repositories at
+/// once, whose fetches share the connection's cap on gets in flight.
+async fn read_ahead_of_links(merges: &[(Arc<RepositoryContext>, Hash)]) {
+    futures::stream::iter(merges)
+        .for_each_concurrent(link::MAX_CONCURRENT_LINK_TASKS, |(repository, merge)| {
+            read_ahead(repository, *merge)
+        })
+        .await;
+}
+
+/// Reads what the commit of `merge`, a merge that reconciles divergent history, reads of its trees
+/// to record the first parent's history as it is staged ([`commit::read_ahead_of_weave`]), so that
+/// the local store holds it for a commit without the remote. Reads nothing in a dry run or where the
+/// repository can't fetch. What a failed read leaves out is left to the commit.
+async fn read_ahead(repository: &Arc<RepositoryContext>, merge: Hash) {
+    if execution_context().globals().dry_run() || !immutable::may_cache(repository) {
+        return;
+    }
+    if let Err(error) = Box::pin(commit::read_ahead_of_weave(repository, merge)).await {
+        lore_debug!("Reading ahead of the commit of a staged merge failed: {error}");
+    }
 }
 
 /// Leaves out of `link_messages` each message whose path `state_staged`, the merge's result,

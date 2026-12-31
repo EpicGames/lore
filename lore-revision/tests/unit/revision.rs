@@ -36,6 +36,7 @@ use crate::helper::node_at;
 mod case_rename;
 mod caught_up;
 mod diff;
+mod diverged_history;
 mod file_id_churn;
 mod file_unmergeable;
 mod held_before_replacement;

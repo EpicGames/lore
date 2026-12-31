@@ -30,7 +30,10 @@ from link_helpers import (
 )
 from lore_parsers import find_status_entry, parse_jsonl, parse_status_json
 from test_nested_repository import _create_nested_repository
+from test_sync import NODES_PER_BLOCK
 from test_utils import assert_in_sync, has_pending_merge, read_text, registered_links
+
+from lore import Lore
 
 pytestmark = pytest.mark.own_vfs(
     "links a repository, which a virtual clone does not hold"
@@ -1481,3 +1484,106 @@ def test_link_merge_folder_conflict_is_resolved_with_a_nested_mount_below_it(
     assert urc.unresolved_paths() == {renamed, f"{renamed}/shared"}
     settle(f"{renamed}/shared")
     assert urc.unresolved_paths() == set(), "the resolve must settle the folder"
+
+
+@pytest.mark.smoke
+def test_link_merge_of_diverged_pins_keeps_an_edit_both_sides_merged(new_lore_repo):
+    """
+    Two users of the main branch each merge a branch that edited a file in a linked repository, and
+    the first pushes the merge with another change in the link on top. The second syncs and merges
+    the link, whose pins diverged. The history of the file is the one the first user has, with the
+    merge that brought the edit in.
+    """
+    link_path = "linked/repo"
+    edited = f"{link_path}/link-file.txt"
+    urc, _link_repo = make_parent_with_link(
+        new_lore_repo, link_path, {"link-file.txt": "base\n"}
+    )
+    clone = urc.clone()
+    urc.branch_create("feature")
+    urc.write_commit_push("Draft", {edited: "draft\n"})
+    urc.write_commit_push("Edit", {edited: "edited\n"})
+    urc.branch_switch("main")
+    urc.write_commit_push("Main", {f"{link_path}/main.txt": "main\n"})
+    clone.sync()
+
+    urc.branch_merge_start("feature", message="Merge")
+    urc.write_commit_push("Other", {f"{link_path}/other.txt": "other\n"})
+    clone.branch_merge_start("feature", message="Merge")
+    clone.sync()
+    clone.branch_merge_start("main", link=link_path, message="Merge the link")
+    clone.push()
+
+    def history(repo: Lore) -> list[tuple[str, str]]:
+        entries = parse_jsonl(repo.file_history(edited, json=True), "fileHistory")
+        return [(entry["revision"], entry["action"]) for entry in entries]
+
+    assert [action for _, action in history(urc)] == ["keep", "add"]
+    assert history(clone) == history(urc)
+
+
+@pytest.mark.smoke
+@pytest.mark.parametrize("left_staged", ["alone", "for a conflict", "for its conflict"])
+def test_a_staged_link_merge_of_diverged_pins_commits_offline(
+    new_lore_repo, scratch_dir, left_staged
+):
+    """
+    An instance over a store that also serves the linked repository merges a link whose pins diverged,
+    and the merge is left staged: the link's merge alone and uncommitted, or that of the main
+    repository, which conflicts there or in the link. It commits without the remote. In the link, the
+    remote deleted a directory and reverted that, which gives the directory a node ID in a later node
+    block, one whose histories both lines share. The directory keeps the history the remote has.
+    """
+    link_path = "linked/repo"
+    urc, link_repo = make_parent_with_link(
+        new_lore_repo, link_path, {"first.txt": "base", "local.txt": "base"}
+    )
+
+    def fill(name: str) -> None:
+        files = [f"{name}/{index}.txt" for index in range(NODES_PER_BLOCK)]
+        link_repo.write_commit_push(name, {path: path for path in files})
+
+    fill("one")
+    link_repo.write_commit_push("Back", {"back/file.txt": "file"})
+    fill("two")
+    link_repo.write_commit_push("Edit", {"local.txt": "edited"})
+    urc.link_update(link_path)
+    urc.write_commit_push("Top", {"top.txt": "base"})
+    store = str(scratch_dir("store"))
+    urc.shared_store_create(urc.remote, path=store)
+    clone = urc.clone(use_shared_store=True, shared_store_path=store)
+    link_repo.clone(use_shared_store=True, shared_store_path=store)
+
+    link_repo.rmtree("back")
+    link_repo.stage(scan=True)
+    link_repo.commit("Delete")
+    deleted = link_repo.branch_info("main").local_latest
+    link_repo.revision_revert(deleted, message="Bring it back")
+    link_repo.write_commit_push("Remote", {"first.txt": "remote"})
+    urc.link_update(link_path)
+    urc.write_commit_push("Remote", {"top.txt": "remote"})
+
+    conflicted = {
+        "for a conflict": "top.txt",
+        "for its conflict": f"{link_path}/first.txt",
+    }.get(left_staged)
+    local = {f"{link_path}/local.txt": "local"}
+    if conflicted:
+        local[conflicted] = "local"
+    clone.write_files(local)
+    clone.stage(scan=True)
+    clone.commit("Local")
+    clone.branch_merge_start(
+        "main", link=None if conflicted else link_path, message="Merge", no_commit=True
+    )
+    if conflicted:
+        clone.write_files({conflicted: "resolved"})
+        clone.branch_merge_resolve(conflicted, offline=True)
+    clone.commit("Merge", offline=True)
+
+    def history(repo: Lore, path: str) -> list[tuple[str, str]]:
+        entries = parse_jsonl(repo.file_history(path, json=True), "fileHistory")
+        return [(entry["revision"], entry["action"]) for entry in entries]
+
+    for path in ("back", "back/file.txt"):
+        assert history(clone, f"{link_path}/{path}") == history(link_repo, path), path

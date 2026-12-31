@@ -5,10 +5,12 @@
 //! the file's content.
 //!
 //! Committing a revision records, in its file metadata, the last change of each node on the line of
-//! each parent, as of that parent: `revision[0]` and `node[0]` for the first parent, or, for a node
-//! a tree built from the other parent neither changed nor took a change of the first parent's
-//! into, for the line of that tree; `revision[1]` and `node[1]` for the second. A revision's own
-//! changes are recorded in its delta alone, until a revision is committed on top of it.
+//! each parent, as of that parent: `revision[0]` and `node[0]` for the first parent, `revision[1]`
+//! and `node[1]` for the second. A merge whose tree was built from its other parent, as a sync of a
+//! divergent branch commits, records the line of that tree in the first slot of a node that line
+//! alone changed. Stored merges can do so for a node both lines hold alike too, so a reader can't
+//! take the first slot of such a merge for the first parent's line. A revision's own changes are
+//! recorded in its delta alone, until a revision is committed on top of it.
 
 use std::sync::Arc;
 
@@ -64,8 +66,8 @@ pub struct LastModified {
 /// A change the delta of `state` records answers `state` ([`State::node_change`], which scans the
 /// delta and passes over deletions). Otherwise the file metadata of `state` answers the last
 /// change its first slot records (`revision[0]`): on the first parent's line, or, for a tree built
-/// from the other parent, on that tree's line. Costs one read of the delta and, where it doesn't
-/// name the node, one file metadata block.
+/// from the other parent, possibly on that tree's line. Costs one read of the delta and, where it
+/// doesn't name the node, one file metadata block.
 pub async fn last_modified_revision(
     repository: &Arc<RepositoryContext>,
     state: &State,
@@ -159,7 +161,7 @@ impl DeltaNodes {
 
     /// The changes `entries`, a delta in its order, records.
     #[lore_macro::test_pub]
-    fn of_entries(entries: &[NodeDelta]) -> Self {
+    pub(crate) fn of_entries(entries: &[NodeDelta]) -> Self {
         let mut first: Vec<(NodeID, u32)> = (0u32..)
             .zip(entries)
             .filter(|(_, entry)| entry.action != crate::change::FileAction::Delete as u16)
@@ -229,8 +231,8 @@ pub struct ProducingRevision {
 /// file without a merge, authored it. A merge whose first slot's revision, tree or node block the
 /// store no longer holds counts as only carrying the content, as does a merge that kept its first
 /// side's content. A merge built from its other parent, as a sync of a divergent branch commits,
-/// records its first slot on that parent's line, so where it took the file from that line it
-/// counts as only carrying it.
+/// records the first slot of a file that parent's line alone changed on that line, so it counts as
+/// only carrying the file.
 ///
 /// The caller of a conclusion starts the lookup, as `state`, at the holder branch's revision that a
 /// push carrying the holder's work to another branch carries, its second parent, never the pushed

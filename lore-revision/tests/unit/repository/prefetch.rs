@@ -10,6 +10,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use futures::FutureExt;
+use lore_base::error::Disconnected;
 use lore_base::runtime::LORE_CONTEXT;
 use lore_base::test_util::TempDir;
 use lore_base::types::Address;
@@ -50,6 +51,8 @@ use crate::immutable::serving::until;
 use crate::paged_remote::ClientStores;
 use crate::paged_remote::PagedRemote;
 use crate::paged_remote::Reads;
+use crate::paged_remote::Request;
+use crate::paged_remote::Requests;
 use crate::paged_remote::client_on_storage;
 use crate::paged_remote::client_stores;
 use crate::paged_remote::counted_client_stores;
@@ -891,6 +894,131 @@ async fn a_whole_tree_diff_fetches_the_blocks_its_trees_differ_in_ahead_of_its_w
                 holders,
                 "the diff left the client held"
             );
+        })
+        .await;
+}
+
+/// The comparison of two trees names each index at which they store another node block or another
+/// file-metadata block, and fetches the blocks both trees hold there in one round trip, each node
+/// block's name table after it: the node blocks, one where the two share it, and the file-metadata
+/// blocks that differ. The second revision changes one file, so its node block differs there. Its
+/// file metadata records the first revision's adds, so each of its file-metadata blocks differs.
+#[tokio::test]
+async fn a_comparison_of_two_trees_fetches_the_blocks_they_differ_in_together() {
+    LORE_CONTEXT
+        .scope(setup_test_execution(), async {
+            let revisions = two_revisions_in_memory().await;
+            let lists = async |revision| {
+                let (nodes, file_metadata) = in_memory::revision_state(&revisions.source, revision)
+                    .await
+                    .block_address_lists(revisions.source.clone())
+                    .await
+                    .expect("the source reads the block address lists");
+                [nodes, file_metadata].map(|list| list.as_type_slice::<Hash>().to_vec())
+            };
+            let (from, to) = (lists(revisions.first).await, lists(revisions.second).await);
+            let stored = |list: &[Hash], index: usize| {
+                list.get(index)
+                    .filter(|hash| !hash.is_zero())
+                    .map(|hash| Address::zero_context_hash(*hash))
+            };
+            let mut expected = Vec::new();
+            let (mut blocks, mut node_blocks) = (BTreeSet::new(), BTreeSet::new());
+            for index in 0..to[0].len() {
+                let differ = |list: usize| stored(&from[list], index) != stored(&to[list], index);
+                if differ(0) || differ(1) {
+                    expected.push(DifferingBlock {
+                        index,
+                        nodes: differ(0),
+                        file_metadata: differ(1),
+                    });
+                    node_blocks.extend(stored(&from[0], index));
+                    node_blocks.extend(stored(&to[0], index));
+                    if differ(1) {
+                        blocks.extend(stored(&from[1], index));
+                        blocks.extend(stored(&to[1], index));
+                    }
+                }
+            }
+            blocks.extend(&node_blocks);
+            let name_tables = name_tables_of(&revisions.source, &node_blocks).await;
+            assert!(!name_tables.is_empty(), "the blocks name no name table");
+            assert!(expected.len() > 1, "the two trees differ in several blocks");
+
+            let requests = Arc::new(Requests::default());
+            let (client, _remote, from, to) = revisions
+                .on_a_cold_client(Serving::recording(requests.clone()))
+                .await;
+            let differing = fetch_differing_blocks(&client, &from, &to)
+                .await
+                .expect("the comparison");
+            assert_eq!(differing, expected);
+            let recorded = requests.recorded();
+            let (mut asked, mut depths) = (BTreeSet::new(), BTreeSet::new());
+            for &(request, depth) in &recorded {
+                if let Request::Get(address) = request
+                    && blocks.contains(&address)
+                {
+                    asked.insert(address);
+                    depths.insert(depth);
+                }
+            }
+            assert_eq!(asked, blocks, "the blocks asked of the remote");
+            assert_eq!(depths.len(), 1, "one round trip: {recorded:?}");
+            for name_table in name_tables {
+                let request = |&(request, _): &_| request == Request::Get(name_table);
+                assert!(
+                    recorded.iter().any(request),
+                    "{name_table} is not asked for"
+                );
+            }
+
+            fetch_differing_blocks(&client, &from, &to)
+                .await
+                .expect("the comparison");
+            assert_eq!(
+                requests.recorded().len(),
+                recorded.len(),
+                "the local store holds every block"
+            );
+
+            let requests = Arc::new(Requests::default());
+            let (client, _remote, from, to) = revisions
+                .on_a_cold_client(Serving::recording(requests.clone()))
+                .await;
+            let differing = fetch_differing_blocks_in_chunks(&client, &from, &to, 1)
+                .await
+                .expect("the comparison in chunks");
+            assert_eq!(differing, expected);
+            let fetched: BTreeSet<_> = requests
+                .recorded()
+                .into_iter()
+                .filter_map(|(request, _)| match request {
+                    Request::Get(address) => Some(address),
+                    Request::List(_) => None,
+                })
+                .filter(|address| blocks.contains(address))
+                .collect();
+            assert_eq!(fetched, blocks, "every chunk is fetched");
+
+            let stopped = Arc::new(AtomicBool::new(false));
+            let (client, _remote, from, to) = revisions
+                .on_a_cold_client(Serving::stopping(
+                    stopped.clone(),
+                    ProtocolError::from(Disconnected),
+                ))
+                .await;
+            for state in [&from, &to] {
+                state
+                    .block_address_lists(client.clone())
+                    .await
+                    .expect("the client reads the block address lists");
+            }
+            stopped.store(true, Ordering::SeqCst);
+            let differing = fetch_differing_blocks(&client, &from, &to)
+                .await
+                .expect("a comparison whose fetches fail");
+            assert_eq!(differing, expected, "the reads are left the blocks");
         })
         .await;
 }

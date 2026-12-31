@@ -119,19 +119,22 @@ async fn diverged_from_the_remote_with_a_link(root: &Path) -> DivergedFromTheRem
 /// revision the local and the remote latest branched from, before it reports the revision it
 /// carries the working tree to, in the walk of the history from the remote latest, and just before
 /// the merge; in the merge, each taking a cancel, in the walks of the history between the local and
-/// the remote latest, the search for their common ancestor and the three-way diff, and at the check
+/// the remote latest, the search for their common ancestor and the three-way diff, before the fetch
+/// beside that diff of the blocks in which the local and the remote latest differ, and at the check
 /// before the apply; and, where it takes no cancel, in the realize of the apply, between the
 /// fragments of the file it writes, and in the commit of the merge, the fragments of the file it
-/// commits, each change its history weave takes from either parent, and its read of the second
-/// parent, included.
+/// commits, each change its history weave takes from either parent, its read of the second parent,
+/// the fetch of the blocks in which the merged tree and the remote latest differ, and the one block
+/// there is, once for its directories and once for its histories, included.
 const SYNC_MERGE_CHECKS: Checks = Checks {
     counted: &[
         ("lore-revision/src/branch.rs", 6),
         ("lore-revision/src/branch/merge.rs", 1),
-        ("lore-revision/src/commit.rs", 36),
+        ("lore-revision/src/commit.rs", 38),
         ("lore-revision/src/find.rs", 3),
         ("lore-revision/src/fs/realize.rs", 8),
         ("lore-revision/src/history.rs", 1),
+        ("lore-revision/src/repository/prefetch.rs", 2),
         ("lore-revision/src/revision.rs", 1),
         ("lore-revision/src/revision/sync.rs", 2),
         ("lore-revision/src/state/diff.rs", 10),
@@ -143,6 +146,7 @@ const SYNC_MERGE_CHECKS: Checks = Checks {
         ("lore-revision/src/branch/merge.rs", 1),
         ("lore-revision/src/find.rs", 3),
         ("lore-revision/src/history.rs", 1),
+        ("lore-revision/src/repository/prefetch.rs", 1),
         ("lore-revision/src/revision.rs", 1),
         ("lore-revision/src/revision/sync.rs", 2),
         ("lore-revision/src/state/diff.rs", 6),
@@ -172,10 +176,11 @@ const SYNC_MERGE_CARRYING_CHECKS: Checks = Checks {
     counted: &[
         ("lore-revision/src/branch.rs", 6),
         ("lore-revision/src/branch/merge.rs", 2),
-        ("lore-revision/src/commit.rs", 36),
+        ("lore-revision/src/commit.rs", 38),
         ("lore-revision/src/find.rs", 3),
         ("lore-revision/src/fs/realize.rs", 8),
         ("lore-revision/src/history.rs", 1),
+        ("lore-revision/src/repository/prefetch.rs", 2),
         ("lore-revision/src/revision.rs", 1),
         ("lore-revision/src/revision/sync.rs", 2),
         ("lore-revision/src/state/diff.rs", 10),
@@ -187,6 +192,7 @@ const SYNC_MERGE_CARRYING_CHECKS: Checks = Checks {
         ("lore-revision/src/branch/merge.rs", 2),
         ("lore-revision/src/find.rs", 3),
         ("lore-revision/src/history.rs", 1),
+        ("lore-revision/src/repository/prefetch.rs", 1),
         ("lore-revision/src/revision.rs", 1),
         ("lore-revision/src/revision/sync.rs", 2),
         ("lore-revision/src/state/diff.rs", 6),
@@ -195,6 +201,7 @@ const SYNC_MERGE_CARRYING_CHECKS: Checks = Checks {
         ("lore-revision/src/branch.rs", 6),
         ("lore-revision/src/branch/merge.rs", 1),
         ("lore-revision/src/find.rs", 2),
+        ("lore-revision/src/repository/prefetch.rs", 1),
         ("lore-revision/src/revision.rs", 1),
         ("lore-revision/src/state/diff.rs", 6),
     ],
@@ -218,18 +225,22 @@ async fn the_sweep_stops_a_sync_that_merges_carrying_dirty_marks_only_before_the
 
 /// Where a sync whose merge stops on a conflict checks: before the apply, each taking a cancel,
 /// where a sync whose merge commits checks, and at more checks of the three-way diff; and, where it
-/// takes no cancel, in the realize of the apply and between the fragments of the file it writes.
-/// The merge commits nothing.
+/// takes no cancel, in the realize of the apply, between the fragments of the file it writes, and as
+/// it reads ahead of the commit: in the diff of the staged tree against the remote latest, before the
+/// fetch of the blocks in which the two differ, and in the history weave of the staged tree, where the
+/// weave of a merge that commits checks. The merge commits nothing.
 const SYNC_MERGE_CONFLICT_CHECKS: Checks = Checks {
     counted: &[
         ("lore-revision/src/branch.rs", 6),
         ("lore-revision/src/branch/merge.rs", 1),
+        ("lore-revision/src/commit.rs", 15),
         ("lore-revision/src/find.rs", 3),
         ("lore-revision/src/fs/realize.rs", 8),
         ("lore-revision/src/history.rs", 1),
+        ("lore-revision/src/repository/prefetch.rs", 2),
         ("lore-revision/src/revision.rs", 4),
         ("lore-revision/src/revision/sync.rs", 2),
-        ("lore-revision/src/state/diff.rs", 10),
+        ("lore-revision/src/state/diff.rs", 20),
         ("lore-storage/src/defragment.rs", 16),
     ],
     cancelled: &[
@@ -237,6 +248,7 @@ const SYNC_MERGE_CONFLICT_CHECKS: Checks = Checks {
         ("lore-revision/src/branch/merge.rs", 1),
         ("lore-revision/src/find.rs", 3),
         ("lore-revision/src/history.rs", 1),
+        ("lore-revision/src/repository/prefetch.rs", 1),
         ("lore-revision/src/revision.rs", 4),
         ("lore-revision/src/revision/sync.rs", 2),
         ("lore-revision/src/state/diff.rs", 10),
@@ -260,16 +272,19 @@ async fn the_sweep_stops_a_sync_that_merges_with_a_conflict_before_the_merge_app
 }
 
 /// Where a sync that merges on an instance with a link checks: as a sync that merges on an instance
-/// with none, and at six more checks in the commit of the merge, one of them before the link's
-/// change its history weave takes, where it takes no cancel.
+/// with none, and at seven more checks in the commit of the merge, one of them before the link's
+/// change its history weave takes, and one before the pair of blocks between which the directory and
+/// the file the remote added, which hold each other's node IDs in the merged tree, take their
+/// history, where it takes no cancel.
 const SYNC_MERGE_LINK_CHECKS: Checks = Checks {
     counted: &[
         ("lore-revision/src/branch.rs", 6),
         ("lore-revision/src/branch/merge.rs", 1),
-        ("lore-revision/src/commit.rs", 42),
+        ("lore-revision/src/commit.rs", 45),
         ("lore-revision/src/find.rs", 3),
         ("lore-revision/src/fs/realize.rs", 8),
         ("lore-revision/src/history.rs", 1),
+        ("lore-revision/src/repository/prefetch.rs", 2),
         ("lore-revision/src/revision.rs", 1),
         ("lore-revision/src/revision/sync.rs", 2),
         ("lore-revision/src/state/diff.rs", 10),
@@ -281,6 +296,7 @@ const SYNC_MERGE_LINK_CHECKS: Checks = Checks {
         ("lore-revision/src/branch/merge.rs", 1),
         ("lore-revision/src/find.rs", 3),
         ("lore-revision/src/history.rs", 1),
+        ("lore-revision/src/repository/prefetch.rs", 1),
         ("lore-revision/src/revision.rs", 1),
         ("lore-revision/src/revision/sync.rs", 2),
         ("lore-revision/src/state/diff.rs", 6),

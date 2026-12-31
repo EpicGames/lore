@@ -1343,9 +1343,9 @@ async fn a_file_a_merge_added_is_followed_on_the_side_it_came_from() {
     .await;
 }
 
-/// Commits the merge a diverged sync makes of `fetched`, the main branch's latest a sync fetched,
-/// into `local`, the revision the instance stands on, answering it.
-pub(super) async fn commit_diverged_sync(instance: &Instance, local: Hash, fetched: Hash) -> Hash {
+/// Stages the merge a diverged sync makes of `fetched`, the main branch's latest a sync fetched,
+/// into `local`, the revision the instance stands on.
+pub(super) async fn start_diverged_sync(instance: &Instance, local: Hash, fetched: Hash) {
     branch::store_latest(
         instance.repository.clone(),
         instance.main,
@@ -1367,6 +1367,12 @@ pub(super) async fn commit_diverged_sync(instance: &Instance, local: Hash, fetch
     )
     .await
     .expect("Failed to store the local latest");
+}
+
+/// Commits the merge a diverged sync makes of `fetched` into `local` ([`start_diverged_sync`]),
+/// answering it.
+pub(super) async fn commit_diverged_sync(instance: &Instance, local: Hash, fetched: Hash) -> Hash {
+    start_diverged_sync(instance, local, fetched).await;
     commit(instance, "Merge")
         .await
         .expect("Failed to commit the merge")

@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: MIT
 import logging
 import os
+import re
 import shutil
 import sys
 import time
@@ -27,6 +28,9 @@ from test_utils import is_executable, status_revisions, to_posix
 from lore import Lore
 
 logger = logging.getLogger(__name__)
+
+# The nodes a node block holds, `BLOCK_NODE_COUNT` in `lore-revision`.
+NODES_PER_BLOCK = 512
 
 
 @pytest.mark.own_vfs("re-clones over the files an ordinary clone leaves on disk")
@@ -1801,6 +1805,341 @@ def test_sync_merge_of_divergent_history_keeps_the_remote_change_before_its_late
 
     history = _file_history(clone, "changed.txt")
     assert [entry["revision"] for entry in history] == [remote_change, base]
+
+
+@pytest.mark.smoke
+def test_sync_merge_of_divergent_history_keeps_an_edit_both_sides_merged(new_lore_repo):
+    """
+    Two users of the main branch each merge a branch that edited a file, and the first pushes the
+    merge with another change on top. The second syncs, which merges the two lines, and pushes. The
+    history of the file is the one the remote had before, with the merge that brought the edit in,
+    and an edit after the sync leaves it listed.
+    """
+    repo: Lore = new_lore_repo()
+    repo.write_commit_push("Add", {"edited.txt": "first"})
+    added = repo.branch_info("main").local_latest
+    clone = repo.clone()
+
+    repo.branch_create("feature")
+    repo.write_commit_push("Edit", {"edited.txt": "second"})
+    repo.branch_switch("main")
+    repo.branch_merge("feature", message="Merge")
+    merged = repo.branch_info("main").local_latest
+    repo.write_commit_push("Other", {"other.txt": "other"})
+    remote_latest = repo.branch_info("main").local_latest
+
+    clone.branch_merge("feature", message="Merge")
+    local_latest = clone.branch_info("main").local_latest
+    clone.sync()
+    synced = clone.branch_info("main").local_latest
+    assert clone.revision_info(synced).merge.split() == [remote_latest, local_latest]
+    clone.push()
+
+    def revisions(repo: Lore) -> list[str]:
+        return [entry["revision"] for entry in _file_history(repo, "edited.txt")]
+
+    assert revisions(clone) == [merged, added]
+    clone.write_commit_push("Edit again", {"edited.txt": "third"})
+    edited = clone.branch_info("main").local_latest
+    repo.sync()
+    assert revisions(repo) == [edited, merged, added]
+
+
+@pytest.mark.smoke
+def test_sync_merge_of_many_files_with_other_node_ids_keeps_the_remote_history(
+    new_lore_repo,
+):
+    """
+    Two users merge a branch that added files over several node blocks, then its edit of them. The
+    first had added other files before, so each node block of the remote holds files of two node
+    blocks of the local latest. The second syncs, which merges the two lines. Each file has the
+    history the remote has of it, with the merge that brought the edit in.
+    """
+    repo: Lore = new_lore_repo()
+    repo.write_commit_push("Base", {"base.txt": "base"})
+    clone = repo.clone()
+    files = [f"files/{index}.txt" for index in range(3 * NODES_PER_BLOCK)]
+    repo.branch_create("feature")
+    repo.write_commit_push("Add", {path: path for path in files})
+    repo.branch_switch("main")
+    before = {f"before/{index}.txt": "before" for index in range(NODES_PER_BLOCK // 2)}
+    repo.write_commit_push("Before", before)
+    repo.branch_merge("feature", message="Merge the files")
+    clone.branch_merge("feature", message="Merge the files")
+    repo.branch_switch("feature")
+    repo.write_commit_push("Edit", dict.fromkeys(files, "edited"))
+    repo.branch_switch("main")
+    repo.branch_merge("feature", message="Merge the edit")
+    merged = repo.branch_info("main").local_latest
+    repo.write_commit_push("Other", {"other.txt": "other"})
+    clone.branch_merge("feature", message="Merge the edit")
+
+    clone.sync()
+    ids, remote_ids = _node_ids(clone), _node_ids(repo)
+    assert all(ids[path] != remote_ids[path] for path in files)
+    for path in files[:: NODES_PER_BLOCK // 4]:
+        history, remote_history = (
+            [entry["revision"] for entry in _file_history(user, path)]
+            for user in (clone, repo)
+        )
+        assert history == remote_history, path
+        assert history[0] == merged, path
+
+
+def _node_ids(repo: Lore) -> dict[str, int]:
+    """The node ID of each path of the current revision, a directory's with a slash at its end."""
+    nodes = re.findall(r"^(.+) id (\d+) parent ", repo.repository_dump(), re.MULTILINE)
+    return {path: int(node_id) for path, node_id in nodes}
+
+
+def _node_blocks(repo: Lore) -> dict[str, int]:
+    """The node block that holds each path `_node_ids` names."""
+    return {path: node_id // NODES_PER_BLOCK for path, node_id in _node_ids(repo).items()}
+
+
+@pytest.mark.smoke
+def test_a_conflicted_merge_of_divergent_history_commits_offline(new_lore_repo):
+    """
+    An instance prepared for working offline syncs divergent history, which stops at a conflict, and
+    commits the resolved merge without the remote. The remote edited a file and undid the edit, so
+    the file is in no change the merge takes, and it's in another node block than all of those. Its
+    history lists both remote revisions. Only the commit says it stored history.
+    """
+    repo: Lore = new_lore_repo()
+    repo.write_commit_push("Base", {"conflict.txt": "base"})
+    files = [f"many/{index}.txt" for index in range(NODES_PER_BLOCK)]
+    repo.write_commit_push("Add", {path: path for path in files})
+    added = repo.branch_info("main").local_latest
+    clone = repo.clone(cache=True)
+
+    blocks = _node_blocks(repo)
+    undone_path = max(files, key=blocks.__getitem__)
+    root_block = 0
+    assert blocks[undone_path] not in (root_block, blocks["conflict.txt"])
+    repo.write_commit_push("Edit", {undone_path: "edited"})
+    edited = repo.branch_info("main").local_latest
+    repo.write_commit_push("Undo", {undone_path: undone_path})
+    undone = repo.branch_info("main").local_latest
+    repo.write_commit_push("Remote", {"conflict.txt": "remote"})
+    clone.write_files({"conflict.txt": "local"})
+    clone.stage("conflict.txt")
+    clone.commit("Local")
+
+    stored = "Stored history"
+    assert stored not in clone.sync()
+    clone.write_files({"conflict.txt": "resolved"})
+    clone.branch_merge_resolve("conflict.txt", offline=True)
+    assert stored in clone.commit("Merge", offline=True)
+
+    history = [entry["revision"] for entry in _file_history(clone, undone_path)]
+    assert history == [undone, edited, added]
+
+
+@pytest.mark.smoke
+def test_a_conflicted_merge_with_a_directory_brought_back_commits_offline(new_lore_repo):
+    """
+    The remote deleted a directory and reverted that, which gives the directory a node ID in a later
+    node block, one whose histories both lines share. A sync stops at a conflict, and the resolved
+    merge commits without the remote. The directory has the history the remote has of it.
+    """
+    repo: Lore = new_lore_repo()
+
+    def fill(name: str) -> None:
+        files = [f"{name}/{index}.txt" for index in range(NODES_PER_BLOCK)]
+        repo.write_commit_push(name, {path: path for path in files})
+
+    repo.write_commit_push("Base", {"conflict.txt": "base", "edited.txt": "base"})
+    fill("first")
+    repo.write_commit_push("Add", {"back/file.txt": "file"})
+    fill("second")
+    repo.write_commit_push("Edit", {"edited.txt": "edited"})
+    clone = repo.clone()
+    before = _node_blocks(repo)["back/"]
+    repo.rmtree("back")
+    repo.stage(scan=True)
+    repo.commit("Delete")
+    repo.revision_revert(
+        repo.branch_info("main").local_latest, message="Bring it back"
+    )
+    assert _node_blocks(repo)["back/"] != before
+    repo.write_commit_push("Remote", {"conflict.txt": "remote"})
+    clone.write_files({"conflict.txt": "local"})
+    clone.stage("conflict.txt")
+    clone.commit("Local")
+
+    clone.sync()
+    clone.write_files({"conflict.txt": "resolved"})
+    clone.branch_merge_resolve("conflict.txt", offline=True)
+    clone.commit("Merge", offline=True)
+    for path in ("back", "back/file.txt"):
+        history, remote_history = (
+            [entry["revision"] for entry in _file_history(user, path)]
+            for user in (clone, repo)
+        )
+        assert history == remote_history, path
+
+
+@pytest.mark.smoke
+def test_a_merge_that_conflicts_with_a_deletion_commits_offline(new_lore_repo):
+    """
+    The remote deleted a file the instance edited, and then added another. A sync stops at the
+    conflict, and the merge that keeps the edit commits without the remote. The file the remote added
+    has the history the remote has of it.
+    """
+    repo: Lore = new_lore_repo()
+    repo.write_commit_push("Base", {"conflict.txt": "base", "other.txt": "other"})
+    clone = repo.clone(cache=True)
+    repo.remove_file("conflict.txt")
+    repo.stage(scan=True)
+    repo.commit("Delete")
+    repo.write_commit_push("Add", {"added.txt": "added"})
+    added = repo.branch_info("main").local_latest
+    clone.write_files({"conflict.txt": "local"})
+    clone.stage("conflict.txt")
+    clone.commit("Local")
+
+    clone.sync()
+    clone.branch_merge_resolve("conflict.txt", offline=True)
+    clone.commit("Merge", offline=True)
+    assert clone.read_files()["conflict.txt"] == "local"
+    history = [entry["revision"] for entry in _file_history(clone, "added.txt")]
+    assert history == [added]
+
+
+def _repo_with_a_nested_directory_blocks_apart(new_lore_repo) -> Lore:
+    """
+    A repository that holds `out/nested` in another node block than `out/nested/below`, which shares
+    one with `in.txt` and the directory `in`, and `conflict.txt` in a third.
+    """
+    repo: Lore = new_lore_repo()
+
+    def fill(name: str) -> None:
+        files = [f"out/{name}/{index}.txt" for index in range(NODES_PER_BLOCK)]
+        repo.write_commit_push(name, {path: path for path in files})
+
+    repo.write_commit_push("Base", {"conflict.txt": "base", "seen/file.txt": "seen"})
+    fill("first")
+    repo.write_commit_push("Nested", {"out/nested/file.txt": "file"})
+    fill("second")
+    below = {"out/nested/below/file.txt": "f", "in.txt": "in", "in/file.txt": "in"}
+    repo.write_commit_push("Below", below)
+    blocks = _node_blocks(repo)
+    assert blocks["out/nested/below/"] == blocks["in.txt"] == blocks["in/"]
+    assert len({blocks[path] for path in ("conflict.txt", "out/nested/", "in.txt")}) == 3
+    return repo
+
+
+@pytest.mark.smoke
+@pytest.mark.parametrize("renamed", [None, "before the sync", "beside the merge"])
+def test_a_conflicted_merge_in_a_clone_with_a_view_commits_offline(
+    new_lore_repo, scratch_dir, renamed
+):
+    """
+    An instance whose view leaves out a directory syncs divergent history, which stops at a conflict,
+    and commits the resolved merge without the remote. A directory below the one left out is in a
+    node block the remote changed, below one in a block both lines share. It keeps the history the
+    remote has of it, also where the instance renamed another directory, before the sync or beside
+    the merge, so that each is looked up by its path.
+    """
+    repo = _repo_with_a_nested_directory_blocks_apart(new_lore_repo)
+    view = scratch_dir("view")
+    with open(view, "w", encoding="utf-8") as view_file:
+        view_file.write("/out/\n")
+    clone = repo.clone(view=str(view))
+    assert not clone.file_exists("out")
+    repo.write_commit_push("Remote", {"in.txt": "remote", "conflict.txt": "remote"})
+
+    clone.write_files({"conflict.txt": "local"})
+    clone.stage("conflict.txt")
+
+    def rename() -> None:
+        clone.move("seen", "renamed")
+        clone.stage_move("seen", "renamed", offline=True)
+
+    if renamed == "before the sync":
+        rename()
+    clone.commit("Local")
+    clone.sync()
+    clone.write_files({"conflict.txt": "resolved"})
+    clone.branch_merge_resolve("conflict.txt", offline=True)
+    if renamed == "beside the merge":
+        rename()
+    clone.commit("Merge", offline=True)
+
+    def history(repo: Lore, path: str) -> list[str]:
+        return [entry["revision"] for entry in _file_history(repo, path)]
+
+    for path in ("out/nested/below", "out/nested/below/file.txt"):
+        assert history(clone, path) == history(repo, path), path
+
+
+@pytest.mark.smoke
+@pytest.mark.parametrize("renamed", ["before the sync", "beside the merge"])
+def test_a_conflicted_merge_with_a_change_in_another_block_commits_offline(
+    new_lore_repo, renamed
+):
+    """
+    A sync stops at a conflict, and a change staged beside the resolved merge, an edit or the rename of
+    a directory, is in a node block both lines had alike. A directory was renamed, so that each other
+    directory in that block, below one in a block both lines share, is looked up by its path. The merge
+    commits without the remote, and the directory keeps the history the remote has of it.
+    """
+    repo = _repo_with_a_nested_directory_blocks_apart(new_lore_repo)
+    repo.write_commit_push("Edit", {"conflict.txt": "base 2"})
+    clone = repo.clone()
+    repo.write_commit_push("Remote", {"conflict.txt": "remote"})
+    if renamed == "before the sync":
+        clone.move("seen", "renamed")
+        clone.stage_move("seen", "renamed", offline=True)
+    clone.write_files({"conflict.txt": "local"})
+    clone.stage("conflict.txt")
+    clone.commit("Local")
+
+    clone.sync()
+    clone.write_files({"conflict.txt": "resolved"})
+    clone.branch_merge_resolve("conflict.txt", offline=True)
+    if renamed == "before the sync":
+        clone.write_files({"in.txt": "beside"})
+        clone.stage("in.txt", offline=True)
+    else:
+        clone.move("in", "renamed")
+        clone.stage_move("in", "renamed", offline=True)
+    clone.commit("Merge", offline=True)
+
+    def history(repo: Lore, path: str) -> list[str]:
+        return [entry["revision"] for entry in _file_history(repo, path)]
+
+    for path in ("out/nested/below", "out/nested/below/file.txt"):
+        assert history(clone, path) == history(repo, path), path
+
+
+@pytest.mark.smoke
+def test_a_forced_commit_after_an_amend_needs_no_remote_in_a_clone_with_a_view(
+    new_lore_repo, scratch_dir
+):
+    """
+    Changes staged before an amend are on the revision the amend replaced, and a forced commit moves
+    them onto the amended one. In an instance whose view leaves out a directory, it does so offline.
+    """
+    repo = _repo_with_a_nested_directory_blocks_apart(new_lore_repo)
+    view = scratch_dir("view")
+    with open(view, "w", encoding="utf-8") as view_file:
+        view_file.write("/out/\n")
+    clone = repo.clone(view=str(view))
+    clone.write_files({"conflict.txt": "local"})
+    clone.stage("conflict.txt")
+    clone.commit("Local")
+    clone.write_files({"in.txt": "staged"})
+    clone.stage("in.txt")
+    clone.revision_amend("Amended", offline=True)
+    amended = clone.branch_info("main").local_latest
+
+    clone.commit("Forced", force=True, offline=True)
+    committed = clone.branch_info("main").local_latest
+    assert clone.revision_info(committed).parent.split() == [amended]
+    history = [entry["revision"] for entry in _file_history(clone, "in.txt")]
+    assert history[0] == committed
+    assert len(history) == 2
 
 
 @pytest.mark.smoke

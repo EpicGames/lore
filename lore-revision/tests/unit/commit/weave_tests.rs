@@ -1,15 +1,23 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
 use std::collections::HashMap;
+use std::ops::ControlFlow;
 use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 
+use lore_base::error::NothingStaged;
 use lore_base::runtime::LORE_CONTEXT;
 use lore_base::types::Address;
 use lore_base::types::Context;
 use lore_base::types::Hash;
+use lore_base::types::TypedBytes as _;
 use lore_revision::change::FileAction;
 use lore_revision::change::NodeChange;
 use lore_revision::change::NodeChangeState;
+use lore_revision::commit::CommitError;
+use lore_revision::commit::READS_IN_FLIGHT;
+use lore_revision::commit::read_in_order;
 use lore_revision::node::*;
 use lore_revision::repository::RepositoryContext;
 use lore_revision::state::ChangedFiles;
@@ -29,9 +37,12 @@ use crate::helper::in_memory::file;
 use crate::helper::in_memory::modify;
 use crate::helper::in_memory::revision_state;
 use crate::helper::in_memory::weave_as_divergent_merge;
+use crate::helper::in_memory::weave_as_divergent_merge_changing;
 use crate::helper::in_place;
 use crate::helper::node_history;
+use crate::helper::setup_test_execution;
 use crate::helper::test_store_create;
+use crate::paged_remote::counted_stores_over;
 
 /// The revision and the node in it that the first-parent history of `node_id` names.
 async fn first_parent_history(
@@ -40,6 +51,167 @@ async fn first_parent_history(
     node_id: NodeID,
 ) -> (Hash, NodeID) {
     node_history(repository, state, node_id, 0).await
+}
+
+/// The reads made in order run several at a time, no more than their bound, though the first ends
+/// last, and are answered in order. Once an answer breaks, or a read fails, while later reads run,
+/// none is started, those in flight end, and no other answer is taken.
+#[tokio::test]
+async fn reads_in_order_are_bounded_and_end_before_the_first_failure_is_answered() {
+    in_place(LORE_CONTEXT.scope(setup_test_execution(), async {
+        let count = 3 * READS_IN_FLIGHT;
+        for (ends_at, fails) in [(None, false), (Some(1), false), (Some(1), true)] {
+            let (started, ended, most) = <(AtomicUsize, AtomicUsize, AtomicUsize)>::default();
+            let read = async |item: usize| {
+                let running = started.fetch_add(1, Ordering::Relaxed) + 1;
+                most.fetch_max(running - ended.load(Ordering::Relaxed), Ordering::Relaxed);
+                let steps = if ends_at.is_none() {
+                    READS_IN_FLIGHT.saturating_sub(item)
+                } else {
+                    item
+                };
+                for _ in 0..=steps {
+                    tokio::task::yield_now().await;
+                }
+                ended.fetch_add(1, Ordering::Relaxed);
+                if fails && ends_at == Some(item) {
+                    Err(CommitError::from(NothingStaged))
+                } else {
+                    Ok(item)
+                }
+            };
+            let mut taken = Vec::new();
+            let outcome = read_in_order((0..count).collect(), read, |item| {
+                taken.push(item);
+                if ends_at == Some(item) {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                }
+            })
+            .await;
+            assert_eq!(
+                outcome.is_err_and(|error| error.is_nothing_staged()),
+                fails,
+                "{ends_at:?}"
+            );
+            let answered = ends_at.map_or(count, |last| last + usize::from(!fails));
+            assert_eq!(taken, (0..answered).collect::<Vec<_>>(), "{ends_at:?}");
+            assert_eq!(most.into_inner(), READS_IN_FLIGHT);
+            let started = started.into_inner();
+            assert_eq!(ended.into_inner(), started, "no read is left in flight");
+            assert_eq!(started < count, ends_at.is_some(), "{ends_at:?}");
+        }
+    }))
+    .await;
+}
+
+/// The weave of a merge of divergent history reads each file metadata block of the remote latest at
+/// most twice, and each of the merged tree at most three times, however many nodes in it take the
+/// remote's history and whatever the merge did to them. Here one block holds 300 directories the
+/// merge leaves as the remote holds them, below a directory in a block the two trees share, so that
+/// each is looked for in the remote latest. The local latest changed a file in that block, and the
+/// merge adds a file there, to another directory of the block.
+#[tokio::test]
+async fn weaving_a_merge_of_divergent_history_reads_each_block_a_few_times() {
+    const DIRECTORIES: usize = 300;
+    let (immutable, mutable, execution) = test_store_create().await.expect("creating the stores");
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let (stores, counting) = counted_stores_over(immutable, mutable);
+        let repository = in_memory::repository(stores.immutable.clone(), stores.mutable.clone());
+        let main = branch_id();
+        let state = State::new();
+        let files = async |state: &Arc<State>, prefix: &str, count: usize| {
+            let mut added = Vec::with_capacity(count);
+            for index in 0..count {
+                let name = format!("{prefix}{index}.txt");
+                let node = file(&name);
+                let node_id = add(state, repository.clone(), ROOT_NODE, node, &name).await;
+                added.push((node_id, node.address.context));
+            }
+            added
+        };
+        let first = files(&state, "first", BLOCK_NODE_COUNT - 1).await;
+        let quiet = add(
+            &state,
+            repository.clone(),
+            ROOT_NODE,
+            directory("quiet"),
+            "quiet",
+        )
+        .await;
+        files(&state, "second", BLOCK_NODE_COUNT - 1).await;
+        for index in 0..DIRECTORIES {
+            let name = format!("directory{index}");
+            add(&state, repository.clone(), quiet, directory(&name), &name).await;
+        }
+        let filled = add(
+            &state,
+            repository.clone(),
+            ROOT_NODE,
+            directory("filled"),
+            "filled",
+        )
+        .await;
+        let last = files(&state, "third", 1).await;
+        let base = commit(&repository, &state, Hash::default(), main).await;
+
+        let added = file("added.txt");
+        let filling = async |parent: Hash| {
+            let state = revision_state(&repository, parent).await;
+            let node = add(&state, repository.clone(), filled, added, "added.txt").await;
+            (state, node)
+        };
+        let (remote, _) = filling(base).await;
+        let remote_added = commit(&repository, &remote, base, branch_id()).await;
+        let remote_latest = edit(&repository, remote_added, &first[..1], 1).await;
+        let local_latest = edit(&repository, base, &last, 2).await;
+        let (merged, added) = filling(local_latest).await;
+        let (edited, context) = first[0];
+        let content = Address {
+            hash: Hash::from_u64(1),
+            context,
+        };
+        modify(
+            &merged,
+            &repository,
+            edited,
+            content,
+            NodeFlags::StagedModify,
+        )
+        .await;
+        let merged = commit(&repository, &merged, local_latest, branch_id()).await;
+        let filled_block = NodeBlock::index(filled);
+        assert_eq!(NodeBlock::index(added), filled_block);
+        assert_eq!(NodeBlock::index(last[0].0), filled_block);
+
+        let mut blocks = Vec::new();
+        for revision in [remote_latest, merged] {
+            let (_, file_metadata) = revision_state(&repository, revision)
+                .await
+                .block_address_lists(repository.clone())
+                .await
+                .expect("reading the block address lists");
+            blocks.push(file_metadata.as_type_slice::<Hash>().to_vec());
+        }
+        let shared = NodeBlock::index(quiet);
+        assert_eq!(blocks[0][shared], blocks[1][shared]);
+        assert_ne!(filled_block, shared);
+        for &block in blocks.iter().flatten() {
+            counting.count_reads_of(block);
+        }
+
+        let merging = [added, filled, edited];
+        let parents = (remote_latest, local_latest);
+        weave_as_divergent_merge_changing(&repository, merged, parents, &merging).await;
+        for (blocks, most) in blocks.into_iter().zip([2, 3]) {
+            for block in blocks {
+                let reads = counting.reads_of(block);
+                assert!(reads <= most, "{block} was read {reads} times");
+            }
+        }
+    }))
+    .await;
 }
 
 /// Both sides add a file after they diverge, and each takes the same node ID. The remote's add
@@ -96,7 +268,7 @@ async fn weaving_a_merge_of_divergent_history_records_the_remote_history_on_its_
             "remote.txt",
         )
         .await;
-        let merged = commit(&repository, &merged, local_latest, main).await;
+        let merged = commit(&repository, &merged, local_latest, branch_id()).await;
 
         let state =
             weave_as_divergent_merge(&repository, merged, remote_latest, local_latest).await;
@@ -186,7 +358,7 @@ async fn weaving_a_merge_of_divergent_history_records_the_remote_history_on_a_re
             "merged.txt",
         )
         .await;
-        let merged = commit(&repository, &merged, local_latest, main).await;
+        let merged = commit(&repository, &merged, local_latest, branch_id()).await;
 
         let state =
             weave_as_divergent_merge(&repository, merged, remote_latest, local_latest).await;
@@ -255,7 +427,7 @@ async fn weaving_a_merge_of_divergent_history_finds_a_file_numbered_past_the_mer
             "last.txt",
         )
         .await;
-        let merged = commit(&repository, &merged, local_latest, main).await;
+        let merged = commit(&repository, &merged, local_latest, branch_id()).await;
 
         let state =
             weave_as_divergent_merge(&repository, merged, remote_latest, local_latest).await;
@@ -373,7 +545,7 @@ async fn weaving_a_merge_of_divergent_history_carries_the_remote_history_before_
             NodeFlags::StagedModify | NodeFlags::StagedMerge,
         )
         .await;
-        let merged = commit(&repository, &merged, local_latest, main).await;
+        let merged = commit(&repository, &merged, local_latest, branch_id()).await;
 
         let state =
             weave_as_divergent_merge(&repository, merged, remote_latest, local_latest).await;
@@ -837,38 +1009,8 @@ async fn weaving_a_merge_gives_a_merged_link_the_second_parents_history_at_its_p
         let base = commit(&repository, &state, Hash::default(), branch_id()).await;
 
         let linked = lore_revision::lore::RepositoryId::from(uuid::Uuid::now_v7());
-        let pin = Hash::from_u64(0x77);
-        let adding_the_link = |parent: Hash, before: Option<&'static str>| {
-            let repository = repository.clone();
-            async move {
-                let state = revision_state(&repository, parent).await;
-                if let Some(name) = before {
-                    add(&state, repository.clone(), ROOT_NODE, file(name), name).await;
-                }
-                let mount = add(
-                    &state,
-                    repository.clone(),
-                    ROOT_NODE,
-                    in_memory::link_node("Lib", linked, pin),
-                    "Lib",
-                )
-                .await;
-                state
-                    .link_add(
-                        repository.clone(),
-                        linked,
-                        lore_base::types::BranchId::default(),
-                        pin,
-                        mount,
-                        lore_revision::link::LinkFlags::NoFlags,
-                    )
-                    .await
-                    .expect("registering the link");
-                (state, mount)
-            }
-        };
         let feature_branch = branch_id();
-        let (feature, link_in_feature) = adding_the_link(base, None).await;
+        let (feature, link_in_feature) = adding_a_link(&repository, base, linked, None).await;
         let link_added = commit(&repository, &feature, base, feature_branch).await;
         let feature = revision_state(&repository, link_added).await;
         add(
@@ -880,7 +1022,7 @@ async fn weaving_a_merge_gives_a_merged_link_the_second_parents_history_at_its_p
         )
         .await;
         let feature = commit(&repository, &feature, link_added, feature_branch).await;
-        let (merged, link_in_merge) = adding_the_link(base, Some("c.txt")).await;
+        let (merged, link_in_merge) = adding_a_link(&repository, base, linked, Some("c.txt")).await;
         let merged = commit(&repository, &merged, base, branch_id()).await;
         assert_ne!(
             link_in_merge, link_in_feature,
@@ -894,6 +1036,128 @@ async fn weaving_a_merge_gives_a_merged_link_the_second_parents_history_at_its_p
             (link_added, link_in_feature)
         );
     }))
+    .await;
+}
+
+/// The tree of `parent` with a link to `linked` added at `Lib`, after a file named `before` where
+/// one is given, and the node of the link.
+async fn adding_a_link(
+    repository: &Arc<RepositoryContext>,
+    parent: Hash,
+    linked: lore_revision::lore::RepositoryId,
+    before: Option<&'static str>,
+) -> (Arc<State>, NodeID) {
+    let pin = Hash::from_u64(0x77);
+    let state = revision_state(repository, parent).await;
+    if let Some(name) = before {
+        add(&state, repository.clone(), ROOT_NODE, file(name), name).await;
+    }
+    let link = in_memory::link_node("Lib", linked, pin);
+    let mount = add(&state, repository.clone(), ROOT_NODE, link, "Lib").await;
+    state
+        .link_add(
+            repository.clone(),
+            linked,
+            lore_base::types::BranchId::default(),
+            pin,
+            mount,
+            lore_revision::link::LinkFlags::NoFlags,
+        )
+        .await
+        .expect("registering the link");
+    (state, mount)
+}
+
+/// The weave of a merge of divergent history gives a link both lines added, which the merge leaves
+/// as the remote holds it, the history the remote latest holds for it, whether the link has one
+/// node ID in both trees or two.
+#[tokio::test]
+async fn weaving_a_merge_of_divergent_history_gives_a_link_both_lines_hold_the_remote_history() {
+    in_memory::run(|repository| async move {
+        let linked = lore_revision::lore::RepositoryId::from(uuid::Uuid::now_v7());
+        let with_file = async |state: Arc<State>, name: &'static str, parent: Hash| {
+            add(&state, repository.clone(), ROOT_NODE, file(name), name).await;
+            commit(&repository, &state, parent, branch_id()).await
+        };
+        let base = with_file(State::new(), "a.txt", Hash::default()).await;
+        let (remote, link_in_remote) = adding_a_link(&repository, base, linked, None).await;
+        let link_added = commit(&repository, &remote, base, branch_id()).await;
+        let remote = revision_state(&repository, link_added).await;
+        let remote_latest = with_file(remote, "b.txt", link_added).await;
+
+        for (before, shares_node_id) in [(None, true), (Some("c.txt"), false)] {
+            let (local, link) = adding_a_link(&repository, base, linked, before).await;
+            assert_eq!(link == link_in_remote, shares_node_id);
+            let local_latest = commit(&repository, &local, base, branch_id()).await;
+            let merged = revision_state(&repository, local_latest).await;
+            let merged = with_file(merged, "b.txt", local_latest).await;
+
+            let state =
+                weave_as_divergent_merge(&repository, merged, remote_latest, local_latest).await;
+            assert_eq!(
+                first_parent_history(&repository, &state, link).await,
+                (link_added, link_in_remote),
+                "sharing the node ID: {shares_node_id}"
+            );
+        }
+    })
+    .await;
+}
+
+/// The weave of a merge of divergent history gives a file with a zero file ID, which its path alone
+/// finds in the remote latest, the history the remote latest holds for it, where merging changed the
+/// file and where both lines changed it alike.
+#[tokio::test]
+async fn weaving_a_merge_of_divergent_history_gives_a_file_with_no_file_id_the_remote_history() {
+    in_memory::run(|repository| async move {
+        const NAMES: [&str; 3] = ["unnamed.txt", "remote.txt", "local.txt"];
+        let state = State::new();
+        let mut files = Vec::new();
+        for name in NAMES {
+            let mut node = file(name);
+            if name == NAMES[0] {
+                node.address.context = Context::default();
+            }
+            let node_id = add(&state, repository.clone(), ROOT_NODE, node, name).await;
+            files.push((node_id, node.address.context));
+        }
+        let base = commit(&repository, &state, Hash::default(), branch_id()).await;
+        let edited = edit(&repository, base, &files[..1], 1).await;
+        let remote_latest = edit(&repository, edited, &files[1..2], 2).await;
+        let (unnamed, context) = files[0];
+
+        for by_merging in [true, false] {
+            let mut local_latest = edit(&repository, base, &files[2..], 3).await;
+            if !by_merging {
+                local_latest = edit(&repository, local_latest, &files[..1], 1).await;
+            }
+            let merged = revision_state(&repository, local_latest).await;
+            let content = Address {
+                hash: Hash::from_u64(1),
+                context,
+            };
+            if by_merging {
+                modify(
+                    &merged,
+                    &repository,
+                    unnamed,
+                    content,
+                    NodeFlags::StagedModify,
+                )
+                .await;
+            }
+            let merged = commit(&repository, &merged, local_latest, branch_id()).await;
+            let merging: &[NodeID] = if by_merging { &[unnamed] } else { &[] };
+            let parents = (remote_latest, local_latest);
+            let state =
+                weave_as_divergent_merge_changing(&repository, merged, parents, merging).await;
+            assert_eq!(
+                first_parent_history(&repository, &state, unnamed).await,
+                (edited, unnamed),
+                "changed by merging {by_merging}"
+            );
+        }
+    })
     .await;
 }
 
