@@ -13,6 +13,7 @@ use lore_revision::branch;
 use lore_revision::filter::FilterMode;
 use lore_revision::instance;
 use lore_revision::link::LinkFlags;
+use lore_revision::lock::causal_client::moves::check_source_scope;
 use lore_revision::lock::causal_client::route::LockEntry;
 use lore_revision::lock::causal_client::route::NoEntry;
 use lore_revision::lock::causal_client::route::RouteError;
@@ -92,6 +93,16 @@ async fn branch_metadata(
     branch: BranchId,
     scope: Option<ScopeId>,
 ) -> Hash {
+    child_metadata(repository, branch, scope, None).await
+}
+
+/// [`branch_metadata`] of a branch created from `parent`, where it is given.
+async fn child_metadata(
+    repository: &Arc<RepositoryContext>,
+    branch: BranchId,
+    scope: Option<ScopeId>,
+    parent: Option<BranchId>,
+) -> Hash {
     let mut metadata = Metadata::new();
     branch::metadata_populate(
         &mut metadata,
@@ -100,7 +111,13 @@ async fn branch_metadata(
         branch::default_category(),
         "test",
         0,
-        Vec::new(),
+        parent
+            .map(|branch| lore_base::types::BranchPoint {
+                branch,
+                revision: Hash::default(),
+            })
+            .into_iter()
+            .collect(),
     )
     .expect("the branch metadata");
     if let Some(scope) = scope {
@@ -899,6 +916,115 @@ async fn a_branch_only_the_remote_knows_routes_to_its_scope_and_is_cached() {
             branch::scope_of(repository.clone(), branch).await.unwrap(),
             Some(scope)
         );
+    })
+    .await;
+}
+
+/// A move the server doesn't check is refused as invalid arguments where the source branch is in
+/// another scope than the branch that takes the locks, and passes where both are in one scope or
+/// neither the instance nor the remote knows the source. A branch the remote holds is in the scope
+/// the remote's metadata records, or in the default scope where that records none, whatever its
+/// parent's, and the check leaves the branch's local metadata as it is. A branch that isn't pushed
+/// is in the scope it names, or else in that of the first branch of its stack the remote holds.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_move_the_server_does_not_check_is_refused_from_another_scope() {
+    in_execution(async {
+        let [
+            main,
+            same,
+            apart,
+            back,
+            remote_only,
+            child,
+            back_child,
+            named,
+            unknown,
+        ] = std::array::from_fn(|_| in_memory::branch_id());
+        let isolated = Some(ScopeId::from(uuid::Uuid::now_v7()));
+        let pushed = [
+            (main, None, None),
+            (same, None, None),
+            (apart, isolated, None),
+            (back, None, Some(apart)),
+            (remote_only, isolated, None),
+        ];
+        let stores = repository().await;
+        let mut service = RefusingRevision::holding_none();
+        for (branch, scope, parent) in pushed {
+            let metadata = child_metadata(&stores, branch, scope, parent).await;
+            service.metadata_of.insert(branch, metadata);
+        }
+        let (repository, _tree) = routed_over(service, remote_only).await;
+        for (branch, scope, parent) in pushed {
+            let metadata = child_metadata(&repository, branch, scope, parent).await;
+            if branch != remote_only {
+                branch::mutable_store_metadata(repository.clone(), branch, metadata)
+                    .await
+                    .expect("the branch metadata recorded");
+            }
+        }
+        for (branch, scope, parent) in [
+            (child, None, apart),
+            (back_child, None, back),
+            (named, isolated, main),
+        ] {
+            let metadata = child_metadata(&repository, branch, scope, Some(parent)).await;
+            branch::mutable_store_metadata(repository.clone(), branch, metadata)
+                .await
+                .expect("the branch metadata recorded");
+        }
+
+        for (branch, from, passes) in [
+            (main, same, true),
+            (main, apart, false),
+            (main, back, true),
+            (apart, back, false),
+            (main, remote_only, false),
+            (child, apart, true),
+            (apart, child, true),
+            (child, main, false),
+            (main, child, false),
+            (main, back_child, true),
+            (apart, back_child, false),
+            (main, named, false),
+            (apart, named, true),
+            (main, unknown, true),
+        ] {
+            let checked = check_source_scope(&repository, branch, from).await;
+            assert_eq!(checked.is_ok(), passes, "{checked:?}");
+            assert!(checked.is_ok() || checked.is_err_and(|err| err.is_invalid_arguments()));
+        }
+        assert_eq!(
+            branch::scope_of(repository.clone(), remote_only)
+                .await
+                .unwrap(),
+            None
+        );
+    })
+    .await;
+}
+
+/// The check of a move's scopes fails as a read of either branch's metadata on the remote fails,
+/// though the instance knows both branches, rather than take what the instance knows.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_read_of_a_move_s_scopes_fails_the_check() {
+    in_execution(async {
+        let [branch, from] = std::array::from_fn(|_| in_memory::branch_id());
+        let metadata = branch_metadata(&repository().await, from, None).await;
+        for source_read in [false, true] {
+            let mut service = RefusingRevision::answering(BranchQueryAnswer::Disconnected);
+            if source_read {
+                service.metadata_of.insert(from, metadata);
+            }
+            let (repository, _tree) = routed_over(service, branch).await;
+            record_branch(&repository, &[repository.id], branch).await;
+            record_branch(&repository, &[repository.id], from).await;
+            let checked = check_source_scope(&repository, branch, from).await;
+            assert!(
+                checked.as_ref().is_err_and(|err| err.is_disconnected()),
+                "source read: {source_read}, {checked:?}"
+            );
+        }
     })
     .await;
 }

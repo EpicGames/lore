@@ -207,13 +207,13 @@ impl UnreadLatest {
 }
 
 /// Sends `resource_unlocked` for the confirmed locks of `unlocked`, as a release, a force-release
-/// or a reap of the stores reports them: per repository, holder branch and user, in parts built as
-/// the paths are read ([`NotificationPart`]), each resource named by [`lock_path`]. A reservation
-/// was never announced as locked, so its release isn't announced either. A lock whose path neither
-/// revision gives is left out, and the call logs how many were. A holder branch whose latest
-/// revision can't be read has its locks named at the revisions they were resolved against, and the
-/// call logs one warning with how many such branches there were and the first one's failure: one
-/// formatted message per call.
+/// or a reap of the stores reports them, or as a confirm moved them: per repository, holder branch
+/// and user, in parts built as the paths are read ([`NotificationPart`]), each resource named by
+/// [`lock_path`]. A reservation was never announced as locked, so its release isn't announced
+/// either. A lock whose path neither revision gives is left out, and the call logs how many were. A
+/// holder branch whose latest revision can't be read has its locks named at the revisions they were
+/// resolved against, and the call logs one warning with how many such branches there were and the
+/// first one's failure: one formatted message per call.
 ///
 /// Sorts `unlocked`, the confirmed locks first, by repository, branch, user and revision, and keeps
 /// every lock, so a caller can still answer for each. Reads each holder branch's latest revision
@@ -278,7 +278,7 @@ pub(crate) async fn notify_unlocked(
     if unnamed > 0 {
         warn!(
             unnamed,
-            "Released causal locks whose path no revision gave were not announced as unlocked"
+            "Causal locks that left their branch, whose path no revision gave, were not announced as unlocked"
         );
     }
     unread.log();

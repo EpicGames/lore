@@ -21,7 +21,9 @@ use crate::lock;
 use crate::lock::causal_client;
 use crate::lock::causal_client::LockSurface;
 use crate::lock::causal_client::acquisition::AcquirePolicy;
+use crate::lock::causal_client::acquisition::NamedBranch;
 use crate::lock::causal_client::lock_surface;
+use crate::lock::causal_client::moves;
 use crate::lock::causal_client::not_acquired_event;
 use crate::lock::causal_client::route;
 use crate::lock::file::release::unlock_original;
@@ -36,6 +38,7 @@ use crate::lore::Hash;
 use crate::lore::execution_context;
 use crate::lore_debug;
 use crate::lore_error;
+use crate::lore_info;
 use crate::lore_trace;
 use crate::repository::RepositoryContext;
 use crate::scope::ScopeId;
@@ -52,6 +55,10 @@ pub struct AcquireOptions {
     pub partial: bool,
     /// Under the causal lock service, ask for a lock the caught-up check finds indeterminate.
     pub override_indeterminate: bool,
+    /// Under the causal lock service, the branch, by name or id, whose locks for the caller move
+    /// to `branch`: those on `paths`, or every one in the repository, and no new lock, where `paths`
+    /// is empty. Empty moves none.
+    pub branch_from: String,
 }
 
 #[error_set]
@@ -151,21 +158,23 @@ pub enum LoreLockFileNotAcquiredReason {
     Indeterminate = 5,
     /// The file's reservation lapsed before the acquisition confirmed it.
     NotConfirmed = 6,
-    /// The lock didn't move from the branch it was asked to move from.
+    /// The lock didn't move, as the branch it was asked to move from no longer held it for the
+    /// caller in the session the acquisition found.
     NotMoved = 7,
     /// The transaction the file was part of didn't take its lock: it was cancelled for another
     /// file's denial; it failed, was cancelled, or was refused at its confirm before taking the
     /// lock; it was refused at the server's cap where the cap couldn't cut it; or its confirm
-    /// failed and the file's lock reads back as not held.
+    /// failed and the branch reads back as not holding the file's lock.
     Cancelled = 8,
     /// The transaction the file would have been part of never opened, as the acquisition stopped
     /// before it.
     NotOpened = 9,
     /// The transaction's confirm failed, and the file's lock couldn't be read afterwards, or read
-    /// back as a reservation the confirm hadn't yet taken, or as held by the branch where the
-    /// caller's user id is empty, so whether the branch holds it is unknown; or, through the
-    /// original lock service, the release of the locks the call took didn't release it, so the
-    /// lock may remain held.
+    /// back as a reservation the confirm hadn't yet taken, as still held by the branch it moves
+    /// from where the confirm lost its connection or the server was unavailable, or as held by the
+    /// branch where the caller's user id is empty, so whether the branch holds it is unknown; or,
+    /// through the original lock service, the release of the locks the call took didn't release
+    /// it, so the lock may remain held.
     Unknown = 10,
 }
 
@@ -199,7 +208,8 @@ impl LoreLockFileNotAcquiredReason {
 #[derive(Clone, PartialEq, Serialize, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct LoreLockFileNotAcquiredEventData {
-    /// The path the call named the file by.
+    /// The path the call named the file by, or, where it named none, the path the instance's
+    /// revision holds the file at, or `file <file ID>` where it doesn't hold it.
     pub path: LoreString,
     /// The error code of the reason: `LORE_ERROR_CODE_LOCK_CONTENTION` for contention, a
     /// reservation that lapsed and a lock that didn't move, `LORE_ERROR_CODE_LOCK_CHAIN_BEHIND`,
@@ -232,15 +242,31 @@ pub struct LoreLockFileNotAcquiredEventData {
 /// stops the command, keeping what earlier parts took, and with `options.partial` every part keeps
 /// its grants.
 ///
+/// With `options.branch_from`, which needs the causal lock service, each lock that branch holds for
+/// the caller on the paths moves to the branch in the same acquisition, and with no paths every
+/// lock it holds for the caller in the repository does ([`moves::route_held`]); a path it holds no
+/// lock on is acquired as any is. With no paths the acquisition takes no new lock
+/// ([`AcquirePolicy::moves_only`]): it fails for a listed lock that leaves that branch before it
+/// moves, as [`LoreLockFileNotAcquiredReason::NotMoved`], and moves the others. A lock that moves
+/// stays the caller's, whoever `options.owner` names. A branch in another scope is refused as
+/// invalid arguments, by the server as an acquisition opens in the repository, and by the client
+/// where the move doesn't open its first acquisition there, or where the server doesn't hold the
+/// branch yet ([`moves::check_source_scope`]). A linked repository whose branches are in different
+/// scopes refuses as its own acquisition opens, which keeps the locks taken before.
+///
 /// A dry run reports every path the command would ask for, as the server alone decides which locks
-/// it would take, and contacts no remote.
+/// it would take, and contacts no remote, except to list the locks to move and compare the scopes
+/// where no path names them, and to resolve a branch the instance doesn't know. It fails as the
+/// command would for a file the instance's revision doesn't hold and, where no path names the locks
+/// to move, for a source branch in another scope.
 pub async fn acquire(
     repository: Arc<RepositoryContext>,
     options: AcquireOptions,
 ) -> Result<(), AcquireError> {
-    if execution_context().globals().dry_run() {
+    let moves = !options.branch_from.is_empty();
+    if execution_context().globals().dry_run() && !(moves && options.paths.is_empty()) {
         if let Some(resources) = original_resources(&repository, &options).await? {
-            report_would_acquire(&resources);
+            report_would_acquire(resources.into_keys().collect());
         }
         return Ok(());
     }
@@ -249,10 +275,14 @@ pub async fn acquire(
         .await
         .forward::<AcquireError>("Unable to acquire lock while offline");
     match remote {
+        Ok(remote) if moves && !remote.environment.causal_locks() => Err(InvalidArguments {
+            reason: "--from needs a server that serves causal locks".to_string(),
+        }
+        .into()),
         Ok(remote) if lock_surface(&remote.environment) == LockSurface::Causal => {
             acquire_causal(repository, remote, options).await
         }
-        Err(err) if err.is_cancelled() => Err(err),
+        Err(err) if moves || err.is_cancelled() => Err(err),
         remote => acquire_original(repository, remote, options).await,
     }
 }
@@ -274,6 +304,7 @@ async fn acquire_causal(
             .forward::<AcquireError>("Invalid branch")?
             .id
     };
+    let from = source_branch(&repository, options.branch_from, branch).await?;
     let owner = if options.owner.is_empty() {
         String::new()
     } else {
@@ -281,24 +312,115 @@ async fn acquire_causal(
             .await
             .forward::<AcquireError>("Failed to resolve user id from user name")?
     };
-    let paths = causal_client::relative_paths(&repository, options.paths.as_slice())
-        .forward::<AcquireError>("Invalid path")?;
-    let force = execution_context().globals().force();
-    let routes = route::route(&repository, &tree, branch, &paths, lock_path_filters(force))
-        .await
-        .forward::<AcquireError>("resolving the files to lock")?;
-    let caller = if owner.is_empty() {
-        causal_client::caller_user(&remote).await
-    } else {
-        None
+    let own = causal_client::OwnLocks::of(&remote);
+    let moves_only = from.is_some() && options.paths.is_empty();
+    let routes = match &from {
+        Some(from) if moves_only => {
+            Box::pin(moves::route_held(
+                &repository,
+                &remote,
+                &tree,
+                branch,
+                from.id,
+                &own,
+            ))
+            .await?
+        }
+        _ => {
+            let paths = causal_client::relative_paths(&repository, options.paths.as_slice())
+                .forward::<AcquireError>("Invalid path")?;
+            let force = execution_context().globals().force();
+            route::route(&repository, &tree, branch, &paths, lock_path_filters(force))
+                .await
+                .forward::<AcquireError>("resolving the files to lock")?
+        }
     };
+    if let Some(from) = &from
+        && !checked_at_open(&repository, &routes, options.partial)
+    {
+        Box::pin(check_unopened_move(&repository, branch, from.id, &routes)).await?;
+        let none = routes.repositories.is_empty() && routes.no_entry.is_empty();
+        if none && moves_only {
+            lore_info!("Branch {} holds no lock of yours to move", from.name);
+        }
+    }
+    if execution_context().globals().dry_run() {
+        let unrouted = causal_client::unrouted_result(&routes);
+        if unrouted.is_ok() || options.partial {
+            let entries = routes.repositories.iter().flat_map(|route| &route.entries);
+            report_would_acquire(entries.map(|entry| entry.path.clone()).collect());
+        }
+        return unrouted;
+    }
     let policy = AcquirePolicy {
         partial: options.partial,
         override_indeterminate: options.override_indeterminate,
         owner,
-        caller,
+        own,
+        branch: NamedBranch {
+            id: branch,
+            name: options.branch,
+        },
+        from,
+        moves_only,
+        repository: repository.id,
     };
     causal_client::acquire(&routes, &policy, |repository| remote.lock(repository)).await
+}
+
+/// Whether the scopes of a move over `routes` are compared as the command opens its first
+/// acquisition, before it takes any lock: by the server, or by the client where the server doesn't
+/// hold the source branch. They are where that acquisition opens in `repository`, whose branches
+/// the move names. A dry run opens none, nor does a command that a path with no entry stops, as one
+/// does without `partial`.
+fn checked_at_open(repository: &RepositoryContext, routes: &route::Routes, partial: bool) -> bool {
+    !execution_context().globals().dry_run()
+        && (partial || routes.no_entry.is_empty())
+        && routes
+            .repositories
+            .first()
+            .is_some_and(|route| route.repository.id == repository.id)
+}
+
+/// Compares the scopes of a move from `from` to `branch` over `routes` that no open compares
+/// ([`checked_at_open`]), and fails as [`moves::check_source_scope`] does. On a failure outside a
+/// dry run, reports each file of `routes` as not acquired. Its caller boxes it, a cold path.
+async fn check_unopened_move(
+    repository: &Arc<RepositoryContext>,
+    branch: BranchId,
+    from: BranchId,
+    routes: &route::Routes,
+) -> Result<(), AcquireError> {
+    let checked = moves::check_source_scope(repository, branch, from).await;
+    if let Err(err) = &checked
+        && !execution_context().globals().dry_run()
+    {
+        causal_client::report_not_opened(routes, err);
+    }
+    checked
+}
+
+/// The branch `name` names, whose locks an acquisition moves to `branch`, and `None` where it is
+/// empty. Refuses `branch` itself as invalid arguments.
+async fn source_branch(
+    repository: &Arc<RepositoryContext>,
+    name: String,
+    branch: BranchId,
+) -> Result<Option<NamedBranch>, AcquireError> {
+    if name.is_empty() {
+        return Ok(None);
+    }
+    let id = branch::resolve(repository.clone(), name.as_str())
+        .await
+        .forward::<AcquireError>("Invalid branch to move locks from")?
+        .id;
+    if id == branch {
+        return Err(InvalidArguments {
+            reason: format!("branch {name} already holds the locks --from asks to move to it"),
+        }
+        .into());
+    }
+    Ok(Some(NamedBranch { id, name }))
 }
 
 /// Reports each lock of `taken` that `released`, sorted, doesn't name as not acquired, as
@@ -465,7 +587,8 @@ async fn acquire_original(
 
 /// The resources of the original lock service that `options.paths` name on `options.branch`, the
 /// branch the instance is on where empty, keyed by path, each path checked against the instance's
-/// committed revision and the filter. `None` where the filter leaves every path out.
+/// committed revision and the filter. `None` where the filter leaves every path out. Fails where
+/// `options.branch_from` names no branch to move locks from ([`source_branch`]).
 async fn original_resources(
     repository: &Arc<RepositoryContext>,
     options: &AcquireOptions,
@@ -482,6 +605,7 @@ async fn original_resources(
             .forward::<AcquireError>("Invalid branch")?;
         resolved.id
     };
+    source_branch(repository, options.branch_from.clone(), branch).await?;
 
     let mut resources = HashMap::<String, lock::LockResource>::with_capacity(options.paths.len());
 
@@ -519,11 +643,10 @@ async fn original_resources(
     Ok(Some(resources))
 }
 
-/// Reports every path of `resources` as a lock the acquisition would take, as only the server
-/// decides which locks it takes.
-fn report_would_acquire(resources: &HashMap<String, lock::LockResource>) {
-    let mut paths = resources.keys().cloned().collect::<Vec<_>>();
-    paths.sort();
+/// Reports every path of `paths` as a lock the acquisition would take, as only the server decides
+/// which locks it takes.
+fn report_would_acquire(mut paths: Vec<String>) {
+    paths.sort_unstable();
 
     event::LoreEvent::LockFileAcquireBegin(LoreLockFileAcquireBeginEventData {
         count: paths.len() as u64,

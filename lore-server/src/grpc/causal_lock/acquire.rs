@@ -13,12 +13,21 @@
 //! round ends with that many held, at `EndOfEntries`, or at `Confirm`. A
 //! denied entry's reservation is cancelled at the end of its round or of its walk.
 //!
+//! Where `Open` names a branch to move locks from, an entry whose key that branch holds for the
+//! caller reserves nothing: it is decided against the chain the refused reservation found, and at
+//! `Confirm` its lock moves with one conditional write ([`Moves`]). Until then the source branch
+//! holds the lock, so a stream that ends without confirming has nothing of it to undo. Where
+//! `Open.moves_only` is set, the stream takes no new lock: an entry whose lock that branch doesn't
+//! hold for the caller is granted as moved, its reservation, where it took one, is cancelled at the
+//! end of its round, and the confirm names it as not moved ([`Acquisition::decide_gone`]).
+//!
 //! Per entry the stream keeps its [`Reservation`], one bit of what it decided, and what the
 //! transaction keeps; an entry's outcome is dropped once its result is sent. An entry whose chain
 //! has a latest entry also keeps the chain's revision until `Confirm`, 40 bytes. All of it comes to
 //! about 180 bytes an entry, and up to twice that while the stream's lists grow; and at `Confirm`,
-//! where the branch moved, added or deleted reserved files, up to about 110 bytes for each such
-//! file.
+//! where the branch moved, added or deleted files the transaction reserves or moves the locks of,
+//! up to about 110 bytes for each such file. An entry whose lock moves keeps up to about 150 bytes
+//! more ([`Moving`]), the space of the map that holds it included.
 //!
 //! The stream reads the repository's enforcement keys once, at `Open`, and holds both axes
 //! advisory whatever they say: it grants what strict chain enforcement would deny for
@@ -47,11 +56,15 @@ use lore_proto::lore::lock::v1::acquire_response::Msg as Response;
 use lore_revision::branch;
 use lore_revision::change::NodeChangeState;
 use lore_revision::filter::FilterMode;
+use lore_revision::lock::LockError;
 use lore_revision::lock::LockQuery;
 use lore_revision::lock::LockStore;
 use lore_revision::lock::causal::Chain;
 use lore_revision::lock::causal::IN_FLIGHT;
 use lore_revision::lock::causal::Latest;
+use lore_revision::lock::causal::LockHolder;
+use lore_revision::lock::causal::Move;
+use lore_revision::lock::causal::ReleasedLock;
 use lore_revision::lock::causal::Reservation;
 use lore_revision::lock::causal::ReservationConflict;
 use lore_revision::lock::causal::ReservationFailure;
@@ -99,6 +112,8 @@ use tracing::warn;
 use super::Shared;
 use super::metrics::Tally;
 use super::metrics::TransactionEnd;
+use super::unlocked::UnlockNaming;
+use super::unlocked::notify_unlocked;
 use crate::grpc::extract_correlation_id;
 use crate::grpc::get_repository;
 use crate::grpc::get_user_id;
@@ -555,6 +570,32 @@ pub(super) async fn file_node(
     }
 }
 
+/// The node at `path` in `state` where it is the file `file`, with its id, and `None` where the
+/// state holds nothing there, another node, or one the store no longer holds.
+///
+/// Not an `async fn`, which would hold a second copy of its arguments.
+#[allow(clippy::manual_async_fn)]
+fn file_at_path<'a>(
+    state: &'a State,
+    repository: &'a Arc<RepositoryContext>,
+    path: &'a str,
+    file: Context,
+) -> impl Future<Output = Result<Option<(NodeID, Node)>, Status>> + 'a {
+    async move {
+        let at = match state.locate_node(repository.clone(), path).await {
+            Ok(found) => found.own_node(),
+            Err(error) if is_gone(&error) || error.is_node_not_found() => None,
+            Err(error) => return Err(read_status(&error)),
+        };
+        let Some(at) = at else {
+            return Ok(None);
+        };
+        Ok(file_node(state, repository, at, file)
+            .await?
+            .map(|found| (at, found)))
+    }
+}
+
 /// The block that holds node `node` of `state`, whose tree is read, with the node, where the node
 /// is the file `file`, and `None` where it holds another node, or the tree has no such node. One
 /// block read.
@@ -919,6 +960,129 @@ fn shut_down() -> Failure {
     }
 }
 
+/// The content of the source branch's file for some of a stream's entries: each entry's index with
+/// the content, `None` where the source branch lacks the file.
+type SourceContents = Vec<(usize, Option<Hash>)>;
+
+/// What a stream that moves locks from another branch keeps: the branch, and the locks it moves.
+struct Moves {
+    /// The branch the locks move from.
+    from: BranchId,
+    /// The source branch's latest revision when the stream opened.
+    pinned: Arc<State>,
+    /// The user whose locks move: the caller, whoever `Open.owner` names.
+    caller: Arc<str>,
+    /// The lock each entry moves, by the entry's index: those granted, and those held back for the
+    /// walk.
+    moving: HashMap<usize, Moving>,
+    /// The content of the source branch's file for each entry of the current round whose lock may
+    /// move, by entry index, ascending.
+    contents: SourceContents,
+    /// Whether the stream takes no new lock (`Open.moves_only`).
+    only: bool,
+    /// The entries of a stream that takes no new lock whose lock the source branch didn't hold for
+    /// the caller, by index, which the confirm names as not moved. Allocates only where there is one.
+    gone: Vec<usize>,
+}
+
+/// One lock a stream moves at its confirm, as the entry's reservation found it.
+struct Moving {
+    /// The session the lock is in.
+    transaction: TransactionId,
+    /// The file's node at the source branch, at `resolved_revision`.
+    node_id: NodeID,
+    resolved_revision: Hash,
+    /// Whether the move leaves an edit on the source branch that neither the chain latest nor the
+    /// acquiring branch holds.
+    unconcluded: bool,
+}
+
+impl Moves {
+    /// Whether `holder` is a lock the stream moves: one the source branch holds, confirmed, for the
+    /// caller.
+    fn takes(&self, holder: &LockHolder) -> bool {
+        holder.confirmed && holder.branch == self.from && *holder.owner == *self.caller
+    }
+
+    /// The content [`Self::contents`] holds for entry `index`, `None` where the source branch lacks
+    /// the file.
+    fn content(&self, index: usize) -> Option<Hash> {
+        self.contents
+            .binary_search_by_key(&index, |(at, _)| *at)
+            .ok()
+            .and_then(|at| self.contents[at].1)
+    }
+
+    /// The content of the file `holder` locks at the source branch's pinned revision, where the lock
+    /// was granted on it there.
+    fn recorded_content(&self, holder: &LockHolder) -> Option<Hash> {
+        holder
+            .granted_content
+            .filter(|_| holder.resolved_revision == self.pinned.revision())
+    }
+}
+
+/// Whether `content`, a file's content on a branch or `None` where the branch lacks the file, is
+/// what `latest` records: its content, or, on a tombstone, also the file's absence.
+fn matches_chain(content: Option<Hash>, latest: &Latest) -> bool {
+    match content {
+        Some(content) => content == latest.content,
+        None => latest.deleted.is_some(),
+    }
+}
+
+/// The source of the locks a stream that acquires for `branch`, in `scope`, moves for `caller`: the
+/// branch `from`, at its latest revision now. `only` says that the stream takes no new lock.
+/// Refuses `branch` itself and a branch in another scope with `FAILED_PRECONDITION` and
+/// `ERROR_REASON_MOVE_SOURCE`, and a branch the repository lacks with `NOT_FOUND`; an archived
+/// branch can still hold locks, so it is taken. Reads the branch's metadata, its latest revision
+/// and that revision's state.
+///
+/// Boxed, once per stream that moves locks, so that no other stream's future holds these reads.
+fn open_moves<'a>(
+    repository: &'a Arc<RepositoryContext>,
+    branch: BranchId,
+    scope: ScopeId,
+    from: BranchId,
+    caller: &'a str,
+    only: bool,
+) -> Pin<Box<dyn Future<Output = Result<Box<Moves>, Status>> + Send + 'a>> {
+    Box::pin(async move {
+        let refused = |message| {
+            Err(precondition(
+                ErrorReason::MoveSource,
+                Some("branch_from"),
+                message,
+            ))
+        };
+        if from == branch {
+            return refused("The branch to move locks from is the branch that takes them");
+        }
+        let metadata = branch_metadata(repository, from).await?;
+        let from_scope = branch::scope(&metadata, repository.id).map_err(|error| {
+            Status::internal(format!("Failed to read the source branch's scope: {error}"))
+        })?;
+        if from_scope != scope {
+            return refused("The branch to move locks from is in another scope");
+        }
+        let latest = branch::load_latest(repository.clone(), from)
+            .await
+            .map_err(|error| read_status(&error))?;
+        let pinned = read_state(repository, latest).await?.ok_or_else(|| {
+            Status::unavailable("The source branch's latest revision can't be read")
+        })?;
+        Ok(Box::new(Moves {
+            from,
+            pinned,
+            caller: caller.into(),
+            moving: HashMap::new(),
+            contents: Vec::new(),
+            only,
+            gone: Vec::new(),
+        }))
+    })
+}
+
 /// One `Acquire` stream after `Open`.
 struct Acquisition {
     shared: Arc<Shared>,
@@ -939,6 +1103,8 @@ struct Acquisition {
     unmergeable: UnmergeableExtensions,
     /// Whether `Open.owner` named another user than the caller to hold the locks.
     names_owner: bool,
+    /// The branch `Open.branch_from` named and the locks to move from it, where it named one.
+    moves: Option<Box<Moves>>,
     /// Whether the caller may act for another user's lock, asked once where a lock needs it.
     may_act: Option<bool>,
     transaction: Transaction,
@@ -947,7 +1113,8 @@ struct Acquisition {
     /// How many of `entries` the transaction has reserved.
     reserved: usize,
     /// The entries whose last result is final and holds no reservation of the transaction: a
-    /// denial, or a lock the session already held.
+    /// denial, a lock the session already held, or an entry with no lock to move
+    /// ([`Self::decide_gone`]).
     decided: Bits,
     /// Each entry's chain revision, where its reservation found a latest entry, by index. A later
     /// pair for an index replaces an earlier one.
@@ -959,7 +1126,8 @@ struct Acquisition {
     walked: Vec<Walked>,
     /// What [`reserve_all`] delivered in the current round.
     queue: Vec<Delivered>,
-    /// The denied entries of the current round whose reservations to cancel.
+    /// The entries of the current round, denied or with no lock to move, whose reservations to
+    /// cancel.
     to_cancel: Vec<(Hash, bool)>,
     /// Whether each branch a legacy lock named is in the scope, sorted by branch.
     legacy_scopes: Vec<(BranchId, bool)>,
@@ -997,18 +1165,20 @@ impl Acquisition {
     /// Authorizes `open` for `caller`, reads what the stream decides against, and queues
     /// `Opened`.
     ///
-    /// Refuses, before it reads anything, an `owner` longer than [`MAX_OWNER_BYTES`], with
-    /// `INVALID_ARGUMENT`, and an `entry_count` over the stream's cap. Refuses with
+    /// Refuses, before it reads anything, an `owner` longer than [`MAX_OWNER_BYTES`] and a
+    /// `moves_only` with no `branch_from`, with `INVALID_ARGUMENT`, and an `entry_count` over the
+    /// stream's cap. Refuses with
     /// `PERMISSION_DENIED` a caller without the access a push to the branch takes, and one that
     /// sets `override_indeterminate`, or an owner other than itself, without `Owner` or `Admin`,
     /// the roles asked of the authorizer only where `open` needs them, and with `NOT_FOUND` a
-    /// branch the repository lacks or has archived, as a push to it is. Reads the branch's
-    /// metadata and name mapping, the repository's lock policy, whose failed read refuses the
-    /// stream rather than read as absent, and the branch's latest revision. A read that fails
-    /// answers `UNAVAILABLE`, or `RESOURCE_EXHAUSTED` where the store sheds it. Every read of the
-    /// stream is strict, so that a store that fails a read fails it rather than reads as missing
-    /// what it holds, which the walk would take for a revision the store no longer holds. The
-    /// stream reads no linked repository: a client resolves its links before it sends an entry.
+    /// branch the repository lacks or has archived, as a push to it is, and a `branch_from` as
+    /// [`open_moves`] does. Reads the branch's metadata and name mapping, the repository's lock
+    /// policy, whose failed read refuses the stream rather than read as absent, the branch's latest
+    /// revision, and what [`open_moves`] reads of a `branch_from`. A read that fails answers
+    /// `UNAVAILABLE`, or `RESOURCE_EXHAUSTED` where the store sheds it. Every read of the stream is
+    /// strict, so that a store that fails a read fails it rather than reads as missing what it
+    /// holds, which the walk would take for a revision the store no longer holds. The stream reads
+    /// no linked repository: a client resolves its links before it sends an entry.
     async fn open(
         shared: Arc<Shared>,
         extensions: Extensions,
@@ -1037,9 +1207,14 @@ impl Acquisition {
                 ));
             }
         };
-        if !open.branch_from.is_empty() {
-            return Err(Status::unimplemented(
-                "Moving locks from another branch is not served",
+        let from = (!open.branch_from.is_empty())
+            .then(|| context_field(&open.branch_from, "branch_from"))
+            .transpose()?;
+        if open.moves_only && from.is_none() {
+            return Err(malformed(
+                ErrorReason::MissingRequiredField,
+                "branch_from",
+                "moves_only needs branch_from".to_string(),
             ));
         }
         let cap = shared.limits.max_entries.get();
@@ -1092,6 +1267,13 @@ impl Acquisition {
         let pinned = read_state(&repository, latest)
             .await?
             .ok_or_else(|| Status::unavailable("The branch's latest revision can't be read"))?;
+        let moves = match from {
+            Some(from) => {
+                let only = open.moves_only;
+                Some(open_moves(&repository, branch, scope, from, &caller, only).await?)
+            }
+            None => None,
+        };
         let owner: Arc<str> = if names_owner {
             open.owner.into()
         } else {
@@ -1105,6 +1287,11 @@ impl Acquisition {
             scope,
             shared.limits.bounds.clone(),
         );
+        let transaction = if open.moves_only {
+            transaction.with_final_conflicts()
+        } else {
+            transaction
+        };
         let opened = lock_v1::AcquireResponse {
             msg: Some(Response::Opened(lock_v1::Opened {
                 transaction_id: Bytes::copy_from_slice(transaction.id.as_bytes()),
@@ -1125,6 +1312,7 @@ impl Acquisition {
             override_indeterminate: open.override_indeterminate,
             unmergeable,
             names_owner,
+            moves,
             may_act: None,
             transaction,
             entries: Vec::new(),
@@ -1157,7 +1345,7 @@ impl Acquisition {
 
     /// Serves the stream to its end, then cancels every key the store may hold for the transaction
     /// unless it confirmed, ends the response stream with the failure where it failed, records the
-    /// stream's metrics, and sends `resource_locked` for the locks it took. The cancel precedes the
+    /// stream's metrics, and announces the locks it took ([`Self::notify`]). The cancel precedes the
     /// failure, so a client that retries on it doesn't meet the reservations of the stream it
     /// retries. The stream keeps its permit until it has sent the notification, which reads its
     /// entries.
@@ -1425,6 +1613,12 @@ impl Acquisition {
         if let Some(found) = file_node(&self.pinned, &self.repository, node, file).await? {
             return self.held(&self.pinned, node, &found).await;
         }
+        Box::pin(self.resolve_by_path(file, node)).await
+    }
+
+    /// [`Self::resolve`] of a file that isn't node `node` at the pinned latest revision. Its caller
+    /// boxes it, a cold path, as a file keeps its node across most revisions.
+    async fn resolve_by_path(&self, file: Context, node: NodeID) -> Result<Resolved, Status> {
         let Some(client) = self.client_state().await? else {
             return Ok(Resolved::Missing);
         };
@@ -1436,17 +1630,7 @@ impl Acquisition {
             Err(error) if is_gone(&error) => return Ok(Resolved::Missing),
             Err(error) => return Err(read_status(&error)),
         };
-        let at = match self
-            .pinned
-            .locate_node(self.repository.clone(), &path)
-            .await
-        {
-            Ok(found) => found.own_node(),
-            Err(error) if is_gone(&error) || error.is_node_not_found() => None,
-            Err(error) => return Err(read_status(&error)),
-        };
-        if let Some(at) = at
-            && let Some(found) = file_node(&self.pinned, &self.repository, at, file).await?
+        if let Some((at, found)) = file_at_path(&self.pinned, &self.repository, &path, file).await?
         {
             return self.held(&self.pinned, at, &found).await;
         }
@@ -1510,12 +1694,13 @@ impl Acquisition {
         }
     }
 
-    /// Reserves the entries the transaction hasn't reserved yet, with those of its earlier
-    /// rounds, and decides each entry whose outcome the round delivered. Cancels the round's
-    /// denials, and every reservation of a decided entry where the transaction yielded and
-    /// reserved it again. Where the transaction gave up, which leaves it holding nothing, reports
-    /// each entry without a final result, or whose last outcome reserved its key, as contention,
-    /// or, where no entry's last outcome waits on another transaction's reservation, fails with
+    /// Reserves the entries the transaction hasn't reserved yet, with those of its earlier rounds,
+    /// and decides each entry whose outcome the round delivered. Cancels the reservations of the
+    /// round's denials and of its entries with no lock to move, and every reservation of a decided
+    /// entry where the transaction yielded and reserved it again. Where the transaction gave up,
+    /// which leaves it holding nothing, reports each entry without a final result, or whose last
+    /// outcome reserved its key, as contention, or, where no entry's last outcome waits on another
+    /// transaction's reservation, as none does in a stream that takes no new lock, fails with
     /// `DEADLINE_EXCEEDED`; where the round delivered a store failure, such as a throttle, it fails
     /// with that failure instead, either way answering none of the round's entries
     /// ([`Self::end_given_up`]). A round that gave up leaves the walk to [`Self::give_up`].
@@ -1569,10 +1754,11 @@ impl Acquisition {
         let gave_up = matches!(reserved, Reserved::GaveUp(_));
         if gave_up {
             self.keep_last_unreserved();
-            if failed || !self.queue.iter().any(Delivered::waits) {
+            if failed || self.only_moves() || !self.queue.iter().any(Delivered::waits) {
                 return Err(self.end_given_up());
             }
         }
+        self.find_source_contents().await?;
         self.decide_round(yielded && !gave_up).await?;
         if yielded {
             self.keep_last_observed();
@@ -1590,6 +1776,79 @@ impl Acquisition {
         self.report_open();
         self.shared.metrics.batch(round, started.elapsed());
         Ok(())
+    }
+
+    /// Finds, for a stream that moves locks, the source branch's content of each file whose lock the
+    /// round found it holding for the caller, into [`Moves::contents`]: what the lock records, with
+    /// no read, or else what [`Self::read_source_contents`] reads.
+    async fn find_source_contents(&mut self) -> Result<(), Failure> {
+        let Some(moves) = &self.moves else {
+            return Ok(());
+        };
+        let mut contents = self.read_source_contents(moves).await?;
+        contents
+            .extend(self.movable(moves).filter_map(|(index, holder)| {
+                Some((index, Some(moves.recorded_content(holder)?)))
+            }));
+        contents.sort_unstable_by_key(|(index, _)| *index);
+        if let Some(moves) = &mut self.moves {
+            moves.contents = contents;
+        }
+        Ok(())
+    }
+
+    /// Each entry whose lock the round found the source branch holding for the caller, with that
+    /// lock.
+    fn movable<'a>(
+        &'a self,
+        moves: &'a Moves,
+    ) -> impl Iterator<Item = (usize, &'a LockHolder)> + 'a {
+        self.queue.iter().filter_map(|delivered| match delivered {
+            Delivered::Conflict(index, conflict) if moves.takes(&conflict.holder) => {
+                Some((*index, &conflict.holder))
+            }
+            _ => None,
+        })
+    }
+
+    /// The source branch's content of each file whose lock doesn't record it, [`IN_FLIGHT`] at a
+    /// time ([`Self::source_content`]). Boxed once per round of a stream that moves locks, so that
+    /// its future proves `Send` for what it borrows, which the stream's task needs.
+    fn read_source_contents<'a>(
+        &'a self,
+        moves: &'a Moves,
+    ) -> Pin<Box<dyn Future<Output = Result<SourceContents, Status>> + Send + 'a>> {
+        let unrecorded = self
+            .movable(moves)
+            .filter(|(_, holder)| moves.recorded_content(holder).is_none());
+        Box::pin(
+            futures::stream::iter(unrecorded)
+                .map(move |(index, holder)| async move {
+                    let content = self.source_content(moves, index, holder.node_id).await?;
+                    Ok((index, content))
+                })
+                .buffer_unordered(IN_FLIGHT)
+                .try_collect(),
+        )
+    }
+
+    /// The content of entry `index`'s file at the source branch's pinned revision, and `None` where
+    /// the branch lacks the file there: that of `node`, the node its lock records, one node read,
+    /// or, where that isn't the file, of the node at the path the entry's file has.
+    async fn source_content(
+        &self,
+        moves: &Moves,
+        index: usize,
+        node: NodeID,
+    ) -> Result<Option<Hash>, Status> {
+        let file = self.entries[index].file;
+        if let Some(found) = file_node(&moves.pinned, &self.repository, node, file).await? {
+            return Ok(Some(found.address.hash));
+        }
+        let path = self.paths().path(index).await?;
+        Ok(file_at_path(&moves.pinned, &self.repository, &path, file)
+            .await?
+            .map(|(_, found)| found.address.hash))
     }
 
     /// Decides each outcome the round delivered, in the order delivered, so that a later outcome
@@ -1615,12 +1874,7 @@ impl Acquisition {
                     if !yielded {
                         self.open_count += 1;
                     }
-                    let holder = self
-                        .legacy
-                        .binary_search_by_key(&index, |(at, _)| *at)
-                        .ok()
-                        .map(|at| self.legacy[at].1.clone());
-                    self.decide_reserved(index, chain, holder, yielded).await?;
+                    self.decide_reserved(index, chain, yielded).await?;
                 }
                 Delivered::Conflict(index, conflict) => {
                     self.decide_conflict(index, &conflict).await?;
@@ -1671,45 +1925,58 @@ impl Acquisition {
         });
     }
 
-    /// Decides entry `index`, whose key the transaction reserved and which holds `chain`: denied
-    /// where `legacy` names a lock the original lock service holds on its path in the scope,
-    /// granted where its file has no chain latest or holds the chain latest's content, not in the
-    /// branch where the branch lacks the file and the chain has no tombstone, and otherwise held
-    /// back for the walk, with no path where the branch lacks the file ([`WALK_PATH_BYTES`]).
+    /// Decides entry `index`, whose key the transaction reserved and which holds `chain`, as
+    /// [`Self::decide_chain`] does, and keeps the chain's revision for the confirm. A stream that
+    /// takes no new lock keeps no such reservation: the entry has no lock to move
+    /// ([`Self::decide_gone`]), and its reservation is queued for the round's cancel.
     async fn decide_reserved(
         &mut self,
         index: usize,
         chain: Chain,
-        legacy: Option<(BranchId, String)>,
         yielded: bool,
     ) -> Result<(), Failure> {
-        self.decided.clear(index);
-        let latest = match chain {
-            Chain::Latest(latest) => Some(latest),
+        self.stop_moving(index);
+        if self.only_moves() {
+            self.drop_reserved(index, chain != Chain::None);
+            return self.decide_gone(index).await;
+        }
+        let latest = match &chain {
+            Chain::Latest(latest) => Some(latest.revision),
             Chain::None | Chain::Pending => None,
         };
         if latest.is_some() || yielded {
-            self.observed
-                .push((index as u32, latest.map(|latest| latest.revision)));
+            self.observed.push((index as u32, latest));
         }
-        let entry = self.entries[index];
-        if let Some((holder, owner)) = legacy {
-            let result = contention(entry.file, Some((holder, &owner)));
-            return self.deny(index, chain != Chain::None, result).await;
+        self.decide_chain(index, &chain).await
+    }
+
+    /// Decides entry `index`, whose key the transaction reserved or whose lock it moves, and which
+    /// holds `chain`: denied where the original lock service holds a lock on its path in the scope,
+    /// granted where its file has no chain latest or holds the chain latest's content, not in the
+    /// branch where the branch lacks the file and the chain has no tombstone, and otherwise held
+    /// back for the walk, with no path where the branch lacks the file ([`WALK_PATH_BYTES`]).
+    async fn decide_chain(&mut self, index: usize, chain: &Chain) -> Result<(), Failure> {
+        self.decided.clear(index);
+        let found_chain = *chain != Chain::None;
+        let entry = &self.entries[index];
+        let (file, granted_content) = (entry.file, entry.granted_content);
+        if let Some(holder) = self.legacy_holder(index) {
+            let result = contention(file, Some(holder));
+            return self.deny(index, found_chain, result).await;
         }
-        let Some(latest) = latest else {
-            if entry.granted_content.is_some() {
+        let Chain::Latest(latest) = chain else {
+            if granted_content.is_some() {
                 return self.grant(index, None, None).await;
             }
-            let result = entry_result(entry.file, Outcome::NotInBranch);
-            return self.deny(index, chain != Chain::None, result).await;
+            let result = entry_result(file, Outcome::NotInBranch);
+            return self.deny(index, found_chain, result).await;
         };
-        if let Some(relation) = relation_without_walk(entry.granted_content, &latest) {
-            return self.decide_relation(index, relation, &latest).await;
+        if let Some(relation) = relation_without_walk(granted_content, latest) {
+            return self.decide_relation(index, relation, latest).await;
         }
-        let presence = match entry.granted_content {
+        let presence = match granted_content {
             Some(content) => Presence::Held {
-                node: entry.node_id,
+                node: self.entries[index].node_id,
                 content,
             },
             None => Presence::Removed {
@@ -1718,31 +1985,117 @@ impl Acquisition {
         };
         self.walking.push(WalkEntry {
             index: index as u32,
-            file: entry.file,
+            file,
             presence,
-            latest,
+            latest: *latest,
         });
         Ok(())
     }
 
-    /// Decides entry `index`, whose key `conflict`'s lock holds: granted as the session already
-    /// held, `already_held` and with nothing written, where the lock is confirmed and held by the
-    /// branch for the user the locks are held for, or for another user where `Open.owner` named
-    /// no other user than the caller and the caller may act for that user's lock, with the
-    /// off-protocol edit the key's chain latest records; contention naming the lock's holder
-    /// otherwise. A stream whose `Open.owner` named another user asks the authorizer nothing here.
+    /// The branch and owner of the lock the original lock service holds in the scope on entry
+    /// `index`'s path, where it holds one: one binary search.
+    fn legacy_holder(&self, index: usize) -> Option<(BranchId, &str)> {
+        self.legacy
+            .binary_search_by_key(&index, |(at, _)| *at)
+            .ok()
+            .map(|at| {
+                let (branch, owner) = &self.legacy[at].1;
+                (*branch, owner.as_str())
+            })
+    }
+
+    /// Whether the stream takes no new lock, and only moves those of the source branch.
+    fn only_moves(&self) -> bool {
+        self.moves.as_ref().is_some_and(|moves| moves.only)
+    }
+
+    /// Decides entry `index` of a stream that takes no new lock, whose lock the source branch
+    /// doesn't hold for the caller: granted as moved, so that a client that confirms only where
+    /// every entry is granted moves the others, and kept for the confirm to name as not moved.
+    async fn decide_gone(&mut self, index: usize) -> Result<(), Failure> {
+        self.decided.set(index);
+        if let Some(moves) = &mut self.moves {
+            moves.gone.push(index);
+        }
+        self.send_result(lock_v1::EntryResult {
+            moved: true,
+            ..entry_result(self.entries[index].file, Outcome::Granted)
+        })
+        .await
+    }
+
+    /// Queues entry `index`'s reservation, which found a chain or a pending mark where
+    /// `found_chain`, for the round's cancel.
+    fn drop_reserved(&mut self, index: usize, found_chain: bool) {
+        self.open_count -= 1;
+        self.to_cancel.push((self.entries[index].key, found_chain));
+    }
+
+    /// Takes entry `index` out of the locks the stream moves, where it moves any, and answers
+    /// whether it was among them.
+    fn stop_moving(&mut self, index: usize) -> bool {
+        self.moves
+            .as_mut()
+            .is_some_and(|moves| moves.moving.remove(&index).is_some())
+    }
+
+    /// Adds the lock on entry `index`'s key that `conflict` found to the locks the stream moves,
+    /// where the source branch holds it for the caller, and answers whether it did.
+    fn start_moving(&mut self, index: usize, conflict: &ReservationConflict) -> bool {
+        let content = self.entries[index].granted_content;
+        let holder = &conflict.holder;
+        let Some(moves) = self.moves.as_mut().filter(|moves| moves.takes(holder)) else {
+            return false;
+        };
+        let source = moves.content(index);
+        let unconcluded = source != content
+            && !matches!(&conflict.chain, Chain::Latest(latest) if matches_chain(source, latest));
+        moves.moving.insert(
+            index,
+            Moving {
+                transaction: holder.transaction,
+                node_id: holder.node_id,
+                resolved_revision: holder.resolved_revision,
+                unconcluded,
+            },
+        );
+        true
+    }
+
+    /// Decides entry `index`, whose key `conflict`'s lock holds: as [`Self::decide_chain`] decides
+    /// it where the stream moves the lock ([`Moves`]); granted as the session already held,
+    /// `already_held` and with nothing written, with the off-protocol edit the key's chain latest
+    /// records, where the lock is confirmed and the branch holds it for the user the locks are
+    /// held for, or for another user where `Open.owner` named no other user than the caller and
+    /// the caller may act for that user's lock; and otherwise contention naming the lock's holder.
+    /// A stream that takes no new lock grants so only a lock held for the caller, whose lock stays
+    /// the caller's as it moves, and decides any other as one with no lock to move
+    /// ([`Self::decide_gone`]). It asks the authorizer nothing here, nor does a stream whose
+    /// `Open.owner` named another user.
     async fn decide_conflict(
         &mut self,
         index: usize,
         conflict: &ReservationConflict,
     ) -> Result<(), Failure> {
+        self.stop_moving(index);
+        if self.start_moving(index, conflict) {
+            return self.decide_chain(index, &conflict.chain).await;
+        }
         let holder = &conflict.holder;
         self.decided.set(index);
         let file = self.entries[index].file;
         let regranted = holder.confirmed
             && holder.branch == self.branch
-            && (*holder.owner == *self.transaction.owner
-                || (!self.names_owner && self.may_act().await?));
+            && match &self.moves {
+                Some(moves) if moves.only => *holder.owner == *moves.caller,
+                _ => {
+                    *holder.owner == *self.transaction.owner
+                        || (!self.names_owner && self.may_act().await?)
+                }
+            };
+        if !regranted && self.only_moves() {
+            return self.decide_gone(index).await;
+        }
         let result = if regranted {
             let off_protocol = match &conflict.chain {
                 Chain::Latest(latest) => off_protocol(latest),
@@ -1793,9 +2146,9 @@ impl Acquisition {
         self.grant(index, Some(latest), strict).await
     }
 
-    /// Sends entry `index`'s grant, with the chain latest's off-protocol edit where it records
-    /// one, and with `strict`, the chain latest's revision and the scope where strict enforcement
-    /// denies it.
+    /// Sends entry `index`'s grant, `moved` where the stream moves its lock, with the chain
+    /// latest's off-protocol edit where it records one, and with `strict`, the chain latest's
+    /// revision and the scope where strict enforcement denies it.
     async fn grant(
         &mut self,
         index: usize,
@@ -1803,6 +2156,12 @@ impl Acquisition {
         strict: Option<Outcome>,
     ) -> Result<(), Failure> {
         let mut result = entry_result(self.entries[index].file, Outcome::Granted);
+        if let Some(moves) = &self.moves
+            && let Some(moving) = moves.moving.get(&index)
+        {
+            result.moved = true;
+            result.source_unconcluded = moving.unconcluded;
+        }
         if let Some(latest) = latest {
             result.off_protocol = off_protocol(latest);
             if let Some(strict) = strict {
@@ -1815,7 +2174,8 @@ impl Acquisition {
     }
 
     /// Sends entry `index`'s denial `result`, and queues its reservation, which found a chain or
-    /// a pending mark where `found_chain`, for the round's cancel.
+    /// a pending mark where `found_chain`, for the round's cancel. An entry whose lock the stream
+    /// moves has no reservation: its lock stays with the source branch.
     async fn deny(
         &mut self,
         index: usize,
@@ -1823,8 +2183,9 @@ impl Acquisition {
         result: lock_v1::EntryResult,
     ) -> Result<(), Failure> {
         self.decided.set(index);
-        self.open_count -= 1;
-        self.to_cancel.push((self.entries[index].key, found_chain));
+        if !self.stop_moving(index) {
+            self.drop_reserved(index, found_chain);
+        }
         self.send_result(result).await
     }
 
@@ -1906,19 +2267,11 @@ impl Acquisition {
         Ok(end)
     }
 
-    /// The contention entry `index` is answered with once the transaction gave up: naming the
-    /// holder of the lock the original lock service holds on its path where `legacy` has one, one
-    /// binary search, and otherwise no holder.
+    /// The contention of entry `index` once the transaction gave up: naming the holder of the lock
+    /// the original lock service holds on its path where there is one ([`Self::legacy_holder`]),
+    /// and otherwise no holder.
     fn given_up(&self, index: usize) -> lock_v1::EntryResult {
-        let holder = self
-            .legacy
-            .binary_search_by_key(&index, |(at, _)| *at)
-            .ok()
-            .map(|at| {
-                let (branch, owner) = &self.legacy[at].1;
-                (*branch, owner.as_str())
-            });
-        contention(self.entries[index].file, holder)
+        contention(self.entries[index].file, self.legacy_holder(index))
     }
 
     /// Ends a transaction that gave up, which holds nothing: reports each entry that has no
@@ -1981,8 +2334,8 @@ impl Acquisition {
         self.reported_open = self.open_count;
     }
 
-    /// Cancels the reservations of the round's denials, in one store call. Where the cancel
-    /// fails, they stay queued for [`Self::cancel_remaining`].
+    /// Cancels the reservations of the round's denials and of its entries with no lock to move, in
+    /// one store call. Where the cancel fails, they stay queued for [`Self::cancel_remaining`].
     async fn cancel_denied(&mut self) -> Result<(), Failure> {
         if self.to_cancel.is_empty() {
             return Ok(());
@@ -2044,15 +2397,18 @@ impl Acquisition {
         }
     }
 
-    /// Confirms the transaction: walks what is held back, refuses with `BRANCH_MOVED` where a
-    /// reserved file changed on the branch since `Open`, confirms every entry granted on a
-    /// reservation with the chain revision its reservation found, and answers the `NotTaken`
-    /// batches of the entries whose reservation lapsed first, then `Confirmed` with their count. A
-    /// transaction that gave up confirms nothing. Where the server's shutdown signal is given
-    /// before the store's confirm starts, or before a transaction that gave up answers `Confirmed`,
-    /// the stream fails with `UNAVAILABLE`, unconfirmed. A client that leaves part way doesn't undo
-    /// the confirm. Where the store's confirm fails, the stream fails with it, and the locks it
-    /// took before failing are announced as the stream ends ([`Self::confirmed_before_failure`]).
+    /// Confirms the transaction: walks what is held back, refuses with `BRANCH_MOVED` where a file
+    /// it reserved or moves the lock of changed on the branch since `Open`, confirms every entry
+    /// granted on a reservation with the chain revision its reservation found, and then moves the
+    /// other locks it granted. Answers the `NotTaken` batches of the entries whose reservation
+    /// lapsed or whose lock didn't move, those with no lock to move included, then `Confirmed` with
+    /// their counts. The reservations go first, since they lapse and a lock the source branch holds
+    /// doesn't: where their confirm fails, no lock moves. A transaction that gave up confirms
+    /// nothing. Where the server's shutdown signal is given before the store's confirm starts, or
+    /// before a transaction that gave up answers `Confirmed`, the stream fails with `UNAVAILABLE`,
+    /// unconfirmed. A client that leaves part way doesn't undo the confirm. Where a store call of
+    /// the confirm fails, the stream fails with it, and the locks it took before failing are
+    /// announced as the stream ends ([`Self::confirmed_before_failure`]).
     async fn confirm(&mut self) -> Result<End, Failure> {
         if self.gave_up {
             if self.shared.shutdown.is_cancelled() {
@@ -2067,6 +2423,63 @@ impl Acquisition {
         if self.shared.shutdown.is_cancelled() {
             return Err(shut_down());
         }
+        let (mut indices, not_confirmed) = self.confirm_reserved().await?;
+        let mut moving = self.moving();
+        let mut not_moved = match self.confirm_moves(&moving).await {
+            Ok(not_moved) => not_moved,
+            Err(error) => {
+                if let Some(moves) = &self.moves {
+                    self.shared.metrics.not_moved(moves.gone.len(), 0);
+                }
+                self.keep_taken(&mut indices, &not_confirmed);
+                self.mark_decided(&indices);
+                indices.extend(self.confirmed_before_failure(moving).await);
+                self.partly_confirmed = indices;
+                return Err(Failure::from(handle_lock_error(&error)));
+            }
+        };
+        self.add_gone(&mut moving, &mut not_moved);
+        not_moved.sort_unstable();
+        let mut answered = self
+            .send_not_taken(&indices, &not_confirmed, |not_confirmed| {
+                lock_v1::NotTaken {
+                    not_confirmed,
+                    ..Default::default()
+                }
+            })
+            .await;
+        if answered.is_ok() {
+            answered = self
+                .send_not_taken(&moving, &not_moved, |not_moved| lock_v1::NotTaken {
+                    not_moved,
+                    ..Default::default()
+                })
+                .await;
+        }
+        self.keep_taken(&mut indices, &not_confirmed);
+        indices.extend(self.record_moves(moving, &not_moved));
+        let confirmed = lock_v1::Confirmed {
+            granted: indices.len() as u32,
+            not_moved_count: not_moved.len() as u32,
+            not_confirmed_count: not_confirmed.len() as u32,
+        };
+        self.open_count = 0;
+        if answered.is_ok() {
+            answered = self.send(Response::Confirmed(confirmed)).await;
+        }
+        if let Err(failure) = answered {
+            debug!(status = ?failure.status, "The stream couldn't send Confirmed");
+            self.send_failure(failure.status);
+        }
+        Ok(End::Confirmed(indices))
+    }
+
+    /// Confirms every entry granted on a reservation with the chain revision its reservation found.
+    /// Answers the entries, in order, and the keys of those whose reservation lapsed, sorted. Where
+    /// the store fails, counts each lock the confirm was to move as not moved, and keeps those it
+    /// confirmed all the same for the announcement at the stream's end
+    /// ([`Self::confirmed_before_failure`]).
+    async fn confirm_reserved(&mut self) -> Result<(Vec<usize>, Vec<Hash>), Failure> {
         self.observed.sort_by_key(|(index, _)| *index);
         let observed = &self.observed;
         let mut indices = Vec::new();
@@ -2095,48 +2508,125 @@ impl Acquisition {
             {
                 Ok(not_confirmed) => not_confirmed,
                 Err(error) => {
-                    self.partly_confirmed =
-                        self.confirmed_before_failure(&confirming, indices).await;
+                    if let Some(moves) = &self.moves {
+                        let moving = moves.moving.values();
+                        self.shared.metrics.not_moved(
+                            moving.len(),
+                            moving.filter(|moving| moving.unconcluded).count(),
+                        );
+                    }
+                    self.partly_confirmed = self.confirmed_before_failure(indices).await;
                     return Err(Failure::from(handle_lock_error(&error)));
                 }
             }
         };
         not_confirmed.sort_unstable();
-        let mut answered = self.send_not_confirmed(&indices, &not_confirmed).await;
-        if !not_confirmed.is_empty() {
-            let entries = &self.entries;
-            indices.retain(|index| not_confirmed.binary_search(&entries[*index].key).is_err());
-        }
-        let confirmed = lock_v1::Confirmed {
-            granted: indices.len() as u32,
-            not_moved_count: 0,
-            not_confirmed_count: not_confirmed.len() as u32,
-        };
-        self.open_count = 0;
-        if answered.is_ok() {
-            answered = self.send(Response::Confirmed(confirmed)).await;
-        }
-        if let Err(failure) = answered {
-            debug!(status = ?failure.status, "The stream couldn't send Confirmed");
-            self.send_failure(failure.status);
-        }
-        Ok(End::Confirmed(indices))
+        Ok((indices, not_confirmed))
     }
 
-    /// The entries at `indices` whose keys `confirming` lists, in the same order, that a confirm
-    /// which failed had confirmed all the same, as the store confirms each key on its own: those
-    /// whose lock the transaction holds confirmed, read back with one
+    /// The entries whose locks the stream moves, in entry order; empty, with nothing allocated,
+    /// where it moves none.
+    fn moving(&self) -> Vec<usize> {
+        let mut moving: Vec<usize> = self
+            .moves
+            .iter()
+            .flat_map(|moves| moves.moving.keys().copied())
+            .collect();
+        moving.sort_unstable();
+        moving
+    }
+
+    /// Moves the lock of each entry at `moving` to the branch, in one store call, to its end
+    /// whatever the request's cancellation, and answers the keys whose lock didn't move. Makes no
+    /// call where it moves none.
+    async fn confirm_moves(&self, moving: &[usize]) -> Result<Vec<Hash>, LockError> {
+        let Some(moves) = self.moves.as_ref().filter(|_| !moving.is_empty()) else {
+            return Ok(Vec::new());
+        };
+        let entries: Vec<Move> = moving
+            .iter()
+            .map(|index| {
+                let entry = &self.entries[*index];
+                Move {
+                    key: entry.key,
+                    file: entry.file,
+                    from: moves.from,
+                    from_transaction: moves.moving[index].transaction,
+                    granted_content: entry.granted_content,
+                    node_id: entry.node_id,
+                    resolved_revision: entry.resolved_revision,
+                }
+            })
+            .collect();
+        let _confirming = lore_base::cancellation::no_cancel();
+        self.shared
+            .causal
+            .confirm_moves(
+                self.transaction.id,
+                self.branch,
+                &moves.caller,
+                self.scope,
+                &entries,
+            )
+            .await
+    }
+
+    /// Adds each entry of [`Moves::gone`] to `moving`, and its key to `not_moved`.
+    fn add_gone(&self, moving: &mut Vec<usize>, not_moved: &mut Vec<Hash>) {
+        let Some(moves) = self.moves.as_ref().filter(|moves| !moves.gone.is_empty()) else {
+            return;
+        };
+        moving.extend_from_slice(&moves.gone);
+        not_moved.extend(moves.gone.iter().map(|&index| self.entries[index].key));
+    }
+
+    /// Takes out of `indices` each entry whose key `lost`, sorted, names.
+    fn keep_taken(&self, indices: &mut Vec<usize>, lost: &[Hash]) {
+        if !lost.is_empty() {
+            indices.retain(|index| lost.binary_search(&self.entries[*index].key).is_err());
+        }
+    }
+
+    /// Counts in `lock.moved` each entry at `moving` as moved, or as not moved where `not_moved`,
+    /// sorted, names its key, and answers those that moved.
+    fn record_moves(&self, mut moving: Vec<usize>, not_moved: &[Hash]) -> Vec<usize> {
+        let Some(moves) = self.moves.as_ref().filter(|_| !moving.is_empty()) else {
+            return moving;
+        };
+        let unconcluded = |indices: &[usize]| {
+            indices
+                .iter()
+                .filter(|index| {
+                    moves
+                        .moving
+                        .get(index)
+                        .is_some_and(|moving| moving.unconcluded)
+                })
+                .count()
+        };
+        let (asked, asked_unconcluded) = (moving.len(), unconcluded(&moving));
+        self.keep_taken(&mut moving, not_moved);
+        let landed_unconcluded = unconcluded(&moving);
+        let metrics = &self.shared.metrics;
+        metrics.moved(moving.len(), landed_unconcluded);
+        metrics.not_moved(asked - moving.len(), asked_unconcluded - landed_unconcluded);
+        moving
+    }
+
+    /// The entries at `indices`, those a confirm that failed was confirming or moving, that it had
+    /// taken all the same, as the store writes each key on its own: those whose lock the transaction
+    /// holds confirmed, read back with one
     /// [`CausalLockStore::holders`](lore_revision::lock::causal::CausalLockStore::holders) call,
     /// which also settles a write whose outcome the failure left unknown. Marks each decided, so
-    /// that the stream's end doesn't cancel it. A failed read is logged, and answers none. Runs
-    /// only after a failed confirm: on `DynamoDB`, a consistent `BatchGetItem` of every key, one
-    /// read unit each, and the list of keys and of their locks.
-    async fn confirmed_before_failure(
-        &mut self,
-        confirming: &[(Hash, Option<Hash>)],
-        mut indices: Vec<usize>,
-    ) -> Vec<usize> {
-        let keys: Vec<Hash> = confirming.iter().map(|(key, _)| *key).collect();
+    /// that the stream's end doesn't cancel it, and counts the moves asked for, those that didn't
+    /// land included ([`Self::record_moves`]). A failed read is logged, counts nothing, and answers
+    /// none. Runs only after a failed confirm: on `DynamoDB`, a consistent `BatchGetItem` of every
+    /// key, one read unit each, and the lists of keys, of their locks and of the keys not taken.
+    async fn confirmed_before_failure(&mut self, mut indices: Vec<usize>) -> Vec<usize> {
+        let keys: Vec<Hash> = indices
+            .iter()
+            .map(|index| self.entries[*index].key)
+            .collect();
         let holders = match self.shared.causal.holders(&keys).await {
             Ok(holders) => holders,
             Err(error) => {
@@ -2148,35 +2638,60 @@ impl Acquisition {
             }
         };
         let transaction = self.transaction.id;
-        let mut holders = holders.into_iter();
-        indices.retain(|_| {
-            holders
-                .next()
-                .flatten()
-                .is_some_and(|holder| holder.confirmed && holder.transaction == transaction)
-        });
-        for &index in &indices {
-            self.decided.set(index);
-        }
+        let mut lost: Vec<Hash> = keys
+            .into_iter()
+            .zip(holders)
+            .filter(|(_, holder)| {
+                !holder
+                    .as_ref()
+                    .is_some_and(|holder| holder.confirmed && holder.transaction == transaction)
+            })
+            .map(|(key, _)| key)
+            .collect();
+        lost.sort_unstable();
+        let moving = indices
+            .iter()
+            .copied()
+            .filter(|index| self.moved(*index))
+            .collect();
+        self.record_moves(moving, &lost);
+        self.keep_taken(&mut indices, &lost);
+        self.mark_decided(&indices);
         indices
     }
 
-    /// Sends the file of each entry at `indices` whose key `lapsed`, sorted, names, in `NotTaken`
-    /// messages of at most [`NOT_TAKEN_IDS`] ids each, in the order of `indices`, and none where it
-    /// names no entry. Builds one message at a time, so it holds at most one message's ids.
-    async fn send_not_confirmed(
+    /// Marks each entry at `indices` decided.
+    fn mark_decided(&mut self, indices: &[usize]) {
+        for &index in indices {
+            self.decided.set(index);
+        }
+    }
+
+    /// Whether the stream moves entry `index`'s lock.
+    fn moved(&self, index: usize) -> bool {
+        self.moves
+            .as_ref()
+            .is_some_and(|moves| moves.moving.contains_key(&index))
+    }
+
+    /// Sends the file of each entry at `indices` whose key `lost`, sorted, names, in the messages
+    /// `not_taken` makes of at most [`NOT_TAKEN_IDS`] ids each, in the order of `indices`, and none
+    /// where it names no entry. Builds one message at a time, so it holds at most one message's
+    /// ids.
+    async fn send_not_taken(
         &mut self,
         indices: &[usize],
-        lapsed: &[Hash],
+        lost: &[Hash],
+        not_taken: fn(Vec<Bytes>) -> lock_v1::NotTaken,
     ) -> Result<(), Failure> {
-        if lapsed.is_empty() {
+        if lost.is_empty() {
             return Ok(());
         }
-        let mut batch = Vec::with_capacity(lapsed.len().min(NOT_TAKEN_IDS));
-        let mut left = lapsed.len();
+        let mut batch = Vec::with_capacity(lost.len().min(NOT_TAKEN_IDS));
+        let mut left = lost.len();
         for &index in indices {
             let entry = &self.entries[index];
-            if lapsed.binary_search(&entry.key).is_err() {
+            if lost.binary_search(&entry.key).is_err() {
                 continue;
             }
             batch.push(Bytes::copy_from_slice(entry.file.data()));
@@ -2184,28 +2699,31 @@ impl Acquisition {
             if batch.len() == NOT_TAKEN_IDS || left == 0 {
                 let full =
                     std::mem::replace(&mut batch, Vec::with_capacity(left.min(NOT_TAKEN_IDS)));
-                self.send(Response::NotTaken(lock_v1::NotTaken {
-                    not_moved: Vec::new(),
-                    not_confirmed: full,
-                }))
-                .await?;
+                self.send(Response::NotTaken(not_taken(full))).await?;
             }
         }
         Ok(())
     }
 
-    /// Fails with `BRANCH_MOVED` where the content of a file the transaction reserved differs
-    /// between the pinned revision and the branch's latest revision now, or the file is in only
-    /// one of them; a reserved file the branch only moved passes. A transaction with no reserved
-    /// entry left to confirm reads nothing. Otherwise one read of the latest revision,
+    /// The entries whose locks a confirm takes: those granted on a reservation the transaction
+    /// holds, then those whose locks it moves.
+    fn taking(&self) -> impl Iterator<Item = usize> + '_ {
+        let moving = self.moves.iter().flat_map(|moves| moves.moving.keys());
+        self.transaction
+            .held(&self.entries)
+            .map(|(index, _)| index)
+            .filter(|index| !self.decided.get(*index))
+            .chain(moving.copied())
+    }
+
+    /// Fails with `BRANCH_MOVED` where the content of a file the transaction reserved or moves the
+    /// lock of differs between the pinned revision and the branch's latest revision now, or the file
+    /// is in only one of them; such a file the branch only renamed passes. A transaction with no
+    /// lock left to confirm or move reads nothing. Otherwise one read of the latest revision,
     /// and where it moved, the comparison of the two trees [`any_file_changed`] describes, with a
     /// bit per entry and a search of the entries, sorted by file id, per changed file.
     async fn refuse_branch_moved(&mut self) -> Result<(), Failure> {
-        if !self
-            .transaction
-            .held(&self.entries)
-            .any(|(index, _)| !self.decided.get(index))
-        {
+        if self.taking().next().is_none() {
             return Ok(());
         }
         let latest = branch::load_latest(self.repository.clone(), self.branch)
@@ -2217,11 +2735,9 @@ impl Acquisition {
         let current = read_state(&self.repository, latest)
             .await?
             .ok_or_else(|| Status::unavailable("The branch's latest revision can't be read"))?;
-        let mut reserved = Bits::default();
-        for (index, _) in self.transaction.held(&self.entries) {
-            if !self.decided.get(index) {
-                reserved.set(index);
-            }
+        let mut taken = Bits::default();
+        for index in self.taking() {
+            taken.set(index);
         }
         let entries = &self.entries;
         let moved = any_file_changed(
@@ -2231,7 +2747,7 @@ impl Acquisition {
             |file| {
                 entries
                     .binary_search_by(|entry| entry.file.cmp(&file))
-                    .is_ok_and(|index| reserved.get(index))
+                    .is_ok_and(|index| taken.get(index))
             },
         )
         .await?;
@@ -2241,20 +2757,73 @@ impl Acquisition {
                 status: precondition(
                     ErrorReason::BranchMoved,
                     None,
-                    "A file the acquisition reserved changed on the branch since Open",
+                    "A file the acquisition locks changed on the branch since Open",
                 ),
             });
         }
         Ok(())
     }
 
-    /// Sends `resource_locked` for the entries at `confirmed`, for the branch and the user, each
+    /// Announces the locks the entries at `confirmed` took: `resource_unlocked` for the source
+    /// branch of those that moved, then `resource_locked` for the branch, one for the user each is
+    /// held for: a lock that moved stays the caller's, where the acquisition may be for another
+    /// user.
+    async fn notify(&self, mut confirmed: Vec<usize>) {
+        let owner = &self.transaction.owner;
+        if let Some(moves) = &self.moves {
+            let moved: Vec<usize> = confirmed
+                .iter()
+                .copied()
+                .filter(|index| self.moved(*index))
+                .collect();
+            if !moved.is_empty() {
+                Box::pin(self.notify_left(moves, &moved)).await;
+                if *moves.caller != **owner {
+                    self.notify_locked(&moved, &moves.caller).await;
+                    confirmed.retain(|index| !self.moved(*index));
+                }
+            }
+        }
+        self.notify_locked(&confirmed, owner).await;
+    }
+
+    /// Sends `resource_unlocked` for the locks the entries at `moved` moved from the source branch,
+    /// at most [`NOTIFIED_LOCKS`] at once, each named as the source branch names its file
+    /// ([`notify_unlocked`]). Its caller boxes it, once per stream that moved a lock, so that no
+    /// other stream's future holds it.
+    async fn notify_left(&self, moves: &Moves, moved: &[usize]) {
+        let mut naming = UnlockNaming::new(
+            self.shared.immutable_store.clone(),
+            self.shared.mutable_store.clone(),
+        );
+        for part in moved.chunks(NOTIFIED_LOCKS) {
+            let mut left: Vec<ReleasedLock> = part
+                .iter()
+                .map(|index| {
+                    let lock = &moves.moving[index];
+                    ReleasedLock {
+                        repository: self.transaction.repository,
+                        branch: moves.from,
+                        owner: moves.caller.clone(),
+                        transaction: lock.transaction,
+                        file: self.entries[*index].file,
+                        node_id: lock.node_id,
+                        confirmed: true,
+                        resolved_revision: lock.resolved_revision,
+                    }
+                })
+                .collect();
+            notify_unlocked(&*self.shared.notification, &mut naming, &mut left).await;
+        }
+    }
+
+    /// Sends `resource_locked` for the entries at `taken`, for the branch and `owner`, each
     /// resource named by its path at the revision its node was resolved against, in parts built as
     /// the paths are read ([`NotificationPart`]): the stream holds at most one notification's
     /// resources beside the path it reads. An entry whose path can't be read is left out.
-    async fn notify(&self, confirmed: Vec<usize>) {
-        let mut part = NotificationPart::with_capacity(confirmed.len());
-        for &index in &confirmed {
+    async fn notify_locked(&self, taken: &[usize], owner: &str) {
+        let mut part = NotificationPart::with_capacity(taken.len());
+        for &index in taken {
             let mut resource = match self.paths().path(index).await {
                 Ok(path) => assemble_resource_for_path(&path, self.branch),
                 Err(status) => {
@@ -2263,24 +2832,24 @@ impl Acquisition {
                 }
             };
             if part.ready(&mut resource) {
-                self.send_locked(&part).await;
+                self.send_locked(&part, owner).await;
                 part.clear();
             }
             part.push(resource);
         }
         if !part.resources().is_empty() {
-            self.send_locked(&part).await;
+            self.send_locked(&part, owner).await;
         }
     }
 
-    /// Sends `resource_locked` for `part`'s resources, for the branch and the user.
-    async fn send_locked(&self, part: &NotificationPart) {
+    /// Sends `resource_locked` for `part`'s resources, for the branch and `owner`.
+    async fn send_locked(&self, part: &NotificationPart, owner: &str) {
         self.shared
             .notification
             .resource_locked(
                 self.transaction.repository,
                 self.branch,
-                &self.transaction.owner,
+                owner,
                 part.resources(),
             )
             .await;
@@ -2293,6 +2862,10 @@ impl Acquisition {
         self.entries.capacity() * size_of::<Reservation>()
             + self.decided.0.capacity() * size_of::<u64>()
             + self.observed.capacity() * size_of::<(u32, Option<Hash>)>()
+            + self.moves.as_ref().map_or(0, |moves| {
+                moves.moving.capacity() * size_of::<(usize, Moving)>()
+                    + moves.gone.capacity() * size_of::<usize>()
+            })
             + self.transaction.entry_bytes()
     }
 

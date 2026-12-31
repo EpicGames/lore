@@ -11,7 +11,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from error_types import LOCK_CONTENTION, LoreException
+from error_types import INVALID_ARGUMENTS, LOCK_CONTENTION, LoreException
 from grpc_probe import call, repository_metadata
 from lore_parsers import parse_jsonl, parse_lock_release
 from lore_server import (
@@ -313,6 +313,185 @@ def test_a_set_past_the_cap_is_acquired_in_parts(capped_server, new_lore_repo):
 
     assert acquired(repo.lock_acquire(paths, json=True)) == paths
     assert held(repo, paths) == paths
+
+
+def holding_branches(repo: Lore) -> dict[str, str]:
+    """The id of the branch that holds the lock of each file `lore lock query` lists, by path."""
+    return {
+        event["path"]: event["branch"]
+        for event in parse_jsonl(repo.lock_query(json=True), "lockFileQuery")
+    }
+
+
+def branch_id(repo: Lore) -> str:
+    """The id of the branch `repo` is on."""
+    return parse_jsonl(repo.branch_info(json=True), "branchInfo")[0]["id"]
+
+
+def named_commands(output: str) -> list[str]:
+    """The lock commands the warnings of `output` name, one a line."""
+    return [
+        line.strip() for line in output.splitlines() if line.strip().startswith("lore lock acquire")
+    ]
+
+
+@pytest.mark.smoke
+def test_locks_move_to_the_branch_their_edits_went_to(causal_repo):
+    """A branch create that carries an edit names the edited file whose lock the branch it leaves
+    holds, and moves nothing. `lore lock acquire --from` then moves that lock, and with no paths
+    every other lock the branch holds, taking no new one, and a switch back names the lock the same
+    way. A path the source branch holds no lock on is acquired."""
+    repo = causal_repo()
+    repo.write_commit_push("More art", {"art/c.psd": "c\n"})
+    main = branch_id(repo)
+    repo.lock_acquire(["art/a.psd", "art/b.psd"])
+    repo.write_files({"art/a.psd": "edited\n"})
+    repo.dirty("art/a.psd")
+
+    created = repo.branch_create("feature")
+    assert named_commands(created) == ["lore lock acquire --from main art/a.psd"]
+    assert holding_branches(repo) == {"art/a.psd": main, "art/b.psd": main}
+    repo.push()
+    feature = branch_id(repo)
+
+    moved = repo.run(["lock", "acquire", "--from", "main", "art/a.psd"], json=True)
+    assert acquired(moved) == ["art/a.psd"]
+    assert holding_branches(repo) == {"art/a.psd": feature, "art/b.psd": main}
+    moved = repo.run(["lock", "acquire", "--from", "main"], json=True)
+    assert acquired(moved) == ["art/b.psd"]
+    assert holding_branches(repo) == {"art/a.psd": feature, "art/b.psd": feature}
+    taken = repo.run(["lock", "acquire", "--from", "main", "art/c.psd"], json=True)
+    assert acquired(taken) == ["art/c.psd"]
+    assert holding_branches(repo)["art/c.psd"] == feature
+
+    switched = repo.branch_switch("main")
+    assert named_commands(switched) == ["lore lock acquire --from feature art/a.psd"]
+
+
+@pytest.mark.smoke
+def test_a_denial_for_the_callers_own_lock_names_the_command_that_moves_it(causal_repo):
+    """An acquisition of a file the caller holds on another branch of the scope is contention, and
+    its message names the command that moves the lock."""
+    repo = causal_repo()
+    repo.lock_acquire(["art/a.psd"])
+    repo.branch_create("feature")
+    repo.push()
+
+    with pytest.raises(LoreException) as refused:
+        repo.lock_acquire(["art/a.psd"])
+    assert refused.value.returncode == LOCK_CONTENTION
+    lines = [line.partition("to move it:")[2] for line in str(refused.value).splitlines()]
+    assert named_commands("\n".join(lines)) == ["lore lock acquire --from main art/a.psd"]
+
+
+@pytest.mark.smoke
+def test_a_lock_in_a_linked_repository_moves_with_its_edit(causal_server, new_lore_repo):
+    """A branch switch that carries an edit below a link names the linked file whose lock the branch
+    it leaves holds, and `lore lock acquire --from` moves that lock in the linked repository."""
+    linked: Lore = new_lore_repo(remote_url=causal_server.remote_url)
+    linked.repository_metadata_set(["unmergeable", "psd"])
+    linked.write_commit_push("Art", {"lib/x.psd": "x\n"})
+    repo: Lore = new_lore_repo(remote_url=causal_server.remote_url)
+    repo.link_add("vendor", linked.get_id(), "lib")
+    repo.commit("Link the library")
+    repo.push()
+    repo.branch_create("feature")
+    repo.push()
+    repo.branch_switch("main")
+    repo.lock_acquire(["vendor/x.psd"])
+    repo.write_files({"vendor/x.psd": "edited\n"})
+    repo.dirty("vendor/x.psd")
+
+    switched = repo.branch_switch("feature")
+    assert named_commands(switched) == ["lore lock acquire --from main vendor/x.psd"]
+    moved = repo.run(["lock", "acquire", "--from", "main", "vendor/x.psd"], json=True)
+    assert acquired(moved) == ["vendor/x.psd"]
+    assert named_commands(repo.branch_switch("main")) == [
+        "lore lock acquire --from feature vendor/x.psd"
+    ]
+
+
+@pytest.mark.smoke
+def test_no_lock_moves_to_another_scope(causal_repo):
+    """A create that carries an edit into another scope names the command that takes the file's lock
+    there, and a move from the branch it leaves is refused and leaves the lock where it is."""
+    repo = causal_repo()
+    main = branch_id(repo)
+    repo.lock_acquire("art/a.psd")
+    repo.write_files({"art/a.psd": "edited\n"})
+    repo.dirty("art/a.psd")
+    repo.scope_create("isolated")
+
+    created = repo.branch_create("apart", scope="isolated")
+    assert named_commands(created) == ["lore lock acquire art/a.psd"]
+    repo.push()
+    status = failed_with(lambda: repo.run(["lock", "acquire", "--from", "main", "art/a.psd"]))
+    assert status == INVALID_ARGUMENTS
+    repo.branch_switch("main")
+    assert holding_branches(repo) == {"art/a.psd": main}
+
+
+@pytest.mark.smoke
+def test_a_move_the_server_does_not_check_checks_the_scope(causal_server, new_lore_repo, causal_repo):
+    """A move from a branch in another scope is refused, as one the server refuses, where it opens no
+    acquisition: where that branch holds no lock, where it holds a lock on a file the revision lacks,
+    alone or beside others, each reported not acquired, where a named path isn't in the revision, and
+    in a dry run. So is one that reaches only a linked repository, and one from a branch that isn't
+    pushed. A move from a branch in the same scope that holds no lock succeeds, also between a branch
+    that isn't pushed and the one it was created from."""
+    repo = causal_repo()
+    repo.branch_create("empty")
+    repo.push()
+    repo.scope_create("isolated")
+    repo.branch_create("apart", scope="isolated")
+    repo.push()
+
+    def move(source: str, *paths: str, **options) -> str:
+        return repo.run(["lock", "acquire", "--from", source, *paths], json=True, **options)
+
+    def refused(source: str, *paths: str, **options) -> bool:
+        return failed_with(lambda: move(source, *paths, **options)) == INVALID_ARGUMENTS
+
+    assert refused("empty")
+    repo.branch_create("child")
+    assert acquired(move("apart")) == []
+    assert refused("empty")
+    repo.branch_switch("main")
+    assert refused("child", "art/a.psd")
+    linked: Lore = new_lore_repo(remote_url=causal_server.remote_url)
+    linked.repository_metadata_set(["unmergeable", "psd"])
+    linked.write_commit_push("Art", {"x.psd": "x\n"})
+    repo.link_add("vendor", linked.get_id(), "/")
+    repo.commit("Link the art")
+    repo.push()
+    assert refused("apart", "vendor/x.psd")
+    assert refused("apart", "vendor/x.psd", "art/a.psd")
+    assert refused("apart", "art/a.psd", "vendor/x.psd")
+    assert held(repo, ["art/a.psd", "vendor/x.psd"]) == []
+    repo.branch_create("sibling")
+    repo.branch_switch("main")
+    assert acquired(move("sibling", "art/b.psd")) == ["art/b.psd"]
+    repo.lock_release("art/b.psd")
+    repo.branch_switch("empty")
+    assert refused("apart")
+    assert acquired(move("main")) == []
+
+    repo.branch_switch("main")
+    repo.write_commit_push("Later art", {"art/later.psd": "later\n"})
+    main = branch_id(repo)
+    repo.lock_acquire("art/later.psd")
+    repo.branch_switch("apart")
+    assert refused("main")
+    assert refused("main", "art/later.psd")
+    repo.branch_switch("main")
+    repo.lock_acquire("art/a.psd")
+    repo.branch_switch("apart")
+    assert refused("main", dry_run=True)
+    output = move("main", check=False)
+    assert parse_jsonl(output, "complete")[0]["status"] == INVALID_ARGUMENTS
+    assert len(parse_jsonl(output, "lockFileNotAcquired")) == 2
+    repo.branch_switch("main")
+    assert holding_branches(repo) == {"art/a.psd": main, "art/later.psd": main}
 
 
 def legacy_resource(branch: bytes, description: str) -> bytes:

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 //! The messages a lock command gives for an entry the causal lock service denies, or grants under
 //! advisory policy where strict policy would deny it.
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::fmt::Write;
@@ -189,6 +190,42 @@ pub async fn denial_message(
     format!("cannot acquire lock on {path} — {reason}")
 }
 
+/// The lines a denial of `path` for contention ends with where the caller's own lock on branch
+/// `holder` is what it meets: the command that moves it to the branch the acquisition is for, which
+/// `branch` names where it isn't the one the instance is on.
+pub fn move_suggestion(holder: &str, branch: &str, path: &str) -> String {
+    let named = if branch.is_empty() {
+        String::new()
+    } else {
+        format!(" --branch {}", argument(branch))
+    };
+    format!(
+        "\n  to move it:   lore lock acquire --from {}{named} {}\n{CONTINUED}from the root of the \
+         repository",
+        argument(holder),
+        argument(path)
+    )
+}
+
+/// `word` as one argument of a command a message names: as it is where it holds nothing a shell
+/// reads otherwise, and else in double quotes, with what a POSIX shell reads inside them escaped.
+pub fn argument(word: &str) -> Cow<'_, str> {
+    let plain = |c: char| c.is_alphanumeric() || "_-./+:@,=%".contains(c);
+    if !word.is_empty() && word.chars().all(plain) {
+        return Cow::Borrowed(word);
+    }
+    let mut quoted = String::with_capacity(word.len() + 2);
+    quoted.push('"');
+    for c in word.chars() {
+        if matches!(c, '"' | '\\' | '$' | '`') {
+            quoted.push('\\');
+        }
+        quoted.push(c);
+    }
+    quoted.push('"');
+    Cow::Owned(quoted)
+}
+
 /// Why the lock on `path` is denied for `reason`, as `result` reports it, in `scope` of
 /// `repository`. The chain latest's revision and the holder branch are read through `reads`, on
 /// the remote where the instance doesn't hold them, and a read that fails leaves its part of the
@@ -289,7 +326,7 @@ pub fn not_confirmed_message(path: &str, reason: LoreLockFileNotAcquiredReason) 
     if reason == LoreLockFileNotAcquiredReason::NotMoved {
         return format!(
             "cannot acquire lock on {path} — its lock didn't move, as the branch it was moved \
-             from no longer holds it in the same session; acquire again"
+             from no longer holds it in the same session; to lock the file, acquire it by its path"
         );
     }
     format!(

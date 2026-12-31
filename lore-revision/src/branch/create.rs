@@ -10,6 +10,7 @@ use crate::branch;
 use crate::branch::CreateScope;
 use crate::errors::*;
 use crate::layer;
+use crate::lock::causal_client::moves;
 use crate::lore::BranchId;
 use crate::lore::Context;
 use crate::lore_debug;
@@ -90,6 +91,10 @@ pub enum CreateError {
 /// named scope, or the one the branch inherits as the local store knows it, as
 /// [`branch::scope_report::report_scope`] reports it, which sends nothing where the local store
 /// fails to read it.
+///
+/// The uncommitted edits of the instance come to the created branch, and the locks on their files
+/// stay with the branch they came from, which the create warns of last
+/// ([`moves::warn_of_locks_left`]).
 #[allow(clippy::too_many_arguments)]
 pub async fn create(
     repository: Arc<RepositoryContext>,
@@ -317,6 +322,14 @@ pub async fn create(
             );
         }
     }
+    let edited = Box::pin(moves::edits_on(&repository, current_branch)).await;
+    Box::pin(moves::warn_of_locks_left(
+        &repository,
+        edited,
+        current_branch,
+        branch_id,
+    ))
+    .await;
     Ok(())
 }
 

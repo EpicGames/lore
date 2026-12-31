@@ -594,6 +594,43 @@ async fn reserve_all_reports_each_waiting_key_with_its_holder_when_it_gives_up()
     assert_eq!(store.held_by(older), 0);
 }
 
+/// A transaction whose conflicts are final takes another transaction's reservation, older or newer,
+/// as its key's outcome: it reserves its other keys in one attempt, cancels none and takes no backoff.
+#[tokio::test(start_paused = true)]
+async fn reserve_all_takes_a_reservation_as_final_where_conflicts_are() {
+    let entries = entries(5);
+    let older = TransactionId::now();
+    let id = TransactionId::now();
+    let newer = TransactionId::now();
+    let store = Recording::new();
+    let branch = random_context();
+    reserved_by(&store, entries[1].key, older, branch);
+    reserved_by(&store, entries[3].key, newer, branch);
+    let mut transaction = transaction(id, lore_base::retry::retry(1, 1, 0)).with_final_conflicts();
+
+    let (reserved, mut delivered) = reserve_and_record(&store, &mut transaction, &entries).await;
+
+    assert_eq!(reserved.unwrap(), Reserved::Settled);
+    delivered.sort_by_key(|(index, _)| *index);
+    let held = |transaction| Delivered::Held {
+        transaction,
+        branch,
+        confirmed: false,
+    };
+    assert_eq!(
+        delivered,
+        [
+            (0, Delivered::Reserved(Chain::None)),
+            (1, held(older)),
+            (2, Delivered::Reserved(Chain::None)),
+            (3, held(newer)),
+            (4, Delivered::Reserved(Chain::None)),
+        ]
+    );
+    assert_eq!(store.held_by(id), 3);
+    assert!(store.state().cancels.is_empty());
+}
+
 /// A yield's retry delivers again the outcomes it changes, and only those: the key whose chain a
 /// conclusion moved in between, and the key it yielded on, delivered for the first time.
 #[tokio::test(start_paused = true)]

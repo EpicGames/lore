@@ -22,6 +22,7 @@ use lore_revision::errors::absent_unless_refused;
 use lore_revision::find;
 use lore_revision::find::FindError;
 use lore_revision::interface::LoreGlobalArgs;
+use lore_revision::lock::causal_client::moves::check_source_scope;
 use lore_revision::lore::RepositoryId;
 use lore_revision::protocol::connect_unless_cancelled;
 use lore_revision::repository;
@@ -272,6 +273,24 @@ async fn a_cancel_stops_a_read_of_a_branch_metadata_waiting_for_the_connect() {
         answer.err()
     );
     assert!(one_wait_in(&sites, "repository.rs"), "{sites:?}");
+}
+
+/// **A cancel stops the comparison of the scopes of a move of locks** while it waits for the connect
+/// to ask the remote for the metadata of the branch the locks come from.
+#[tokio::test]
+async fn a_cancel_stops_the_scope_check_of_a_move_waiting_for_the_connect() {
+    let repository = waiting_for_its_connect().await;
+    let (answer, sites) = cancelled_at_its_first_wait(check_source_scope(
+        &repository,
+        unknown_branch(),
+        unknown_branch(),
+    ))
+    .await;
+    assert!(
+        answer.as_ref().is_err_and(|err| err.is_cancelled()),
+        "{answer:?}"
+    );
+    assert!(one_wait_in(&sites, "moves.rs"), "{sites:?}");
 }
 
 /// **A cancel stops a read of the repository's metadata** that the local store lacks, and of its

@@ -811,6 +811,8 @@ Get info about the given branch
 
 Create a new branch
 
+Uncommitted edits come along to the new branch, and locks stay with the branch that holds them. Where the server serves causal locks, the command names each file with an edit marked dirty or staged whose lock the branch you leave holds for you, with the command that moves it, or, where the branch you come to is in another scope, the command that locks the file there. It doesn't ask the server with --local, --offline or --dry-run
+
 **Usage:** `lore branch create [OPTIONS] <branch>`
 
 ###### **Arguments:**
@@ -827,6 +829,8 @@ Create a new branch
 ## `lore branch switch`
 
 Switch to a different branch
+
+Uncommitted edits come along, unless --reset discards them, and locks stay with the branch that holds them. Where the server serves causal locks, the command names each file with an edit marked dirty, or staged under --force, whose lock the branch you leave holds for you, with the command that moves it, or, where the branch you come to is in another scope, the command that locks the file there. It doesn't ask the server with --local, --offline or --dry-run
 
 **Usage:** `lore branch switch [OPTIONS] <branch> [revision]`
 
@@ -2917,7 +2921,7 @@ Lock file
 
 Acquire lock on file(s)
 
-**Usage:** `lore lock acquire <paths|--branch <branch>|--partial|--override-indeterminate|--owner <user>>`
+**Usage:** `lore lock acquire <paths|--branch <branch>|--partial|--override-indeterminate|--owner <user>|--from <branch>>`
 
 ###### **Arguments:**
 
@@ -2929,6 +2933,7 @@ Acquire lock on file(s)
 * `--partial` — Keep the locks the server grants even where it denies others, and go on through every group of files the server takes at once, rather than stop at the first denial. A server that doesn't serve causal locks ignores it
 * `--override-indeterminate` — Lock a file whose history on the branch can't be placed ahead of or behind its chain latest. Needs a repository Owner or Admin; a server that doesn't serve causal locks ignores it
 * `--owner <user>` — User, by name or ID, the locks are held for, rather than the caller. Needs a repository Owner or Admin
+* `--from <branch>` — Move the locks this branch holds for you to the current branch, or the one --branch names, with no moment at which another branch can take them: those on the paths, or with no paths every one it holds in the current repository, not those in repositories it links. A path it holds no lock on is acquired; with no paths the command takes no new lock, and fails, naming the file, for a lock that ends before it moves. A lock that moves stays yours, whoever --owner names. Needs a branch in the same scope and a server that serves causal locks
 
 
 

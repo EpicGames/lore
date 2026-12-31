@@ -21,11 +21,13 @@ use lore_transport::EnvironmentConfig;
 use lore_transport::test_util::held_protocol::HeldProtocol;
 use lore_transport::test_util::lock_server::ScriptedLockServer;
 use lore_transport::test_util::lock_server::lock_store_unavailable;
+use lore_transport::test_util::revision_server::ScriptedRevisionServer;
 use lore_transport::types::EnvironmentServerConfig;
 use tonic::Status;
 
 use crate::call::test_support::recording_callback;
 
+mod moves;
 mod release_view;
 
 /// The authentication address of the remote of a test that runs against an authenticating server.
@@ -49,8 +51,8 @@ fn online(root: &std::path::Path) -> LoreGlobalArgs {
 const PATHS: [&str; 2] = ["dir0/file0.txt", "dir1/file1.txt"];
 
 /// An instance at `root` of a repository of its own holding a committed file at each of
-/// [`PATHS`], whose remote advertises `config`, and [`AUTH_URL`] where `authenticated`, and serves
-/// the lock services of `server` for the repository.
+/// [`PATHS`], whose remote advertises `config`, and [`AUTH_URL`] where `authenticated`, serves the
+/// lock services of `server` for the repository, and holds no metadata of a branch.
 async fn instance_locking(
     root: &std::path::Path,
     config: EnvironmentServerConfig,
@@ -78,17 +80,22 @@ async fn instance_holding_its_remote(
         std::fs::write(path, "content").expect("write a file");
     }
     crate::check_sweep::stage_and_commit(root, "files").await;
-    let protocol = HeldProtocol::holding_environment().serving_locks(
-        EnvironmentConfig {
-            endpoint: authenticated.then(|| lore_transport::types::Endpoint {
-                auth_url: Some(AUTH_URL.to_string()),
-                ..Default::default()
-            }),
-            config: Some(config),
-            ..EnvironmentConfig::default()
-        },
-        vec![(repository, server.lock(repository).await)],
-    );
+    let revision = ScriptedRevisionServer::new(Default::default())
+        .revision()
+        .await;
+    let protocol = HeldProtocol::holding_environment()
+        .serving_revision(move || revision.clone())
+        .serving_locks(
+            EnvironmentConfig {
+                endpoint: authenticated.then(|| lore_transport::types::Endpoint {
+                    auth_url: Some(AUTH_URL.to_string()),
+                    ..Default::default()
+                }),
+                config: Some(config),
+                ..EnvironmentConfig::default()
+            },
+            vec![(repository, server.lock(repository).await)],
+        );
     let protocol = Arc::new(protocol);
     crate::check_sweep::name_the_remote(root, protocol.clone());
     protocol
@@ -115,6 +122,7 @@ async fn acquire_paths(
             partial: 0,
             override_indeterminate: 0,
             owner: LoreString::default(),
+            branch_from: LoreString::default(),
         },
         callback,
     )
@@ -205,6 +213,7 @@ async fn an_original_acquisition_for_a_named_user_asks_under_the_users_id() {
             partial: 0,
             override_indeterminate: 0,
             owner: LoreString::from("Alice"),
+            branch_from: LoreString::default(),
         },
         callback,
     )
@@ -376,6 +385,7 @@ async fn acquire_cancelled_reporting(
             partial: 0,
             override_indeterminate: 0,
             owner: LoreString::default(),
+            branch_from: LoreString::default(),
         },
         callback,
     );
@@ -1084,8 +1094,20 @@ async fn a_forced_release_whose_status_read_fails_releases_nothing() {
     assert_eq!(server.force_releases(), 0);
 }
 
-/// Each lock call through either lock service that fails because the server's lock store is
-/// unavailable completes with `LORE_ERROR_CODE_UNAVAILABLE`, which the command line exits with, and
+/// How a lock request fails where the server's lock store is unavailable and where its connection
+/// drops, each with the code the call completes with.
+fn store_failures() -> [(Status, LoreErrorCode); 2] {
+    [
+        (lock_store_unavailable(), LoreErrorCode::Unavailable),
+        (
+            Status::unavailable("going away"),
+            LoreErrorCode::Disconnected,
+        ),
+    ]
+}
+
+/// Each lock call that both lock services serve, and that fails because the server's lock store is
+/// unavailable, completes with `LORE_ERROR_CODE_UNAVAILABLE`, which the command line exits with, and
 /// one the server fails with a bare `UNAVAILABLE` with `LORE_ERROR_CODE_DISCONNECTED`.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_lock_call_whose_store_is_unavailable_completes_as_unavailable() {
@@ -1102,13 +1124,7 @@ async fn a_lock_call_whose_store_is_unavailable_completes_as_unavailable() {
             false,
         )
         .await;
-        for (failure, code) in [
-            (lock_store_unavailable(), LoreErrorCode::Unavailable),
-            (
-                Status::unavailable("going away"),
-                LoreErrorCode::Disconnected,
-            ),
-        ] {
+        for (failure, code) in store_failures() {
             server.fail_requests(failure);
 
             let (acquired, events) = acquire(root.path()).await;

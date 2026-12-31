@@ -71,6 +71,19 @@ pub struct Open {
     /// stream past its cap before it reserves anything. `0` declares no count.
     #[prost(uint32, tag = "6")]
     pub entry_count: u32,
+    /// Take no new lock: only move the locks `branch_from`, which must be set,
+    /// holds for the caller. An entry whose lock it doesn't hold for the caller
+    /// when the server decides the entry is answered `GRANTED` with `moved`, as
+    /// one whose lock moves is, and `Confirm` names its file in
+    /// `NotTaken.not_moved`: a client that confirms only where every entry is
+    /// granted still moves the others. Such an entry is answered so whoever holds
+    /// or reserves the lock, with no other field set, except that a lock `branch`
+    /// already holds for the caller is answered `already_held`, and a file that
+    /// neither `branch` nor `revision` holds, or that isn't unmergeable, is denied
+    /// as in any acquisition.
+    /// The transaction waits for no other transaction.
+    #[prost(bool, tag = "7")]
+    pub moves_only: bool,
 }
 impl ::prost::Name for Open {
     const NAME: &'static str = "Open";
@@ -218,7 +231,8 @@ pub struct EntryResult {
     #[prost(string, tag = "6")]
     pub holder_owner: ::prost::alloc::string::String,
     /// Whether the entry takes the lock `Open.branch_from` holds for the caller,
-    /// which moves to `Open.branch` at `Confirm`.
+    /// which moves to `Open.branch` at `Confirm`. With `Open.moves_only`, also set
+    /// where `Open.branch_from` holds no such lock, which then doesn't move.
     #[prost(bool, tag = "7")]
     pub moved: bool,
     /// With `moved`, whether the file's content on `Open.branch_from` matches
@@ -278,7 +292,10 @@ impl ::prost::Name for OffProtocol {
 /// carries at most 1,024 file ids in its two lists together, about 18 KB.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct NotTaken {
-    /// The 16-byte file id of each moved entry whose lock didn't move.
+    /// The 16-byte file id of each moved entry whose lock didn't move:
+    /// `Open.branch_from` didn't hold it for the caller at `Confirm` in the
+    /// session the entry was granted in, or, with `Open.moves_only`, didn't hold it
+    /// when the server decided the entry.
     #[prost(bytes = "bytes", repeated, tag = "1")]
     pub not_moved: ::prost::alloc::vec::Vec<::prost::bytes::Bytes>,
     /// The 16-byte file id of each granted entry the transaction couldn't
@@ -615,7 +632,7 @@ impl ::prost::Name for ForceReleaseResponse {
 #[repr(i32)]
 pub enum Outcome {
     /// The acquisition can take the file's lock, which `Confirm` makes held by
-    /// `Open.branch`.
+    /// `Open.branch`, or, with `Open.moves_only`, the file has no lock to move.
     Granted = 0,
     /// The file's lock is held, or reserved by another transaction, by a holder
     /// the acquisition can't take it from. `holder` and `holder_owner` name it,
@@ -799,13 +816,14 @@ pub mod causal_lock_service_client {
         /// * `INVALID_ARGUMENT` for a message out of order: an `Entry`, `EndOfEntries` or `Confirm` before `Open`, a second `Open` or `EndOfEntries`, a message the server has already received when it takes `Confirm`, or an `AcquireRequest` that sets none of them. The server reads nothing after `Confirm`.
         /// * `NOT_FOUND` at `Open` when `Open.branch`, or a set `Open.branch_from`, names no branch.
         /// * `PERMISSION_DENIED` at `Open` when the caller can't push to `Open.branch`, or, without `Owner` or `Admin`, sets `Open.override_indeterminate` or an `Open.owner` other than the caller.
+        /// * `INVALID_ARGUMENT` at `Open` with a reason of `ERROR_REASON_MISSING_REQUIRED_FIELD` and an `ErrorInfo` field of `branch_from` when `Open.moves_only` is set and `Open.branch_from` is empty.
         /// * `FAILED_PRECONDITION` at `Open` with a reason of `ERROR_REASON_MOVE_SOURCE` and an `ErrorInfo` field of `branch_from` when `Open.branch_from` names `Open.branch` itself or a branch in another scope.
         /// * `FAILED_PRECONDITION` with a reason of `ERROR_REASON_KEY_ORDER` for an `Entry` whose `file_id` doesn't sort above the previous entry's, compared as bytes.
         /// * `FAILED_PRECONDITION` with a reason of `ERROR_REASON_ENTRY_AFTER_END` for an `Entry` after `EndOfEntries`.
         /// * `RESOURCE_EXHAUSTED` with a reason of `ERROR_REASON_ENTRY_CAP` when the stream would pass the number of entries the server takes in one stream: at `Open` when `Open.entry_count` is over it, before anything is reserved, and otherwise at the first `Entry` past it. The `ErrorInfo`'s `metadata["cap"]` holds the cap, in decimal. A throttle carries no such reason.
         /// * `RESOURCE_EXHAUSTED` with no reason, a throttle a client retries: at `Open`, before anything is reserved, when the server already runs as many acquisitions as it takes at once; and mid-stream, when the store keeps shedding a reservation's write after the server's retries.
         /// * `FAILED_PRECONDITION` at `Confirm` with a reason of `ERROR_REASON_BRANCH_MOVED` when the content of a file the transaction reserved or moves differs between the branch's latest revision at `Open` and its latest revision at `Confirm`. An entry answered `already_held` isn't checked.
-        /// * `DEADLINE_EXCEEDED` when the transaction can't reserve its entries within the server's reservation deadline and no entry waits on another transaction's reservation. An entry that waits on one is answered `CONTENTION` instead, naming that reservation's holder; `Outcome.CONTENTION` says which other entries are answered `CONTENTION` with no holder. Where the store failed a reservation's write in the round that gave up, the stream fails with that failure instead, `RESOURCE_EXHAUSTED` for a throttle, and answers none of the entries it was reserving. In every case the transaction ends holding nothing.
+        /// * `DEADLINE_EXCEEDED` when the transaction can't reserve its entries within the server's reservation deadline and no entry waits on another transaction's reservation, as none does with `Open.moves_only`. An entry that waits on one is answered `CONTENTION` instead, naming that reservation's holder; `Outcome.CONTENTION` says which other entries are answered `CONTENTION` with no holder. Where the store failed a reservation's write in the round that gave up, the stream fails with that failure instead, `RESOURCE_EXHAUSTED` for a throttle, and answers none of the entries it was reserving. In every case the transaction ends holding nothing.
         /// * `DEADLINE_EXCEEDED` when neither side sends a message for the server's idle timeout.
         pub async fn acquire(
             &mut self,
@@ -1036,13 +1054,14 @@ pub mod causal_lock_service_server {
         /// * `INVALID_ARGUMENT` for a message out of order: an `Entry`, `EndOfEntries` or `Confirm` before `Open`, a second `Open` or `EndOfEntries`, a message the server has already received when it takes `Confirm`, or an `AcquireRequest` that sets none of them. The server reads nothing after `Confirm`.
         /// * `NOT_FOUND` at `Open` when `Open.branch`, or a set `Open.branch_from`, names no branch.
         /// * `PERMISSION_DENIED` at `Open` when the caller can't push to `Open.branch`, or, without `Owner` or `Admin`, sets `Open.override_indeterminate` or an `Open.owner` other than the caller.
+        /// * `INVALID_ARGUMENT` at `Open` with a reason of `ERROR_REASON_MISSING_REQUIRED_FIELD` and an `ErrorInfo` field of `branch_from` when `Open.moves_only` is set and `Open.branch_from` is empty.
         /// * `FAILED_PRECONDITION` at `Open` with a reason of `ERROR_REASON_MOVE_SOURCE` and an `ErrorInfo` field of `branch_from` when `Open.branch_from` names `Open.branch` itself or a branch in another scope.
         /// * `FAILED_PRECONDITION` with a reason of `ERROR_REASON_KEY_ORDER` for an `Entry` whose `file_id` doesn't sort above the previous entry's, compared as bytes.
         /// * `FAILED_PRECONDITION` with a reason of `ERROR_REASON_ENTRY_AFTER_END` for an `Entry` after `EndOfEntries`.
         /// * `RESOURCE_EXHAUSTED` with a reason of `ERROR_REASON_ENTRY_CAP` when the stream would pass the number of entries the server takes in one stream: at `Open` when `Open.entry_count` is over it, before anything is reserved, and otherwise at the first `Entry` past it. The `ErrorInfo`'s `metadata["cap"]` holds the cap, in decimal. A throttle carries no such reason.
         /// * `RESOURCE_EXHAUSTED` with no reason, a throttle a client retries: at `Open`, before anything is reserved, when the server already runs as many acquisitions as it takes at once; and mid-stream, when the store keeps shedding a reservation's write after the server's retries.
         /// * `FAILED_PRECONDITION` at `Confirm` with a reason of `ERROR_REASON_BRANCH_MOVED` when the content of a file the transaction reserved or moves differs between the branch's latest revision at `Open` and its latest revision at `Confirm`. An entry answered `already_held` isn't checked.
-        /// * `DEADLINE_EXCEEDED` when the transaction can't reserve its entries within the server's reservation deadline and no entry waits on another transaction's reservation. An entry that waits on one is answered `CONTENTION` instead, naming that reservation's holder; `Outcome.CONTENTION` says which other entries are answered `CONTENTION` with no holder. Where the store failed a reservation's write in the round that gave up, the stream fails with that failure instead, `RESOURCE_EXHAUSTED` for a throttle, and answers none of the entries it was reserving. In every case the transaction ends holding nothing.
+        /// * `DEADLINE_EXCEEDED` when the transaction can't reserve its entries within the server's reservation deadline and no entry waits on another transaction's reservation, as none does with `Open.moves_only`. An entry that waits on one is answered `CONTENTION` instead, naming that reservation's holder; `Outcome.CONTENTION` says which other entries are answered `CONTENTION` with no holder. Where the store failed a reservation's write in the round that gave up, the stream fails with that failure instead, `RESOURCE_EXHAUSTED` for a throttle, and answers none of the entries it was reserving. In every case the transaction ends holding nothing.
         /// * `DEADLINE_EXCEEDED` when neither side sends a message for the server's idle timeout.
         async fn acquire(
             &self,

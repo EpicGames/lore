@@ -120,9 +120,10 @@ pub(crate) enum ListingAnswer {
 
 /// A remote revision service that refuses the caller on every request but a branch query, which it
 /// answers with `answer`, a revision listing, which it answers with `listing`, and a read of a
-/// branch's metadata, which it answers with `metadata` where that is set, and otherwise with
-/// `NotFound` or a lost connection where `answer` is one, and with the refusal for any other. It
-/// counts its branch queries, the listings it received and the held listings it answered.
+/// branch's metadata, which it answers with what `metadata_of` holds for the branch, with
+/// `metadata` where that is set, and otherwise with `NotFound` or a lost connection where `answer`
+/// is one, and with the refusal for any other. It counts its branch queries, the listings it
+/// received and the held listings it answered.
 #[derive(Default)]
 pub(crate) struct RefusingRevision {
     pub(crate) queries: AtomicUsize,
@@ -131,6 +132,7 @@ pub(crate) struct RefusingRevision {
     pub(crate) listings: AtomicUsize,
     pub(crate) held_answered: AtomicUsize,
     pub(crate) metadata: Option<Hash>,
+    pub(crate) metadata_of: std::collections::HashMap<BranchId, Hash>,
 }
 
 impl RefusingRevision {
@@ -266,8 +268,9 @@ impl Revision for RefusingRevision {
         }
     }
 
-    async fn branch_metadata_get(&self, _: BranchId) -> Result<Hash, ProtocolError> {
-        self.metadata.ok_or_else(|| match self.answer {
+    async fn branch_metadata_get(&self, branch: BranchId) -> Result<Hash, ProtocolError> {
+        let held = self.metadata_of.get(&branch).copied().or(self.metadata);
+        held.ok_or_else(|| match self.answer {
             BranchQueryAnswer::NotFound => ProtocolError::from(NotFound),
             BranchQueryAnswer::Disconnected => ProtocolError::from(Disconnected),
             _ => refusal(),

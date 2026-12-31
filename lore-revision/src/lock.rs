@@ -21,6 +21,10 @@ pub mod enforcement;
 pub mod file;
 pub mod util;
 
+/// The user a lock is held for where the server took it from a caller it knows no identity of: every
+/// caller, on a server without authentication that trusts no unsigned identity.
+pub const UNAUTHENTICATED_USER: &str = "<unknown>";
+
 /// What a lock store can fail with. [`InvalidArguments`] is a request the store refuses,
 /// [`LockNotFound`] a lock that doesn't exist and [`LockNotOwned`] one another owner holds.
 /// [`SlowDown`] is a store that sheds a call under load, and [`Unavailable`] one that couldn't be

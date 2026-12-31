@@ -116,6 +116,12 @@ pub(crate) enum Fault {
     /// [`CausalLockStore::confirm`] confirms the first key it is given, then fails with
     /// `Unavailable`, as a store that confirms each key on its own and fails part way does.
     ConfirmFailsAfterOne,
+    /// [`CausalLockStore::confirm_moves`] moves the first lock it is given, then fails with
+    /// `Unavailable`.
+    MovesFailAfterOne,
+    /// [`CausalLockStore::confirm_moves`] and [`CausalLockStore::holders`] fail with `Unavailable`,
+    /// as an outage that starts once the reservations are confirmed makes them.
+    OutageAtMoves,
 }
 
 impl Fault {
@@ -291,6 +297,15 @@ impl CausalLockStore for FaultyCausalStore {
         scope: Context,
         moves: &[Move],
     ) -> Result<Vec<Hash>, LockError> {
+        if let Fault::MovesFailAfterOne = &self.fault {
+            self.inner
+                .confirm_moves(transaction, holder, owner, scope, &moves[..1])
+                .await?;
+            return Err(lore_base::error::Unavailable.into());
+        }
+        if let Fault::OutageAtMoves = &self.fault {
+            return Err(lore_base::error::Unavailable.into());
+        }
         self.inner
             .confirm_moves(transaction, holder, owner, scope, moves)
             .await
@@ -348,6 +363,9 @@ impl CausalLockStore for FaultyCausalStore {
     }
 
     async fn holders(&self, keys: &[Hash]) -> Result<Vec<Option<LockHolder>>, LockError> {
+        if let Fault::OutageAtMoves = &self.fault {
+            return Err(lore_base::error::Unavailable.into());
+        }
         self.inner.holders(keys).await
     }
 
@@ -402,7 +420,9 @@ impl CausalLockStore for FaultyCausalStore {
             | Fault::AfterRelease(_)
             | Fault::ReleaseReports(_)
             | Fault::CancelFailsSecond(_)
-            | Fault::ConfirmFailsAfterOne => {}
+            | Fault::ConfirmFailsAfterOne
+            | Fault::MovesFailAfterOne
+            | Fault::OutageAtMoves => {}
         }
         self.inner.clear_latest(repository, scope, keys).await
     }
@@ -475,7 +495,9 @@ impl CausalLockStore for FaultyCausalStore {
             | Fault::AfterRelease(_)
             | Fault::ReleaseReports(_)
             | Fault::CancelFailsSecond(_)
-            | Fault::ConfirmFailsAfterOne => {
+            | Fault::ConfirmFailsAfterOne
+            | Fault::MovesFailAfterOne
+            | Fault::OutageAtMoves => {
                 return self.inner.scope_entries(repository, scope).await;
             }
         };

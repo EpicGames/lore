@@ -65,6 +65,8 @@ pub struct LoreBranchCreateArgs {
 /// keeps its scope. The branch's local metadata records a named scope, and the push that creates or
 /// restores the branch on the remote names it.
 ///
+/// Warns, in a log event, of each edited file whose lock the branch it leaves holds for the caller.
+///
 /// # Events
 ///
 /// ## Standard Events
@@ -1112,6 +1114,8 @@ pub struct LoreBranchSwitchArgs {
 }
 
 /// Switches the working directory to a different branch or revision.
+///
+/// Warns, in a log event, of each edited file whose lock the branch it leaves holds for the caller.
 ///
 /// # Events
 ///

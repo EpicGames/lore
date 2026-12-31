@@ -152,6 +152,16 @@ pub(crate) async fn remote_metadata_hash(
     repo: Arc<RepositoryContext>,
     branch: BranchId,
 ) -> Result<Hash, branch::BranchError> {
+    let hash = uncached_remote_metadata_hash(&repo, branch).await?;
+    let _ = branch::cache_remote_metadata(repo, branch, hash).await;
+    Ok(hash)
+}
+
+/// [`remote_metadata_hash`], leaving the local store as it is.
+pub(crate) async fn uncached_remote_metadata_hash(
+    repo: &RepositoryContext,
+    branch: BranchId,
+) -> Result<Hash, branch::BranchError> {
     let remote = repo
         .remote()
         .await
@@ -160,20 +170,14 @@ pub(crate) async fn remote_metadata_hash(
         .revision(repo.id)
         .await
         .forward::<branch::BranchError>("connecting to the remote revision service")?;
-    let hash = match revision_service.branch_metadata_get(branch).await {
-        Ok(hash) => hash,
-        Err(ProtocolError::NotFound(_)) => {
-            return Err(BranchNotFound {
-                branch: branch.to_string(),
-            }
-            .into());
+    match revision_service.branch_metadata_get(branch).await {
+        Ok(hash) => Ok(hash),
+        Err(ProtocolError::NotFound(_)) => Err(BranchNotFound {
+            branch: branch.to_string(),
         }
-        Err(err) => {
-            return Err(err.forward::<branch::BranchError>("reading the remote branch metadata"));
-        }
-    };
-    let _ = branch::cache_remote_metadata(repo, branch, hash).await;
-    Ok(hash)
+        .into()),
+        Err(err) => Err(err.forward::<branch::BranchError>("reading the remote branch metadata")),
+    }
 }
 
 /// The first of `addresses` the remote lacks, from one existence query on the storage session of

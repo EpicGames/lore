@@ -7,7 +7,9 @@
 //! and the older waits and retries the key it met, keeping what it holds. Ids are time ordered
 //! and assigned by the server, so the oldest transaction wins every meeting and none starves.
 //! Entries in one order that every two overlapping transactions share, the acquisition's file-id
-//! order, bound the work a yield throws away.
+//! order, bound the work a yield throws away. A transaction whose conflicts are final
+//! ([`Transaction::with_final_conflicts`]) settles no meeting: another transaction's reservation is
+//! its entry's outcome, as a confirmed lock is.
 //!
 //! Reservations run in the order of the entries through a window of [`IN_FLIGHT`] entries,
 //! starting at the first entry without an outcome. The window moves on as each outcome arrives,
@@ -160,13 +162,14 @@ pub enum GaveUp {
 /// | `Reserved`, `Failed` | | | | | | | `Unsettled` |
 ///
 /// The store answers a reservation with the key's chain where it applied, and otherwise with a
-/// confirmed lock, with another transaction's unconfirmed reservation, which the tiebreak
-/// settles, or with a store failure. The hold changes once the answer's delivery returns, and at
-/// once for a tiebreak, which isn't delivered. A key's found-chain bit is kept from `Reserved`
-/// through `Unsettled` and `Failed`. An entry is queued only from `Undecided`, `InFlight` or
-/// `Unsettled`, and is `InFlight` when queued only where a dropped call left it so. A cancel that
-/// succeeds leaves every hold `Undecided`; one that fails or is dropped, and a dropped call, leave
-/// each hold as it is.
+/// confirmed lock, with another transaction's unconfirmed reservation, which the tiebreak settles,
+/// or which counts as a lock in a transaction whose conflicts are final
+/// ([`Transaction::with_final_conflicts`]), or with a store failure. The hold changes once the
+/// answer's delivery returns, and at once for a tiebreak, which isn't delivered. A key's
+/// found-chain bit is kept from `Reserved` through `Unsettled` and `Failed`. An entry is queued
+/// only from `Undecided`, `InFlight` or `Unsettled`, and is `InFlight` when queued only where a
+/// dropped call left it so. A cancel that succeeds leaves every hold `Undecided`; one that fails or
+/// is dropped, and a dropped call, leave each hold as it is.
 ///
 /// [`CausalLockStore::cancel`]: super::CausalLockStore::cancel
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -301,6 +304,9 @@ pub struct Transaction {
     /// Whether [`cancel`] dropped keys the transaction held since [`Self::take_dropped`] last
     /// answered.
     dropped: bool,
+    /// Whether another transaction's unconfirmed reservation is its entry's outcome
+    /// ([`Self::with_final_conflicts`]).
+    final_conflicts: bool,
 }
 
 impl Transaction {
@@ -327,7 +333,17 @@ impl Transaction {
             delivered: Vec::new(),
             fingerprints: RandomState::new(),
             dropped: false,
+            final_conflicts: false,
         }
+    }
+
+    /// The transaction, with another transaction's unconfirmed reservation of a key as that key's
+    /// outcome, as a confirmed lock is: it never yields and never waits, so it delivers each
+    /// entry's outcome once. For a transaction that keeps no reservation, which has none to give up
+    /// or to wait for.
+    pub fn with_final_conflicts(mut self) -> Self {
+        self.final_conflicts = true;
+        self
     }
 
     /// Whether a cancel dropped keys the transaction held, as a yield's or a give-up's does, since
@@ -593,12 +609,13 @@ pub async fn cancel<S: Reserve + ?Sized>(
 /// Reserves `entries` for `transaction`, whose keys are in its scope of its repository, in the
 /// order given: the acquisition's file-id order, which every transaction that can overlap it
 /// shares. Calls `deliver` with each entry's index and outcome, which it takes, as the outcome is
-/// decided: the key's chain where it was reserved, and otherwise the confirmed lock that holds it
-/// or the store's failure. A confirmed, unexpired lock is the entry's outcome, a conflict the caller
-/// decides on, and the transaction doesn't yield for it. A reservation the store still sheds once
-/// its back-off ladder runs out is the entry's [`SlowDown`](crate::errors::SlowDown) failure. An
-/// entry whose reservation fails in the store isn't held, and [`cancel`] drops its key, which the
-/// store may have reserved all the same.
+/// decided: the key's chain where it was reserved, and otherwise the confirmed lock that holds it,
+/// another transaction's reservation of it where the transaction's conflicts are final
+/// ([`Transaction::with_final_conflicts`]), or the store's failure. A confirmed, unexpired lock is
+/// the entry's outcome, a conflict the caller decides on, and the transaction doesn't yield for it.
+/// A reservation the store still sheds once its back-off ladder runs out is the entry's
+/// [`SlowDown`](crate::errors::SlowDown) failure. An entry whose reservation fails in the store
+/// isn't held, and [`cancel`] drops its key, which the store may have reserved all the same.
 ///
 /// `entries` starts with the entries of the transaction's earlier calls, which it doesn't reserve
 /// again, and goes on with entries it reserves now, so a caller can reserve its entries as they
@@ -607,15 +624,15 @@ pub async fn cancel<S: Reserve + ?Sized>(
 /// transaction's own reservation of a key, in no set order. An acquisition's entries name distinct
 /// keys, as its file ids ascend strictly.
 ///
-/// Reservations run through a window of [`IN_FLIGHT`] entries from the first entry with no
-/// outcome, so the transaction reserves at most `IN_FLIGHT - 1` keys past one it yields or waits
-/// on. Each meeting with another transaction's unconfirmed reservation is settled by the
-/// oldest-wins tiebreak. A yield cancels what the transaction holds and, after a backoff, reserves
-/// every entry again from the first under the same id. Where the retry changes an entry's
-/// outcome, `deliver` is called with its new outcome, which replaces the one delivered before; an
-/// unchanged outcome isn't delivered again. The transaction awaits each call of `deliver` before
-/// it reads another reservation's answer, starts another reservation or checks its deadline, so
-/// a caller that holds a delivery back delays all three.
+/// Reservations run through a window of [`IN_FLIGHT`] entries from the first entry with no outcome,
+/// so the transaction reserves at most `IN_FLIGHT - 1` keys past one it yields or waits on. Each
+/// meeting with another transaction's unconfirmed reservation is settled by the oldest-wins
+/// tiebreak, except in a transaction whose conflicts are final. A yield cancels what the
+/// transaction holds and, after a backoff, reserves every entry again from the first under the same
+/// id. Where the retry changes an entry's outcome, `deliver` is called with its new outcome, which
+/// replaces the one delivered before; an unchanged outcome isn't delivered again. The transaction
+/// awaits each call of `deliver` before it reads another reservation's answer, starts another
+/// reservation or checks its deadline, so a caller that holds a delivery back delays all three.
 ///
 /// Each yield takes one backoff, and so does each round of waits: entries that wait at the same
 /// time retry together. Once the backoff runs out, or once the deadline from the start of the
@@ -766,14 +783,14 @@ async fn back_off(backoff: &mut Retry, ends_at: Instant) -> Option<End> {
     (Instant::now() >= ends_at).then_some(End::GaveUp(GaveUp::Deadline))
 }
 
-/// One attempt at the entries of `transaction` that have no outcome, as [`reserve_all`]
-/// describes, until each has one or the attempt stops. Records each outcome in the entry's hold
-/// once it is delivered, and each tiebreak conflict in `conflicts`: a conflict with an older
-/// transaction stops the attempt as a yield, and one with a newer transaction has the entry wait
-/// for the window's retry, which stops the attempt where the backoff has run out. Returns why it
-/// stopped, if it did. It waits for every reservation in flight before it returns. `signal`
-/// carries the transaction's deadline, and records the attempt's stop for the reservations it
-/// queues.
+/// One attempt at the entries of `transaction` that have no outcome, as [`reserve_all`] describes,
+/// until each has one or the attempt stops. Records each outcome in the entry's hold once it is
+/// delivered, and each tiebreak conflict in `conflicts`, which a transaction whose conflicts are
+/// final has none of: a conflict with an older transaction stops the attempt as a yield, and one
+/// with a newer transaction has the entry wait for the window's retry, which stops the attempt
+/// where the backoff has run out. Returns why it stopped, if it did. It waits for every reservation
+/// in flight before it returns. `signal` carries the transaction's deadline, and records the
+/// attempt's stop for the reservations it queues.
 ///
 /// Not an `async fn`, which would hold a second copy of its arguments.
 #[allow(clippy::manual_async_fn)]
@@ -802,9 +819,11 @@ where
             undecided,
             delivered,
             fingerprints,
+            final_conflicts,
             ..
         } = transaction;
         let (id, holder, owner, repository, scope) = (*id, *holder, &*owner, *repository, *scope);
+        let final_conflicts = *final_conflicts;
         let len = entries.len();
         let mut window = Window::new(*undecided, signal);
         window.pass_decided(holds);
@@ -840,6 +859,9 @@ where
             };
             let outcome = match step(id, outcome) {
                 Step::Next(outcome) => outcome,
+                Step::Met(conflict, _) if final_conflicts => {
+                    Err(ReservationFailure::Conflict(conflict))
+                }
                 Step::Met(conflict, age) => {
                     holds[index] = Hold::Undecided;
                     record_conflict(conflicts, index, conflict);

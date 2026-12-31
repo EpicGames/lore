@@ -49,6 +49,10 @@ pub enum ConfirmReply {
     DropAfterNotTaken,
     /// It fails the stream with `UNAVAILABLE` and holds nothing.
     DropWithoutHolding,
+    /// It fails the stream as one whose lock store is unavailable and holds nothing.
+    Outage,
+    /// It fails the stream with `INTERNAL` and holds nothing.
+    Fail,
     /// It fails the stream with `FAILED_PRECONDITION` and `ERROR_REASON_BRANCH_MOVED`, and holds
     /// nothing.
     BranchMoved,
@@ -672,6 +676,8 @@ impl ScriptedLockServer {
             ConfirmReply::DropAfterHolding
             | ConfirmReply::DropAfterNotTaken
             | ConfirmReply::DropWithoutHolding => Err(Status::unavailable("going away")),
+            ConfirmReply::Outage => Err(lock_store_unavailable()),
+            ConfirmReply::Fail => Err(Status::internal("the confirm fails")),
             ConfirmReply::BranchMoved => Err(branch_moved()),
         };
         let _ = responses.send(answer).await;

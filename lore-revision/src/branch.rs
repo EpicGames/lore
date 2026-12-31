@@ -2450,7 +2450,7 @@ async fn local_known_scope(
 /// # Errors
 ///
 /// The first error `probe` answers.
-async fn first_scope_in_stack<Scope, Probe, Probed>(
+pub(crate) async fn first_scope_in_stack<Scope, Probe, Probed>(
     stack: &[BranchPoint],
     default: Scope,
     mut probe: Probe,

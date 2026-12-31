@@ -595,21 +595,23 @@ typedef enum lore_lock_file_not_acquired_reason_t {
   LORE_LOCK_FILE_NOT_ACQUIRED_REASON_INDETERMINATE = 5,
   // The file's reservation lapsed before the acquisition confirmed it.
   LORE_LOCK_FILE_NOT_ACQUIRED_REASON_NOT_CONFIRMED = 6,
-  // The lock didn't move from the branch it was asked to move from.
+  // The lock didn't move, as the branch it was asked to move from no longer held it for the
+  // caller in the session the acquisition found.
   LORE_LOCK_FILE_NOT_ACQUIRED_REASON_NOT_MOVED = 7,
   // The transaction the file was part of didn't take its lock: it was cancelled for another
   // file's denial; it failed, was cancelled, or was refused at its confirm before taking the
   // lock; it was refused at the server's cap where the cap couldn't cut it; or its confirm
-  // failed and the file's lock reads back as not held.
+  // failed and the branch reads back as not holding the file's lock.
   LORE_LOCK_FILE_NOT_ACQUIRED_REASON_CANCELLED = 8,
   // The transaction the file would have been part of never opened, as the acquisition stopped
   // before it.
   LORE_LOCK_FILE_NOT_ACQUIRED_REASON_NOT_OPENED = 9,
   // The transaction's confirm failed, and the file's lock couldn't be read afterwards, or read
-  // back as a reservation the confirm hadn't yet taken, or as held by the branch where the
-  // caller's user id is empty, so whether the branch holds it is unknown; or, through the
-  // original lock service, the release of the locks the call took didn't release it, so the
-  // lock may remain held.
+  // back as a reservation the confirm hadn't yet taken, as still held by the branch it moves
+  // from where the confirm lost its connection or the server was unavailable, or as held by the
+  // branch where the caller's user id is empty, so whether the branch holds it is unknown; or,
+  // through the original lock service, the release of the locks the call took didn't release
+  // it, so the lock may remain held.
   LORE_LOCK_FILE_NOT_ACQUIRED_REASON_UNKNOWN = 10,
 } lore_lock_file_not_acquired_reason_t;
 
@@ -4279,7 +4281,8 @@ typedef struct lore_revision_tree_link_event_data_t {
 // couldn't read after a confirm that failed, or whose lock it took and its release didn't
 // release.
 typedef struct lore_lock_file_not_acquired_event_data_t {
-  // The path the call named the file by.
+  // The path the call named the file by, or, where it named none, the path the instance's
+  // revision holds the file at, or `file <file ID>` where it doesn't hold it.
   struct lore_string_t path;
   // The error code of the reason: `LORE_ERROR_CODE_LOCK_CONTENTION` for contention, a
   // reservation that lapsed and a lock that didn't move, `LORE_ERROR_CODE_LOCK_CHAIN_BEHIND`,
@@ -5937,6 +5940,12 @@ typedef struct lore_lock_file_acquire_args_t {
   // User, by name or ID, the locks are held for; empty for the caller. Needs a repository
   // `Owner` or `Admin`
   struct lore_string_t owner;
+  // Branch, by name or ID, in the same scope, whose locks for the caller move to `branch`: those
+  // on `paths`, or every one it holds in the repository where `paths` is empty; empty to move
+  // none. A path it holds no lock on is acquired, and where `paths` is empty no new lock is taken.
+  // A lock that moves stays the caller's, whoever `owner` names. Needs a server that serves causal
+  // locks
+  struct lore_string_t branch_from;
 } lore_lock_file_acquire_args_t;
 
 // Arguments for returning the lock status of the given files on a branch.
@@ -8382,6 +8391,13 @@ void lore_auth_login_interactive_async(const struct lore_global_args_t *globals,
 // `id` names an archived branch restores it in the scope `scope` names, and without one the branch
 // keeps its scope.
 //
+// Where the call carries uncommitted edits to another branch, it logs a warning naming each file
+// with an edit marked dirty or staged whose lock the branch it leaves holds for the caller, with
+// the `lore` command that moves the lock, or, where the branches are in different scopes, the one
+// that locks the file on the branch it comes to, and moves none. It reads those locks from the
+// server, only where an edit was carried, the server serves causal locks and the call is neither
+// offline, local nor a dry run, and completes with its own status where that read fails.
+//
 // This call does not take a cancel yet.
 //
 // # Events
@@ -9607,6 +9623,14 @@ void lore_branch_merge_start_async(const struct lore_global_args_t *globals,
 
 // Switch to a different branch and update the working directory.
 //
+// Where the call carries uncommitted edits to another branch, it logs a warning naming each file
+// with an edit marked dirty, or staged where the call is forced, whose lock the branch it leaves
+// holds for the caller, with the `lore` command that moves the lock, or, where the branches are in
+// different scopes, the one that locks the file on the branch it comes to, and moves none. It
+// reads those locks from the server, only where an edit was carried, the server serves causal
+// locks and the call is neither offline, local nor a dry run, and completes with its own status
+// where that read fails.
+//
 // A cancel stops the call, as `lore_cancel` describes, and the call completes with
 // `LORE_ERROR_CODE_CANCELLED`. The call stops where `lore_revision_sync` stops, while it reads the
 // remote and walks the history to choose the revision it lands on, before it creates locally a
@@ -9619,7 +9643,8 @@ void lore_branch_merge_start_async(const struct lore_global_args_t *globals,
 // chosen its revision, the call runs to its end and completes with its own status: the records of
 // the sync, then the branch's latest, the anchor, the staged changes, and each layer's branch and
 // files. That stretch grows as the one of `lore_revision_sync` does, and with the files of the
-// layers. On a virtual instance the call does not take a cancel yet.
+// layers. A cancel after it stops at most the read of the locks on the edits the call carried, and
+// the call completes with its own status. On a virtual instance the call does not take a cancel yet.
 //
 // # Events
 //
@@ -9665,7 +9690,8 @@ int32_t lore_branch_switch(const struct lore_global_args_t *globals,
 // chosen its revision, the call runs to its end and completes with its own status: the records of
 // the sync, then the branch's latest, the anchor, the staged changes, and each layer's branch and
 // files. That stretch grows as the one of `lore_revision_sync` does, and with the files of the
-// layers. On a virtual instance the call does not take a cancel yet.
+// layers. A cancel after it stops at most the read of the locks on the edits the call carried, and
+// the call completes with its own status. On a virtual instance the call does not take a cancel yet.
 //
 // # Events
 //
@@ -11681,43 +11707,60 @@ void lore_file_dependency_list_async(const struct lore_global_args_t *globals,
 // transactions. A repository's files go in one transaction, or, past the server's cap on the files
 // of one transaction, in consecutive parts of that cap, each confirmed before the next opens. By
 // default a file the server denies cancels its part, which takes no lock, and a part that leaves
-// any file not acquired stops the call; with `partial` set to `1`, each part takes the locks the
-// server grants, and every part runs. A part that fails without deciding its files stops the call
-// either way. Nothing a confirmed part took is released. A file behind a link that doesn't follow
-// the branch, and a path the instance's revision doesn't hold, are denied by the call itself:
-// without `partial`, before any request, every other file being reported as never opened. The call
-// fails with the code of the failure that stopped it, or else with the code of its first denial in
-// the order it takes files: `LORE_ERROR_CODE_LOCK_CHAIN_BEHIND`,
-// `LORE_ERROR_CODE_LOCK_CONTENTION`, also for a grant whose lock the confirm didn't take,
-// `LORE_ERROR_CODE_LOCK_INDETERMINATE`, `LORE_ERROR_CODE_FILE_NOT_FOUND` for a file not in the
-// branch, or `LORE_ERROR_CODE_INVALID_ARGUMENTS` for a file that isn't unmergeable. Each other
-// denial is logged. A lock granted under advisory chain enforcement that strict enforcement would
-// deny is logged as a warning. Where the server doesn't serve causal locks, the call uses the
-// original lock service and logs a warning that the locks it takes have no causal protection.
+// any file not acquired stops the call, unless a move with no paths found the file's lock gone
+// from `branch_from`; with `partial` set to `1`, each part takes the locks the server grants, and
+// every part runs. A part that fails without deciding its files stops the call either way. Nothing
+// a confirmed part took is released. A file behind a link that doesn't follow the branch, and a
+// path the instance's revision doesn't hold, are denied by the call itself: without `partial`,
+// before any part opens, every other file being reported as never opened. The call fails with the
+// code of the failure that stopped it, or else with the code of its first denial in the order it
+// takes files: `LORE_ERROR_CODE_LOCK_CHAIN_BEHIND`, `LORE_ERROR_CODE_LOCK_CONTENTION`, also for a
+// grant whose lock the confirm didn't take, `LORE_ERROR_CODE_LOCK_INDETERMINATE`,
+// `LORE_ERROR_CODE_FILE_NOT_FOUND` for a file not in the branch, or
+// `LORE_ERROR_CODE_INVALID_ARGUMENTS` for a file that isn't unmergeable. Each other denial is
+// logged. A lock granted under advisory chain enforcement that strict enforcement would deny is
+// logged as a warning. Where the server doesn't serve causal locks, the call uses the original
+// lock service and logs a warning that the locks it takes have no causal protection.
+//
+// With `branch_from`, each lock that branch holds for the caller on a named file moves to `branch`
+// as its part confirms, and stays with `branch_from` where the part doesn't take it: no other
+// branch can take the lock in between. A named file it holds no lock on is acquired as any other.
+// With no paths, every lock it holds for the caller in the repository moves, those in linked
+// repositories left out, and one on a file the instance's revision doesn't hold is a denial, which
+// names the file by its ID. The call then takes no new lock, whoever `owner` names: a lock that
+// leaves `branch_from` before it moves is reported as not acquired, with
+// `LORE_LOCK_FILE_NOT_ACQUIRED_REASON_NOT_MOVED`, and fails the call with
+// `LORE_ERROR_CODE_LOCK_CONTENTION`, and the others move. A lock that moved is reported as
+// acquired, and a file whose edit `branch_from` keeps, where neither the file's chain latest nor
+// `branch` holds it, is logged as a warning. The call fails with
+// `LORE_ERROR_CODE_INVALID_ARGUMENTS` where `branch_from` is `branch` or in another scope, or
+// where the server doesn't serve causal locks. A dry run that names paths checks neither the
+// scopes nor the server.
 //
 // A call that fails because the server answers that its lock store is unavailable completes with
 // `LORE_ERROR_CODE_UNAVAILABLE`.
 //
 // A cancel stops the call, as `lore_cancel` describes, and the call completes with
 // `LORE_ERROR_CODE_CANCELLED`. The call stops while it waits for the connection to the remote to
-// be established, and, through the causal lock service, while it resolves the paths, while it
-// connects to the lock service of a repository, while it waits to open a part again after the
-// remote asked it to slow down, and while it opens a part, sends its files to the server and reads
-// their results: it then ends that part without confirming it, which takes no lock, and keeps what
-// earlier parts took. Once it confirms a part, it runs until that part's outcome is known, reading
-// what the confirm took from the server's lock status where the confirm fails or its answer
-// doesn't arrive; where that part was the last, no work is left to stop, and the call completes
-// with its own status. Through the original lock service, it stops while a request waits to be
-// sent again after the remote asked it to slow down, and, after its connection dropped or the
-// server's lock store was unavailable, while it waits for another call's reconnect or between two
-// attempts to connect. Where the first attempt connects, a request with attempts left is sent
-// again without a check for the cancel. Where a request fails, the call asks the remote to release
-// the locks its other requests took, keeping those held before the call, and a lock whose
-// request's answer didn't arrive or said the lock store was unavailable, to the end of that
-// release, up to the reconnects and the retries of a throttled request the client makes. Where
-// that release fails in part or whole, the call still fails with the failure that stopped it,
-// `LORE_ERROR_CODE_CANCELLED` after a cancel, and reports each lock that release didn't release
-// not acquired, as unknown, since it may remain held. The call changes nothing on the instance.
+// be established, and, through the causal lock service, while it resolves the paths, while it asks
+// for the scopes of the branches of a move, while it connects to the lock service of a repository,
+// while it waits to open a part again after the remote asked it to slow down, and while it opens a
+// part, sends its files to the server and reads their results: it then ends that part without
+// confirming it, which takes no lock, and keeps what earlier parts took. Once it confirms a part,
+// it runs until that part's outcome is known, reading what the confirm took from the server's lock
+// status where the confirm fails or its answer doesn't arrive; where that part was the last, no
+// work is left to stop, and the call completes with its own status. Through the original lock
+// service, it stops while a request waits to be sent again after the remote asked it to slow down,
+// and, after its connection dropped or the server's lock store was unavailable, while it waits for
+// another call's reconnect or between two attempts to connect. Where the first attempt connects, a
+// request with attempts left is sent again without a check for the cancel. Where a request fails,
+// the call asks the remote to release the locks its other requests took, keeping those held before
+// the call, and a lock whose request's answer didn't arrive or said the lock store was
+// unavailable, to the end of that release, up to the reconnects and the retries of a throttled
+// request the client makes. Where that release fails in part or whole, the call still fails with
+// the failure that stopped it, `LORE_ERROR_CODE_CANCELLED` after a cancel, and reports each lock
+// that release didn't release not acquired, as unknown, since it may remain held. The call changes
+// nothing on the instance.
 //
 // # Events
 //
@@ -11758,24 +11801,25 @@ int32_t lore_lock_file_acquire(const struct lore_global_args_t *globals,
 //
 // A cancel stops the call, as `lore_cancel` describes, and the call completes with
 // `LORE_ERROR_CODE_CANCELLED`. The call stops while it waits for the connection to the remote to
-// be established, and, through the causal lock service, while it resolves the paths, while it
-// connects to the lock service of a repository, while it waits to open a part again after the
-// remote asked it to slow down, and while it opens a part, sends its files to the server and reads
-// their results: it then ends that part without confirming it, which takes no lock, and keeps what
-// earlier parts took. Once it confirms a part, it runs until that part's outcome is known, reading
-// what the confirm took from the server's lock status where the confirm fails or its answer
-// doesn't arrive; where that part was the last, no work is left to stop, and the call completes
-// with its own status. Through the original lock service, it stops while a request waits to be
-// sent again after the remote asked it to slow down, and, after its connection dropped or the
-// server's lock store was unavailable, while it waits for another call's reconnect or between two
-// attempts to connect. Where the first attempt connects, a request with attempts left is sent
-// again without a check for the cancel. Where a request fails, the call asks the remote to release
-// the locks its other requests took, keeping those held before the call, and a lock whose
-// request's answer didn't arrive or said the lock store was unavailable, to the end of that
-// release, up to the reconnects and the retries of a throttled request the client makes. Where
-// that release fails in part or whole, the call still fails with the failure that stopped it,
-// `LORE_ERROR_CODE_CANCELLED` after a cancel, and reports each lock that release didn't release
-// not acquired, as unknown, since it may remain held. The call changes nothing on the instance.
+// be established, and, through the causal lock service, while it resolves the paths, while it asks
+// for the scopes of the branches of a move, while it connects to the lock service of a repository,
+// while it waits to open a part again after the remote asked it to slow down, and while it opens a
+// part, sends its files to the server and reads their results: it then ends that part without
+// confirming it, which takes no lock, and keeps what earlier parts took. Once it confirms a part,
+// it runs until that part's outcome is known, reading what the confirm took from the server's lock
+// status where the confirm fails or its answer doesn't arrive; where that part was the last, no
+// work is left to stop, and the call completes with its own status. Through the original lock
+// service, it stops while a request waits to be sent again after the remote asked it to slow down,
+// and, after its connection dropped or the server's lock store was unavailable, while it waits for
+// another call's reconnect or between two attempts to connect. Where the first attempt connects, a
+// request with attempts left is sent again without a check for the cancel. Where a request fails,
+// the call asks the remote to release the locks its other requests took, keeping those held before
+// the call, and a lock whose request's answer didn't arrive or said the lock store was
+// unavailable, to the end of that release, up to the reconnects and the retries of a throttled
+// request the client makes. Where that release fails in part or whole, the call still fails with
+// the failure that stopped it, `LORE_ERROR_CODE_CANCELLED` after a cancel, and reports each lock
+// that release didn't release not acquired, as unknown, since it may remain held. The call changes
+// nothing on the instance.
 //
 // # Events
 //

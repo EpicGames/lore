@@ -38,6 +38,12 @@ pub struct LoreLockFileAcquireArgs {
     /// User, by name or ID, the locks are held for; empty for the caller. Needs a repository
     /// `Owner` or `Admin`
     pub owner: LoreString,
+    /// Branch, by name or ID, in the same scope, whose locks for the caller move to `branch`: those
+    /// on `paths`, or every one it holds in the repository where `paths` is empty; empty to move
+    /// none. A path it holds no lock on is acquired, and where `paths` is empty no new lock is taken.
+    /// A lock that moves stays the caller's, whoever `owner` names. Needs a server that serves causal
+    /// locks
+    pub branch_from: LoreString,
 }
 
 /// Acquires file locks on the specified paths for a given branch.
@@ -86,6 +92,7 @@ fn file_acquire_local(
                 owner: args.owner.to_string(),
                 partial: args.partial != 0,
                 override_indeterminate: args.override_indeterminate != 0,
+                branch_from: args.branch_from.to_string(),
             };
 
             lore_revision::lock::file::acquire::acquire_stacked_in_debug(repository, options)

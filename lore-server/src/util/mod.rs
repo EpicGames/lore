@@ -6,6 +6,7 @@ pub mod local_store_monitor;
 pub mod shared_read;
 
 use lore_revision::interface::LoreGlobalArgs;
+use lore_revision::lock::UNAUTHENTICATED_USER;
 
 use crate::auth::jwt::AuthorizationToken;
 
@@ -44,7 +45,7 @@ pub fn get_user_id_from_token_ref(maybe_token: Option<&AuthorizationToken>) -> S
     if let Some(token) = maybe_token {
         token.identity().to_string()
     } else {
-        "<unknown>".to_string()
+        UNAUTHENTICATED_USER.to_string()
     }
 }
 

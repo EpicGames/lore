@@ -262,21 +262,32 @@ async fn remote_scope(
     branch: BranchId,
 ) -> Result<ScopeId, branch::BranchError> {
     let hash = remote_metadata_hash(repository.clone(), branch).await?;
-    if hash.is_zero() {
-        return Err(BranchNotFound {
+    scope_at(&repository, hash).await?.ok_or_else(|| {
+        BranchNotFound {
             branch: branch.to_string(),
         }
-        .into());
+        .into()
+    })
+}
+
+/// The scope the branch metadata at `hash` records, the default scope where it records none, and
+/// `None` for a zero hash, a branch with no metadata.
+pub(super) async fn scope_at(
+    repository: &Arc<RepositoryContext>,
+    hash: Hash,
+) -> Result<Option<ScopeId>, branch::BranchError> {
+    if hash.is_zero() {
+        return Ok(None);
     }
     let metadata = branch::load_metadata(repository.clone(), hash).await?;
-    branch::scope(&metadata, repository.id)
+    branch::scope(&metadata, repository.id).map(Some)
 }
 
 /// Puts `entries` in ascending order of file id compared as bytes, the order an acquisition sends
 /// its entries in, each file once: a file named twice, through two mounts or by two spellings,
 /// keeps its first path.
 #[lore_macro::test_pub]
-fn in_file_order(entries: &mut Vec<LockEntry>) {
+pub(super) fn in_file_order(entries: &mut Vec<LockEntry>) {
     entries.sort_by_key(|entry| <[u8; 16]>::from(entry.file_id));
     entries.dedup_by_key(|entry| entry.file_id);
 }

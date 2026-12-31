@@ -78,7 +78,8 @@ fn failure(reply: Reply) -> Option<Status> {
 /// that fails replies with a stream that carries the status, as Lore Server does. A branch create
 /// answers with the branch. It records each branch create and branch listing request and the
 /// revision number of each revision listing by number, and counts the branch gets and revision
-/// listings. It answers every other request `UNIMPLEMENTED`.
+/// listings. It answers a read of a branch's metadata `NOT_FOUND`, and every other request
+/// `UNIMPLEMENTED`.
 pub struct ScriptedRevisionServer {
     branch: model::Branch,
     gets: Script,
@@ -270,7 +271,7 @@ impl RevisionService for ScriptedRevisionServer {
         &self,
         _: Request<proto::BranchMetadataGetRequest>,
     ) -> Result<Response<proto::BranchMetadataGetResponse>, Status> {
-        Err(Status::unimplemented("not served"))
+        Err(Status::not_found("no such branch"))
     }
 
     async fn branch_metadata_set(

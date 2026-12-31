@@ -55,6 +55,7 @@ async fn acquire_named(
             owner: String::new(),
             partial: false,
             override_indeterminate: false,
+            branch_from: String::new(),
         },
     )
     .await

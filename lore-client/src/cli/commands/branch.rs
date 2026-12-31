@@ -487,9 +487,22 @@ pub enum BranchCommands {
     Info(BranchInfoArgs),
 
     /// Create a new branch
+    ///
+    /// Uncommitted edits come along to the new branch, and locks stay with the branch that holds
+    /// them. Where the server serves causal locks, the command names each file with an edit marked
+    /// dirty or staged whose lock the branch you leave holds for you, with the command that moves
+    /// it, or, where the branch you come to is in another scope, the command that locks the file
+    /// there. It doesn't ask the server with --local, --offline or --dry-run
     Create(BranchCreateArgs),
 
     /// Switch to a different branch
+    ///
+    /// Uncommitted edits come along, unless --reset discards them, and locks stay with the branch
+    /// that holds them. Where the server serves causal locks, the command names each file with an
+    /// edit marked dirty, or staged under --force, whose lock the branch you leave holds for you,
+    /// with the command that moves it, or, where the branch you come to is in another scope, the
+    /// command that locks the file there. It doesn't ask the server with --local, --offline or
+    /// --dry-run
     Switch(BranchSwitchArgs),
 
     /// Push commits to remote

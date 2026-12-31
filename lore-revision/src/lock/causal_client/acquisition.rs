@@ -8,6 +8,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 use lore_base::cancellation::no_cancel;
 use lore_base::cancellation::unless_cancelled;
+use lore_error_set::prelude::*;
 use lore_proto::lore::lock::v1;
 use lore_proto::lore::lock::v1::acquire_request;
 use lore_proto::lore::lock::v1::acquire_response;
@@ -20,11 +21,14 @@ use lore_transport::grpc::causal_lock_client::AcquireStream;
 use lore_transport::grpc::grpc_retry;
 
 use super::FileIds;
+use super::OwnLocks;
 use super::entry_of;
+use super::moves::check_source_scope;
 use super::route::LockEntry;
 use super::route::OwningRepository;
 use super::status_requests;
 use crate::lock::file::acquire::LoreLockFileNotAcquiredReason;
+use crate::lore::BranchId;
 use crate::lore::RepositoryId;
 use crate::lore_debug;
 
@@ -37,23 +41,70 @@ pub struct AcquirePolicy {
     pub partial: bool,
     /// Ask for entries the caught-up check finds indeterminate to be granted.
     pub override_indeterminate: bool,
-    /// The id of the user the locks are held for, empty for the caller.
+    /// The id of the user the locks are held for, empty for the caller. A lock that moves keeps the
+    /// caller, whoever this names.
     pub owner: String,
-    /// The id the server records the caller as, where `owner` is empty: a lock the branch holds
-    /// for another user after a confirm that failed or got no answer isn't the acquisition's. None
-    /// on a connection whose server records every caller as one user ([`super::caller_user`]).
-    pub caller: Option<String>,
+    /// The branch the locks are acquired for in the command's repository, and in each linked
+    /// repository whose links all follow it: named as the command named it, and by an empty name
+    /// where it is the branch the instance is on.
+    pub branch: NamedBranch,
+    /// The branch of the command's repository whose locks for the caller move to `branch`, where
+    /// the command names one.
+    pub from: Option<NamedBranch>,
+    /// Take no new lock (`Open.moves_only`): each entry is a lock `from` held when the client listed
+    /// them, and one that ended since is reported as not moved.
+    pub moves_only: bool,
+    /// The command's repository, whose branch `from` is.
+    pub repository: RepositoryId,
+    /// Which locks are the caller's own: a denial names the command that moves one, and a lock the
+    /// branch holds for another user after a confirm that failed or got no answer isn't the
+    /// acquisition's.
+    pub own: OwnLocks,
+}
+
+/// A branch, with the name a message gives it.
+#[derive(Clone, Debug, Default)]
+pub struct NamedBranch {
+    pub id: BranchId,
+    pub name: String,
 }
 
 impl AcquirePolicy {
-    /// The user each lock the acquisition takes is held for: `owner`, or else `caller`. None where
-    /// any user's lock is the acquisition's, as on a server that records every caller as one user.
+    /// The user each lock the acquisition reserves is held for: `owner`, or else the caller. None
+    /// where any user's lock is the acquisition's, as on a server that records every caller as one
+    /// user.
     fn holder(&self) -> Option<&str> {
         if self.owner.is_empty() {
-            self.caller.as_deref()
+            self.own.recorded()
         } else {
             Some(&self.owner)
         }
+    }
+
+    /// The branch of the repository of `route` whose locks move there: `from`, whose ID the branch
+    /// of a linked repository made with it shares, where the links on the way follow the command's
+    /// branch. A link to a branch of its own keeps it whatever branch its parent is on, so no lock
+    /// behind it changes branch, and it has none.
+    pub fn source(&self, route: &OwningRepository) -> Option<&NamedBranch> {
+        self.from
+            .as_ref()
+            .filter(|_| route.branch == self.branch.id)
+    }
+
+    /// Whether the lock `denied`, a denial in `route` for contention, names is one the caller can
+    /// move to the acquiring branch: held for the caller on another branch than the one the
+    /// acquisition already moves locks from. The original lock service's locks, which don't move,
+    /// deny an acquisition in the same words, so asking to move one answers contention again.
+    pub fn can_move(&self, route: &OwningRepository, denied: &v1::EntryResult) -> bool {
+        let holder = denied.holder.as_ref();
+        !holder.is_empty()
+            && route.branch == self.branch.id
+            && holder != route.branch.data()
+            && self
+                .from
+                .as_ref()
+                .is_none_or(|from| holder != from.id.data())
+            && self.own.holds(&denied.holder_owner)
     }
 }
 
@@ -76,9 +127,11 @@ pub struct RepositoryOutcome {
     /// What became of each entry's lock, in the route's order.
     pub states: Vec<FileState>,
     /// The last result the server sent for each entry it denied, or granted with a denial strict
-    /// policy would have given or an off-protocol edit, by the entry's position in the route, in
-    /// that order.
+    /// policy would have given, an off-protocol edit or an edit its move leaves unconcluded, by the
+    /// entry's position in the route, in that order.
     pub noted: Vec<(usize, v1::EntryResult)>,
+    /// How many of the locks acquired moved from another branch.
+    pub moved: usize,
 }
 
 /// What an acquisition did: in each repository of its routes, in their order, and the failure
@@ -109,11 +162,12 @@ pub fn outcome_reason(outcome: i32) -> LoreLockFileNotAcquiredReason {
 }
 
 /// Whether a report needs the whole of `result`: a denial, or a grant carrying a denial strict
-/// policy would have given or an off-protocol edit.
+/// policy would have given, an off-protocol edit or an edit its move leaves unconcluded.
 fn needs_note(result: &v1::EntryResult) -> bool {
     !granted(result)
         || result.strict_outcome != v1::Outcome::Granted as i32
         || result.off_protocol.is_some()
+        || result.source_unconcluded
 }
 
 /// What the server decided for one entry of a part.
@@ -123,6 +177,8 @@ enum Decided {
     Undecided,
     /// Granted with a lock the transaction reserved, which its confirm takes.
     Reserved,
+    /// Granted with a lock another branch holds, which the transaction's confirm moves.
+    Moved,
     /// Granted as a lock the branch already held.
     AlreadyHeld,
     /// The result at this position of [`Decisions::noted`], one [`needs_note`] keeps whole.
@@ -146,7 +202,7 @@ impl Acquisition {
                 .iter()
                 .map(|route| RepositoryOutcome {
                     states: vec![FileState::NotOpened; route.entries.len()],
-                    noted: Vec::new(),
+                    ..Default::default()
                 })
                 .collect(),
             failure: None,
@@ -197,6 +253,8 @@ impl Decisions {
             }
         } else if result.already_held {
             Decided::AlreadyHeld
+        } else if result.moved {
+            Decided::Moved
         } else {
             Decided::Reserved
         };
@@ -214,7 +272,7 @@ impl Decisions {
     fn granted(&self, at: usize) -> bool {
         match self.entries[at] {
             Decided::Undecided => false,
-            Decided::Reserved | Decided::AlreadyHeld => true,
+            Decided::Reserved | Decided::Moved | Decided::AlreadyHeld => true,
             Decided::Noted(_) => self.result(at).is_some_and(granted),
         }
     }
@@ -230,8 +288,20 @@ impl Decisions {
         }
     }
 
-    /// Whether the entry at `at` is granted with a lock the transaction reserved.
-    fn reserved(&self, at: usize) -> bool {
+    /// Whether the entry at `at` is granted with a lock the transaction moves from another branch.
+    fn moved(&self, at: usize) -> bool {
+        match self.entries[at] {
+            Decided::Moved => true,
+            Decided::Noted(_) => self
+                .result(at)
+                .is_some_and(|result| granted(result) && result.moved),
+            _ => false,
+        }
+    }
+
+    /// Whether the entry at `at` is granted with a lock the transaction's confirm takes: one it
+    /// reserved or moves.
+    fn taking(&self, at: usize) -> bool {
         self.granted(at) && !self.already_held(at)
     }
 
@@ -240,9 +310,9 @@ impl Decisions {
         (0..self.entries.len()).all(|at| self.granted(at))
     }
 
-    /// Whether any entry is granted with a lock the transaction reserved.
-    fn any_reserved(&self) -> bool {
-        (0..self.entries.len()).any(|at| self.reserved(at))
+    /// Whether any entry is granted with a lock the transaction's confirm takes.
+    fn any_taking(&self) -> bool {
+        (0..self.entries.len()).any(|at| self.taking(at))
     }
 
     /// The whole results kept, each with its entry's position in the route, `start` being the
@@ -266,7 +336,8 @@ impl Decisions {
 
 /// How one part of a route ended.
 enum PartEnd {
-    /// Every file of the part is decided. `complete` where the part acquired or already held each.
+    /// Every file of the part is decided. `complete` where the part acquired or already held each,
+    /// or, under [`AcquirePolicy::moves_only`], where a lock it didn't take had ended.
     Settled { complete: bool },
     /// The server refused the part at its cap on the entries of one stream, which it names, before
     /// deciding anything.
@@ -294,11 +365,14 @@ enum Confirmation {
 /// order, in parts: first all of them in one transaction, declaring their count. A server whose cap
 /// on the entries of one transaction is lower refuses at the open, naming its cap, and the entries
 /// left are cut into consecutive parts of that size, each its own transaction, taken one at a time,
-/// each confirmed before the next opens. A refusal that names a cap of zero, or one not below the
-/// size of the part it refused, fails the part.
+/// each confirmed before the next opens. Each transaction moves the locks the branch
+/// [`AcquirePolicy::from`] names holds for the caller, in each repository where it has any to move.
+/// A refusal that names a cap of zero, or one not below the size of the part it refused, fails the
+/// part.
 ///
 /// Under the default policy, a part with a denied entry is closed without confirming, which
-/// cancels its reservations, and a part that leaves any file not acquired stops the acquisition.
+/// cancels its reservations, and a part that leaves any file not acquired stops the acquisition,
+/// except that under [`AcquirePolicy::moves_only`] a lock that ended before it moved stops nothing.
 /// Under `partial`, each part confirms its grants and every part runs. A part that fails without
 /// deciding its files stops the acquisition, whatever the policy: the stream fails, a throttle
 /// outlasts the client's retries, or the server refuses the confirm at a branch that moved. Nothing
@@ -400,7 +474,7 @@ async fn acquire_part(
             return PartEnd::Failed(failure);
         }
     };
-    if (!policy.partial && !decisions.all_granted()) || !decisions.any_reserved() {
+    if (!policy.partial && !decisions.all_granted()) || !decisions.any_taking() {
         stream.requests.close();
         record_settled(outcome, range.start, &decisions, |_| Some(false));
         let complete = decisions.all_granted();
@@ -418,9 +492,10 @@ async fn acquire_part(
     let end = match confirmation {
         Confirmation::Confirmed => {
             record_settled(outcome, range.start, &decisions, |_| Some(true));
-            let lost = outcome.states[range.clone()].iter().any(|state| {
-                matches!(state, FileState::NotAcquired(reason) if reason.is_reservation_lost())
-            });
+            let lost = !policy.moves_only
+                && outcome.states[range.clone()].iter().any(|state| {
+                    matches!(state, FileState::NotAcquired(reason) if reason.is_reservation_lost())
+                });
             PartEnd::Settled {
                 complete: decisions.all_granted() && !lost,
             }
@@ -435,13 +510,17 @@ async fn acquire_part(
                  reading back the locks it took",
                 route.repository.id
             );
+            let unsettled = policy
+                .source(route)
+                .filter(|_| err.is_disconnected() || err.is_unavailable())
+                .map(|from| from.id);
             record_read_back(
                 lock,
                 route,
                 range.start,
-                &ids,
                 &decisions,
-                policy.holder(),
+                policy,
+                unsettled,
                 outcome,
             )
             .await;
@@ -452,21 +531,21 @@ async fn acquire_part(
     end
 }
 
-/// Records the entries of a part of `route` from position `start`, whose file ids are `ids`, after
-/// a confirm whose outcome is unknown, as [`record_settled`] does with the locks a `Status` read
-/// finds the branch holding for `holder` ([`held_after_confirm`]): each reserved entry whose lock
-/// can't be read is unknown.
+/// Records the entries of a part of `route` from position `start` after a confirm under `policy`
+/// whose outcome is unknown, as [`record_settled`] does with the locks a `Status` read finds the
+/// branch holding ([`held_after_confirm`]): each entry whose lock the confirm takes and that can't
+/// be read is unknown, as is one that `unsettled` still holds.
 async fn record_read_back(
     lock: &dyn Lock,
     route: &OwningRepository,
     start: usize,
-    ids: &FileIds,
     decisions: &Decisions,
-    holder: Option<&str>,
+    policy: &AcquirePolicy,
+    unsettled: Option<BranchId>,
     outcome: &mut RepositoryOutcome,
 ) {
     let entries = &route.entries[start..start + decisions.entries.len()];
-    match held_after_confirm(lock, route, entries, ids, decisions, holder).await {
+    match held_after_confirm(lock, route, entries, decisions, policy, unsettled).await {
         Ok(held) => record_settled(outcome, start, decisions, |at| held[at]),
         Err(err) => {
             lore_debug!(
@@ -480,10 +559,10 @@ async fn record_read_back(
 
 /// Records the entries of a part from position `start`, as `decisions` decided them: a denied
 /// entry with its denial, an entry the branch already held as already held, an undecided entry as
-/// cancelled with its part, and an entry the transaction reserved as `held` says of its position:
-/// acquired where the branch holds its lock, cancelled with its part where it doesn't, and unknown
-/// where that couldn't be read. A reserved entry the confirm's `NotTaken` batches marked as not
-/// taken ([`mark_not_taken`]) keeps that mark, whatever `held` says.
+/// cancelled with its part, and an entry whose lock the confirm takes as `held` says of its
+/// position: acquired where the branch holds its lock, cancelled with its part where it doesn't,
+/// and unknown where that couldn't be told. Such an entry the confirm's `NotTaken` batches marked
+/// as not taken ([`mark_not_taken`]) keeps that mark, whatever `held` says.
 fn record_settled(
     outcome: &mut RepositoryOutcome,
     start: usize,
@@ -533,15 +612,24 @@ fn mark_not_taken(
 }
 
 /// Keeps, in `outcome`, the results of a part from position `start` that a report needs, those
-/// `decisions` keeps whole.
+/// `decisions` keeps whole, and counts the locks the part moved, once its states are recorded.
 fn note(outcome: &mut RepositoryOutcome, start: usize, decisions: Decisions) {
+    outcome.moved += outcome.states[start..start + decisions.entries.len()]
+        .iter()
+        .enumerate()
+        .filter(|(at, state)| **state == FileState::Acquired && decisions.moved(*at))
+        .count();
     outcome.noted.extend(decisions.into_noted(start));
 }
 
 /// Opens and decides a transaction for `entries` as [`open_and_decide`] does, opening it again,
-/// each time deciding afresh, while the server throttles it and the client's retries last. A
-/// cancel while it opens or waits fails it as cancelled. On a failure, `decisions` holds what the
-/// last attempt decided.
+/// each time deciding afresh, while the server throttles it and the client's retries last, and
+/// once with no branch to move locks from where the repository lacks the one `policy` names there,
+/// as a linked repository made or linked after that branch does: a branch it lacks holds no lock
+/// to move. It opens so only where [`go_on_without`], boxed, a cold path, says it can: not where the
+/// branches of the command's repository are in different scopes, which the server would have
+/// refused, and never under [`AcquirePolicy::moves_only`]. A cancel while it opens or waits fails it
+/// as cancelled. On a failure, `decisions` holds what the last attempt decided.
 ///
 /// Not an `async fn`, which would hold a second copy of its arguments.
 #[allow(clippy::manual_async_fn)]
@@ -555,10 +643,22 @@ fn open_retrying<'a>(
 ) -> impl Future<Output = Result<AcquireStream, AcquireFailure>> + 'a {
     async move {
         let mut retry = grpc_retry();
+        let mut source = policy.source(route).map(|from| from.id);
+        let mut lacking_source = None;
         loop {
-            let opened = open_and_decide(lock, route, entries, ids, policy, decisions);
+            if let Some(check) = lacking_source.take() {
+                check.await?;
+            }
+            let opened = open_and_decide(lock, route, entries, ids, policy, source, decisions);
             let err = match unless_cancelled(opened).await {
                 Ok(Ok(stream)) => return Ok(stream),
+                Ok(Err(AcquireFailure::Failed(err))) if source.is_some() && err.is_not_found() => {
+                    lacking_source = source
+                        .take()
+                        .map(|from| Box::pin(go_on_without(from, route, policy, err)));
+                    decisions.clear();
+                    continue;
+                }
                 Ok(Err(AcquireFailure::Failed(err))) if err.is_slow_down() => err,
                 Ok(Err(failure)) => return Err(failure),
                 Err(cancelled) => return Err(CausalLockError::from(cancelled).into()),
@@ -572,14 +672,40 @@ fn open_retrying<'a>(
     }
 }
 
+/// Whether a part of `route`, whose `Open` the server refused with `refused` for a branch the
+/// repository lacks, can open again without `from`, the branch it named to move locks from. It fails
+/// where the two branches of the command's repository are in different scopes
+/// ([`check_source_scope`]), and otherwise with `refused` under [`AcquirePolicy::moves_only`], where
+/// an acquisition without `from` would take new locks.
+async fn go_on_without(
+    from: BranchId,
+    route: &OwningRepository,
+    policy: &AcquirePolicy,
+    refused: CausalLockError,
+) -> Result<(), CausalLockError> {
+    if route.repository.id == policy.repository {
+        check_source_scope(&route.repository, route.branch, from)
+            .await
+            .forward_any::<CausalLockError>(
+                "comparing the scope of the branch to move locks from",
+            )?;
+    }
+    if policy.moves_only {
+        return Err(refused);
+    }
+    Ok(())
+}
+
 /// Opens a transaction for `entries` of `route`, whose file ids are `ids`, on `lock`, declaring
-/// their count, and records the result of each in `decisions`.
+/// their count, under `policy`, moving the locks `source` holds, and records the result of each in
+/// `decisions`.
 async fn open_and_decide(
     lock: &dyn Lock,
     route: &OwningRepository,
     entries: &[LockEntry],
     ids: &FileIds,
     policy: &AcquirePolicy,
+    source: Option<BranchId>,
     decisions: &mut Decisions,
 ) -> Result<AcquireStream, AcquireFailure> {
     let mut stream = lock
@@ -588,8 +714,9 @@ async fn open_and_decide(
             revision: Bytes::copy_from_slice(route.revision.as_ref()),
             override_indeterminate: policy.override_indeterminate,
             owner: policy.owner.clone(),
-            branch_from: Bytes::new(),
+            branch_from: source.map_or_default(Bytes::from),
             entry_count: u32::try_from(entries.len()).unwrap_or(0),
+            moves_only: policy.moves_only,
         })
         .await?;
     decide(&mut stream, entries, ids, decisions).await?;
@@ -770,8 +897,8 @@ async fn confirm(
     }
 }
 
-/// How a confirm that failed with `failure` ended: refused where the branch moved on a file the
-/// transaction reserved, which takes nothing, and unknown otherwise.
+/// How a confirm that failed with `failure` ended: refused where the branch moved on a file whose
+/// lock the transaction takes, which takes nothing, and unknown otherwise.
 fn confirm_failed(failure: AcquireFailure) -> Confirmation {
     let err = failure.into_error();
     if err.is_branch_advanced() {
@@ -781,22 +908,26 @@ fn confirm_failed(failure: AcquireFailure) -> Confirmation {
     }
 }
 
-/// Whether the branch of `route` holds the lock of each of `entries`, whose file ids are `ids`,
-/// for `holder` where given, after a confirm that failed or got no answer, as one `Status` stream
-/// over the files `decisions` reserved reports it ([`held_for`]).
+/// Whether the branch of `route` holds the lock of each of `entries` after a confirm that failed or
+/// got no answer, as one `Status` stream over the files whose locks `decisions` says the confirm
+/// takes reports it: a lock the confirm reserved as [`held_for`] says of the user `policy` holds
+/// locks for, and one it moves as [`moved_to`] says of the caller, whom a move keeps. `unsettled` is
+/// the branch the locks move from where the confirm isn't known to have ended, as where the
+/// connection was lost or the server's lock store was unavailable.
 async fn held_after_confirm(
     lock: &dyn Lock,
     route: &OwningRepository,
     entries: &[LockEntry],
-    ids: &FileIds,
     decisions: &Decisions,
-    holder: Option<&str>,
+    policy: &AcquirePolicy,
+    unsettled: Option<BranchId>,
 ) -> Result<Vec<Option<bool>>, CausalLockError> {
     let files = status_requests(
         route.scope,
-        ids.iter()
+        FileIds::of(entries.iter())
+            .iter()
             .enumerate()
-            .filter(|(at, _)| decisions.reserved(*at))
+            .filter(|(at, _)| decisions.taking(*at))
             .map(|(_, file_id)| file_id),
     );
     let statuses = lock.causal_status(&files).await?;
@@ -804,10 +935,30 @@ async fn held_after_confirm(
     let mut held = vec![Some(false); entries.len()];
     for status in statuses {
         if let Some(at) = entry_of(entries, &status.file_id) {
-            held[at] = held_for(&status, &branch, holder);
+            held[at] = if decisions.moved(at) {
+                moved_to(&status, &branch, unsettled, policy.own.recorded())
+            } else {
+                held_for(&status, &branch, policy.holder())
+            };
         }
     }
     Ok(held)
+}
+
+/// Whether `status` says the lock a confirm moves came to `branch`, for `caller` where given: as
+/// [`held_for`] says, except that it is unknown (`None`) where `unsettled`, the branch the lock
+/// moves from where the confirm isn't known to have ended, still holds it: the server carries on
+/// with a confirm whose client left, and a write an unavailable lock store didn't answer may land.
+fn moved_to(
+    status: &v1::StatusResponse,
+    branch: &[u8; 16],
+    unsettled: Option<BranchId>,
+    caller: Option<&str>,
+) -> Option<bool> {
+    if unsettled.is_some_and(|from| status.holder.as_ref() == from.data()) {
+        return None;
+    }
+    held_for(status, branch, caller)
 }
 
 /// Whether `status` says `branch` holds its file's lock for `holder`, where given: held where the

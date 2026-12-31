@@ -991,11 +991,13 @@ mod causal_lock_store_tests {
         Ok(())
     }
 
-    /// One acquisition through the causal lock service's `Acquire` stream, over a store on its
-    /// own table: every entry is granted, and the confirm leaves each file locked, confirmed, by
-    /// the branch under the stream's transaction.
+    /// Three acquisitions through the causal lock service's `Acquire` stream, over a store on its own
+    /// table: the first locks every file for its branch, the second moves each lock to another
+    /// branch, and the third, which takes no new lock, moves them back once one of them ended. In each
+    /// every entry is granted, and the confirm leaves each file locked, confirmed, by the stream's
+    /// branch under the stream's transaction, but the one whose lock ended, which it names not moved.
     #[tokio::test(flavor = "multi_thread")]
-    async fn an_acquisition_through_the_service_confirms_its_locks_on_the_table()
+    async fn acquisitions_through_the_service_confirm_and_move_locks_on_the_table()
     -> Result<(), Box<dyn Error>> {
         use futures::StreamExt;
         use lore_proto::lore::lock::v1 as lock_v1;
@@ -1046,19 +1048,22 @@ mod causal_lock_store_tests {
                 let metadata = metadata.serialize(context.clone()).await?;
                 lore_revision::repository::metadata_store_hash(context.clone(), metadata).await?;
                 let holder = Context::from(uuid::Uuid::now_v7());
-                branch::create(
-                    context.clone(),
-                    &lore_server::grpc::get_write_token(),
-                    holder,
-                    "main",
-                    branch::default_category(),
-                    "creator",
-                    1,
-                    vec![],
-                    false,
-                    false,
-                )
-                .await?;
+                let mover = Context::from(uuid::Uuid::now_v7());
+                for (branch, name) in [(holder, "main"), (mover, "feature")] {
+                    branch::create(
+                        context.clone(),
+                        &lore_server::grpc::get_write_token(),
+                        branch,
+                        name,
+                        branch::default_category(),
+                        "creator",
+                        1,
+                        vec![],
+                        false,
+                        false,
+                    )
+                    .await?;
+                }
                 let writer = in_memory::repository_in(immutable.clone(), mutable.clone(), repository);
                 let state = State::new();
                 let mut nodes = Vec::new();
@@ -1069,6 +1074,14 @@ mod causal_lock_store_tests {
                     nodes.push((file.address.context, node));
                 }
                 let revision = in_memory::commit(&writer, &state, Hash::default(), holder).await;
+                branch::store_latest(
+                    context.clone(),
+                    mover,
+                    Hash::default(),
+                    revision,
+                    branch::BranchLatestStatus::Convergent,
+                )
+                .await?;
                 let scope = scope::default_scope_id(repository);
                 nodes.sort_by_key(|(file, _)| *file);
 
@@ -1089,55 +1102,75 @@ mod causal_lock_store_tests {
                     std::num::NonZeroUsize::new(4).expect("nonzero"),
                     AcquireLimits::default(),
                 );
-                let send = |msg| Ok(lock_v1::AcquireRequest { msg: Some(msg) });
-                let mut requests = vec![send(Msg::Open(lock_v1::Open {
-                    branch: bytes::Bytes::copy_from_slice(holder.data()),
-                    revision: bytes::Bytes::copy_from_slice(revision.data()),
-                    ..Default::default()
-                }))];
-                requests.extend(nodes.iter().map(|(file, node)| {
-                    send(Msg::Entry(lock_v1::Entry {
-                        file_id: bytes::Bytes::copy_from_slice(file.data()),
-                        node_id: *node,
-                    }))
-                }));
-                requests.push(send(Msg::Confirm(lock_v1::Confirm {})));
-                let mut request = tonic::Request::new(futures::stream::iter(requests));
-                request.metadata_mut().insert_bin(
-                    lore_transport::grpc::REPOSITORY_ID_KEY,
-                    tonic::metadata::BinaryMetadataValue::from_bytes(repository.data()),
-                );
-                let mut responses = service.acquire_from(request).await?.into_inner();
-                let mut transaction = Vec::new();
-                let mut granted = 0;
-                let mut not_taken = Vec::new();
-                let confirmed = loop {
-                    match responses.next().await.expect("the stream answers")?.msg {
-                        Some(Answer::Opened(opened)) => transaction = opened.transaction_id.to_vec(),
-                        Some(Answer::Result(result)) => {
-                            assert!(not_taken.is_empty(), "no result follows a NotTaken batch");
-                            assert_eq!(result.outcome(), lock_v1::Outcome::Granted);
-                            granted += 1;
+                for (branch, from, ended) in [
+                    (holder, None, 0),
+                    (mover, Some(holder), 0),
+                    (holder, Some(mover), 1),
+                ] {
+                    let file_key = |file| FileKey {
+                        key: entry_key(repository, scope, file),
+                        file,
+                    };
+                    let ending: Vec<_> = from
+                        .iter()
+                        .flat_map(|from| nodes[..ended].iter().map(|(file, _)| (*from, file_key(*file))))
+                        .collect();
+                    store.release(None, &ending, &mut Released::default()).await?;
+                    let send = |msg| Ok(lock_v1::AcquireRequest { msg: Some(msg) });
+                    let mut requests = vec![send(Msg::Open(lock_v1::Open {
+                        branch: bytes::Bytes::copy_from_slice(branch.data()),
+                        branch_from: from.map_or_default(bytes::Bytes::from),
+                        moves_only: ended > 0,
+                        revision: bytes::Bytes::copy_from_slice(revision.data()),
+                        ..Default::default()
+                    }))];
+                    requests.extend(nodes.iter().map(|(file, node)| {
+                        send(Msg::Entry(lock_v1::Entry {
+                            file_id: bytes::Bytes::copy_from_slice(file.data()),
+                            node_id: *node,
+                        }))
+                    }));
+                    requests.push(send(Msg::Confirm(lock_v1::Confirm {})));
+                    let mut request = tonic::Request::new(futures::stream::iter(requests));
+                    request.metadata_mut().insert_bin(
+                        lore_transport::grpc::REPOSITORY_ID_KEY,
+                        tonic::metadata::BinaryMetadataValue::from_bytes(repository.data()),
+                    );
+                    let mut responses = service.acquire_from(request).await?.into_inner();
+                    let mut transaction = Vec::new();
+                    let mut granted = 0;
+                    let mut not_taken = Vec::new();
+                    let confirmed = loop {
+                        match responses.next().await.expect("the stream answers")?.msg {
+                            Some(Answer::Opened(opened)) => transaction = opened.transaction_id.to_vec(),
+                            Some(Answer::Result(result)) => {
+                                assert!(not_taken.is_empty(), "no result follows a NotTaken batch");
+                                assert_eq!(result.outcome(), lock_v1::Outcome::Granted);
+                                assert_eq!(result.moved, from.is_some());
+                                granted += 1;
+                            }
+                            Some(Answer::NotTaken(batch)) => not_taken.push(batch),
+                            Some(Answer::Confirmed(confirmed)) => break confirmed,
+                            None => panic!("an answer names a message"),
                         }
-                        Some(Answer::NotTaken(batch)) => not_taken.push(batch),
-                        Some(Answer::Confirmed(confirmed)) => break confirmed,
-                        None => panic!("an answer names a message"),
+                    };
+                    assert_eq!(granted, 3);
+                    assert_eq!(confirmed.granted as usize, nodes.len() - ended);
+                    assert_eq!(confirmed.not_confirmed_count, 0);
+                    assert_eq!(confirmed.not_moved_count as usize, ended);
+                    assert_eq!(not_taken.len(), ended, "no empty batch is sent");
+                    let keys: Vec<Hash> = nodes
+                        .iter()
+                        .map(|(file, _)| entry_key(repository, scope, *file))
+                        .collect();
+                    let locks = store.holders(&keys).await?;
+                    assert_eq!(locks[..ended], vec![None; ended], "no new lock is taken");
+                    for lock in locks.into_iter().skip(ended) {
+                        let lock = lock.expect("each file is locked");
+                        assert!(lock.confirmed);
+                        assert_eq!(lock.branch, branch);
+                        assert_eq!(lock.transaction.as_bytes()[..], transaction[..]);
                     }
-                };
-                assert_eq!(granted, 3);
-                assert_eq!(confirmed.granted, 3);
-                assert_eq!(confirmed.not_confirmed_count, 0);
-                assert_eq!(confirmed.not_moved_count, 0);
-                assert!(not_taken.is_empty(), "no empty batch is sent");
-                let keys: Vec<Hash> = nodes
-                    .iter()
-                    .map(|(file, _)| entry_key(repository, scope, *file))
-                    .collect();
-                for lock in store.holders(&keys).await? {
-                    let lock = lock.expect("each file is locked");
-                    assert!(lock.confirmed);
-                    assert_eq!(lock.branch, holder);
-                    assert_eq!(lock.transaction.as_bytes()[..], transaction[..]);
                 }
                 Ok(())
             })

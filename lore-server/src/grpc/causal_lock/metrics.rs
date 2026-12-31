@@ -30,7 +30,7 @@ pub enum TransactionEnd {
     /// Neither side sent a message for the idle timeout, or the transaction couldn't reserve its
     /// entries within its deadline and the store failed none of its last round's reservations.
     TimedOut,
-    /// A reserved file changed on the branch before the confirm.
+    /// A file the transaction reserved or moves the lock of changed on the branch before the confirm.
     BranchMoved,
     /// An entry's file id didn't sort above the previous entry's.
     OrderRejected,
@@ -153,13 +153,14 @@ pub struct AcquireMetrics {
     entries_open: UpDownCounter<i64>,
     override_indeterminate: Counter<u64>,
     advisory_allowed: Counter<u64>,
+    moved: Counter<u64>,
 }
 
 impl AcquireMetrics {
     /// The instruments `acquire.outcome`, `acquire.latency`, `acquire.batch_size`,
     /// `acquire.relation`, `acquire.transaction`, `acquire.stream_duration`,
-    /// `acquire.entries_open`, `acquire.override_indeterminate` and `advisory.allowed` in the
-    /// namespace of `provider`.
+    /// `acquire.entries_open`, `acquire.override_indeterminate`, `advisory.allowed` and `lock.moved`
+    /// in the namespace of `provider`.
     pub fn new(provider: &impl InstrumentProvider) -> Self {
         let counts = vec![
             1., 10., 100., 1_000., 5_000., 10_000., 25_000., 50_000., 100_000.,
@@ -178,6 +179,7 @@ impl AcquireMetrics {
                 .build(),
             override_indeterminate: provider.counter("acquire.override_indeterminate"),
             advisory_allowed: provider.counter("advisory.allowed"),
+            moved: provider.counter("lock.moved"),
         }
     }
 
@@ -208,6 +210,35 @@ impl AcquireMetrics {
     pub fn entries_open(&self, change: i64) {
         if change != 0 {
             self.entries_open.add(change, &[]);
+        }
+    }
+
+    /// Records `locks` locks a confirm moved to another branch, of which `unconcluded` left an edit
+    /// unconcluded on the branch they moved from.
+    pub fn moved(&self, locks: usize, unconcluded: usize) {
+        self.count_moves("moved", locks, unconcluded);
+    }
+
+    /// Records `locks` locks that didn't move, because the store didn't move them, the confirm of the
+    /// reservations before them failed, or a stream that takes no new lock found the source branch
+    /// not holding them, of which `unconcluded` have an edit left unconcluded there.
+    pub fn not_moved(&self, locks: usize, unconcluded: usize) {
+        self.count_moves("not_moved", locks, unconcluded);
+    }
+
+    /// Records `locks` locks under `outcome`, of which `unconcluded` have an unconcluded edit: one
+    /// count for each value of `source_unconcluded` that has any.
+    fn count_moves(&self, outcome: &'static str, locks: usize, unconcluded: usize) {
+        for (source_unconcluded, count) in [(true, unconcluded), (false, locks - unconcluded)] {
+            if count > 0 {
+                self.moved.add(
+                    count as u64,
+                    &[
+                        KeyValue::new("outcome", outcome),
+                        KeyValue::new("source_unconcluded", source_unconcluded),
+                    ],
+                );
+            }
         }
     }
 

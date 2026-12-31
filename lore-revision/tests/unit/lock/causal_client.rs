@@ -10,7 +10,11 @@ use lore_proto::lore::lock::v1;
 use lore_revision::event::LoreErrorCode;
 use lore_revision::event::LoreEvent;
 use lore_revision::interface::LoreGlobalArgs;
+use lore_revision::lock::UNAUTHENTICATED_USER;
+use lore_revision::lock::causal_client::OwnLocks;
 use lore_revision::lock::causal_client::acquisition::AcquirePolicy;
+use lore_revision::lock::causal_client::acquisition::NamedBranch;
+use lore_revision::lock::causal_client::denial;
 use lore_revision::lock::causal_client::route::LockEntry;
 use lore_revision::lock::causal_client::route::NoEntry;
 use lore_revision::lock::causal_client::route::OwningRepository;
@@ -140,9 +144,22 @@ fn already_held() -> v1::EntryResult {
     }
 }
 
+/// The own locks of a caller the server records as `user`.
+fn named(user: &str) -> OwnLocks {
+    OwnLocks {
+        user: String::from(user),
+        unauthenticated: false,
+    }
+}
+
+/// A policy that keeps what is granted, of a caller whose server records every caller as one user.
 fn partial() -> AcquirePolicy {
     AcquirePolicy {
         partial: true,
+        own: OwnLocks {
+            unauthenticated: true,
+            ..OwnLocks::default()
+        },
         ..AcquirePolicy::default()
     }
 }
@@ -1126,7 +1143,7 @@ async fn a_file_another_user_holds_on_the_branch_after_a_failed_confirm_is_not_a
     );
     let policy = AcquirePolicy {
         partial: true,
-        caller: Some(String::from("me")),
+        own: named("me"),
         ..AcquirePolicy::default()
     };
     let (acquired, events) = acquire_on(&server, &one_route(&repository, &files), &policy).await;
@@ -1191,7 +1208,7 @@ async fn a_held_file_after_a_failed_confirm_with_no_caller_id_is_unknown() {
     let files = files(1);
     let policy = AcquirePolicy {
         partial: true,
-        caller: Some(String::new()),
+        own: named(""),
         ..AcquirePolicy::default()
     };
     let (acquired, events) = acquire_on(&server, &one_route(&repository, &files), &policy).await;
@@ -1593,5 +1610,402 @@ async fn released_files_that_cant_be_named_are_reported_by_id() {
         } else {
             assert!(reported.is_err_and(|err| err.is_cancelled()));
         }
+    }
+}
+
+/// The branch the tests that move locks move them from.
+fn source() -> NamedBranch {
+    NamedBranch {
+        id: BranchId::from([0xa5; 16]),
+        name: String::from("source"),
+    }
+}
+
+/// The branch the tests that move locks move them to, the one the instance is on.
+fn target() -> BranchId {
+    BranchId::from([0x5a; 16])
+}
+
+/// The routes of `repository` on [`target`], for `files`.
+fn target_route(repository: &Arc<RepositoryContext>, files: &[Context]) -> Routes {
+    Routes {
+        repositories: vec![route_of(repository, target(), files)],
+        no_entry: Vec::new(),
+    }
+}
+
+/// A policy that moves the caller's locks from [`source`] to [`target`].
+fn moving() -> AcquirePolicy {
+    AcquirePolicy {
+        branch: NamedBranch {
+            id: target(),
+            name: String::new(),
+        },
+        from: Some(source()),
+        ..AcquirePolicy::default()
+    }
+}
+
+/// A grant that moves the entry's lock, leaving an edit unconcluded on the branch it moves from
+/// where `unconcluded`.
+fn moved(unconcluded: bool) -> v1::EntryResult {
+    v1::EntryResult {
+        moved: true,
+        source_unconcluded: unconcluded,
+        ..v1::EntryResult::default()
+    }
+}
+
+/// How many log lines of `level` `events` hold.
+fn logged(events: &[LoreEvent], level: lore_base::log::LoreLogLevel) -> usize {
+    events
+        .iter()
+        .filter(|event| matches!(event, LoreEvent::Log(log) if log.level == level))
+        .count()
+}
+
+/// An acquisition that moves locks names the source branch in its `Open`, reports each lock it
+/// moved as acquired, and warns once of the file whose edit the source branch keeps.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_moved_lock_is_acquired_and_an_edit_it_leaves_warned_of() {
+    let server = ScriptedLockServer::new();
+    let repository = LORE_CONTEXT
+        .scope(setup_test_execution(), repository())
+        .await;
+    let files = files(3);
+    server.answer(files[0], moved(false));
+    server.answer(files[1], moved(true));
+    let (acquired, events) =
+        acquire_on(&server, &target_route(&repository, &files), &moving()).await;
+    acquired.expect("the acquisition");
+    assert_eq!(reported(&events, 3), [ACQUIRED; 3]);
+    assert_eq!(
+        server.acquisitions()[0].open.branch_from.as_ref(),
+        source().id.data()
+    );
+    assert_eq!(logged(&events, lore_base::log::LoreLogLevel::Warn), 1);
+}
+
+/// A set of moved locks larger than the server's cap moves in consecutive parts of the cap, each
+/// naming the source branch.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_set_of_locks_over_the_cap_moves_in_parts() {
+    let server = ScriptedLockServer::new();
+    server.cap_entries_from(0, 2);
+    server.answer_others(moved(false));
+    let repository = LORE_CONTEXT
+        .scope(setup_test_execution(), repository())
+        .await;
+    let files = files(3);
+    let (acquired, events) =
+        acquire_on(&server, &target_route(&repository, &files), &moving()).await;
+    acquired.expect("the acquisition");
+    assert_eq!(reported(&events, 3), [ACQUIRED; 3]);
+    assert_eq!(entries_sent(&server), [0, 2, 1]);
+    for acquisition in server.acquisitions() {
+        assert_eq!(acquisition.open.branch_from.as_ref(), source().id.data());
+    }
+}
+
+/// A word a shell reads as one word stays as it is, and any other is quoted.
+#[test]
+fn an_argument_of_a_suggested_command_is_quoted_where_a_shell_would_split_or_expand_it() {
+    for (word, argument) in [
+        ("art/hero_1.psd", "art/hero_1.psd"),
+        ("feature/lighting", "feature/lighting"),
+        ("konst/hj\u{e4}lte.psd", "konst/hj\u{e4}lte.psd"),
+        ("art/my file.psd", "\"art/my file.psd\""),
+        ("art/a&b.psd", "\"art/a&b.psd\""),
+        ("art/$a`\"\\.psd", "\"art/\\$a\\`\\\"\\\\.psd\""),
+        ("", "\"\""),
+    ] {
+        assert_eq!(denial::argument(word), argument);
+    }
+}
+
+/// A repository whose remote holds no source branch has no lock to move there: its files are
+/// acquired on a stream that names none.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_source_branch_the_repository_lacks_moves_nothing() {
+    let server = ScriptedLockServer::new();
+    let repository = LORE_CONTEXT
+        .scope(setup_test_execution(), repository())
+        .await;
+    server.fail_acquisition(0, tonic::Status::not_found("Branch not found"));
+    let files = files(2);
+    let (acquired, events) =
+        acquire_on(&server, &target_route(&repository, &files), &moving()).await;
+    acquired.expect("the acquisition");
+    assert_eq!(reported(&events, 2), [ACQUIRED; 2]);
+    let sources: Vec<usize> = server
+        .acquisitions()
+        .iter()
+        .map(|acquisition| acquisition.open.branch_from.len())
+        .collect();
+    assert_eq!(sources, [16, 0]);
+}
+
+/// A policy that moves the caller's locks and takes no new one, as where the command names no path.
+fn moving_only() -> AcquirePolicy {
+    AcquirePolicy {
+        moves_only: true,
+        ..moving()
+    }
+}
+
+/// A move that takes no new lock says so in each `Open`, which names its source: that of a part the
+/// server throttled at its open or part way, and that of each part cut at the server's cap.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_open_of_a_move_that_takes_no_new_lock_says_so() {
+    let server = ScriptedLockServer::new();
+    server.answer_others(moved(false));
+    server.fail_acquisition(0, tonic::Status::resource_exhausted("slow down"));
+    server.fail_acquisition_after(1, 1, tonic::Status::resource_exhausted("slow down"));
+    server.cap_entries_from(2, 2);
+    let repository = LORE_CONTEXT
+        .scope(setup_test_execution(), repository())
+        .await;
+    let files = files(3);
+    let (acquired, events) =
+        acquire_on(&server, &target_route(&repository, &files), &moving_only()).await;
+    acquired.expect("the acquisition");
+    assert_eq!(reported(&events, 3), [ACQUIRED; 3]);
+    assert_eq!(entries_sent(&server).len(), 5);
+    for acquisition in server.acquisitions() {
+        assert_eq!(acquisition.open.branch_from.as_ref(), source().id.data());
+        assert!(acquisition.open.moves_only);
+    }
+}
+
+/// A lock that ended stops no later part of a move that takes no new lock: past the server's cap,
+/// the locks of every part move, and the call fails as contention for the one that ended.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lock_that_ended_stops_no_later_part_of_a_move_that_takes_no_new_lock() {
+    let server = ScriptedLockServer::new();
+    server.answer_others(moved(false));
+    server.cap_entries_from(0, 2);
+    let repository = LORE_CONTEXT
+        .scope(setup_test_execution(), repository())
+        .await;
+    let files = files(5);
+    server.leave_unmoved(files[1]);
+    let (acquired, events) =
+        acquire_on(&server, &target_route(&repository, &files), &moving_only()).await;
+    assert!(acquired.is_err_and(|err| err.is_lock_contention()));
+    let not_moved = not_acquired(Reason::NotMoved, LoreErrorCode::LockContention);
+    assert_eq!(
+        reported(&events, 5),
+        [ACQUIRED, not_moved, ACQUIRED, ACQUIRED, ACQUIRED]
+    );
+    assert_eq!(entries_sent(&server), [0, 2, 2, 1]);
+}
+
+/// A source branch the repository lacks once the client has listed its locks fails a move that takes
+/// no new lock as not found, with no second `Open`: each file is reported not acquired, and no lock
+/// is taken.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_source_branch_gone_after_the_listing_leaves_no_lock_taken() {
+    let server = ScriptedLockServer::new();
+    let repository = LORE_CONTEXT
+        .scope(setup_test_execution(), repository())
+        .await;
+    server.fail_acquisition(0, tonic::Status::not_found("Branch not found"));
+    let files = files(2);
+    let (acquired, events) =
+        acquire_on(&server, &target_route(&repository, &files), &moving_only()).await;
+    assert!(acquired.is_err_and(|err| err.is_not_found()));
+    assert_eq!(
+        reported(&events, 2),
+        [not_acquired(Reason::Cancelled, LoreErrorCode::NotFound); 2]
+    );
+    assert_eq!(server.acquisitions().len(), 1);
+    assert_eq!(holding(&server, repository.id, &files), [false; 2]);
+}
+
+/// A linked repository on a branch of its own, whatever branch its parent is on, is asked to move
+/// no lock.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_linked_repository_on_a_branch_of_its_own_moves_nothing() {
+    let server = ScriptedLockServer::new();
+    let (parent, linked) = LORE_CONTEXT
+        .scope(setup_test_execution(), async {
+            (repository().await, repository().await)
+        })
+        .await;
+    let files = files(2);
+    let mut routes = target_route(&parent, &files[..1]);
+    let mut pinned = route_of(&linked, BranchId::from([7; 16]), &files[1..]);
+    pinned.entries[0].path = String::from("f1");
+    routes.repositories.push(pinned);
+    let (acquired, _) = acquire_on(&server, &routes, &moving()).await;
+    acquired.expect("the acquisition");
+    let sources: Vec<(RepositoryId, usize)> = server
+        .acquisitions()
+        .iter()
+        .map(|acquisition| (acquisition.repository, acquisition.open.branch_from.len()))
+        .collect();
+    assert_eq!(sources, [(parent.id, 16), (linked.id, 0)]);
+}
+
+/// After a confirm that got no answer, or that met an unavailable lock store, a lock it moves is
+/// acquired where the acquiring branch holds it for the caller, whoever the acquisition is for;
+/// unknown where the source branch still holds it, as the confirm may yet land; and not acquired
+/// where another branch holds it. A confirm the server answered with another failure leaves the lock
+/// the source branch still holds not acquired.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_confirm_tells_a_moved_lock_from_one_still_on_the_source_branch() {
+    let repository = LORE_CONTEXT
+        .scope(setup_test_execution(), repository())
+        .await;
+    let policy = AcquirePolicy {
+        owner: String::from("alice"),
+        own: named("me"),
+        ..moving()
+    };
+    for (reply, code, source_holds) in [
+        (
+            ConfirmReply::DropWithoutHolding,
+            LoreErrorCode::Disconnected,
+            Reason::Unknown,
+        ),
+        (
+            ConfirmReply::Outage,
+            LoreErrorCode::Unavailable,
+            Reason::Unknown,
+        ),
+        (
+            ConfirmReply::Fail,
+            LoreErrorCode::Internal,
+            Reason::Cancelled,
+        ),
+    ] {
+        let server = ScriptedLockServer::new();
+        server.serve_as("me");
+        server.confirm_with(repository.id, reply);
+        let files = files(4);
+        for file in &files[..3] {
+            server.answer(*file, moved(false));
+        }
+        for (file, branch, user) in [
+            (files[0], target(), "me"),
+            (files[1], source().id, "me"),
+            (files[2], BranchId::from([9; 16]), "someone else"),
+            (files[3], target(), "alice"),
+        ] {
+            server.hold_for(repository.id, file, branch.into(), user);
+        }
+        let (acquired, events) =
+            acquire_on(&server, &target_route(&repository, &files), &policy).await;
+        assert!(acquired.is_err());
+        assert_eq!(
+            reported(&events, 4),
+            [
+                ACQUIRED,
+                not_acquired(source_holds, code),
+                not_acquired(Reason::Cancelled, code),
+                ACQUIRED
+            ],
+            "{reply:?}"
+        );
+    }
+}
+
+/// A contended lock can be moved where the caller holds it on another branch, in a repository
+/// whose branch is the command's, unless the acquisition already moves that branch's locks.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_the_callers_lock_on_another_branch_can_be_moved() {
+    let repository = LORE_CONTEXT
+        .scope(setup_test_execution(), repository())
+        .await;
+    let own = target();
+    let other = source().id;
+    let contention = |branch: BranchId, user: &str| v1::EntryResult {
+        holder: branch.into(),
+        holder_owner: String::from(user),
+        ..denied(v1::Outcome::Contention)
+    };
+    let policy = AcquirePolicy {
+        from: None,
+        own: named("me"),
+        ..moving()
+    };
+    let route = route_of(&repository, own, &files(1));
+    assert!(policy.can_move(&route, &contention(other, "me")));
+    assert!(!policy.can_move(&route, &contention(other, "someone else")));
+    assert!(!policy.can_move(&route, &contention(own, "me")));
+    assert!(!policy.can_move(&route, &denied(v1::Outcome::Contention)));
+    let elsewhere = route_of(&repository, BranchId::from([7; 16]), &files(1));
+    assert!(!policy.can_move(&elsewhere, &contention(other, "me")));
+    assert!(!policy.can_move(&route, &contention(other, UNAUTHENTICATED_USER)));
+    let mut unauthenticated = policy.clone();
+    unauthenticated.own.unauthenticated = true;
+    assert!(unauthenticated.can_move(&route, &contention(other, UNAUTHENTICATED_USER)));
+    assert!(!unauthenticated.can_move(&route, &contention(other, "someone else")));
+    let asked = AcquirePolicy {
+        from: Some(source()),
+        ..policy
+    };
+    assert!(!asked.can_move(&route, &contention(other, "me")));
+}
+
+/// Of locks listed together, a named user's is the caller's only where the caller is that user, and
+/// one held for `<unknown>` where the server names no user, or names those that sent an identity and
+/// the caller sent none.
+#[test]
+fn the_caller_s_locks_are_told_by_the_users_listed_together() {
+    let unnamed = UNAUTHENTICATED_USER;
+    for (user, unauthenticated, listed, own) in [
+        (
+            "alice",
+            true,
+            vec![unnamed, unnamed],
+            vec![unnamed, unnamed],
+        ),
+        ("alice", true, vec![unnamed, "alice", "bob"], vec!["alice"]),
+        ("alice", true, vec![unnamed, "bob"], vec![]),
+        ("", true, vec![unnamed, "bob"], vec![unnamed]),
+        ("alice", false, vec!["alice", unnamed, "bob"], vec!["alice"]),
+    ] {
+        let locks = OwnLocks {
+            user: user.to_owned(),
+            unauthenticated,
+        };
+        let mut kept = listed.clone();
+        locks.retain_in(&mut kept, |owner| owner);
+        assert_eq!(kept, own, "{user:?} {unauthenticated} {listed:?}");
+    }
+}
+
+/// The edits a command carries aren't listed for the warning of the locks it leaves where the
+/// instance is connected to a server that doesn't serve causal locks, and are where it has no
+/// connection to tell.
+#[tokio::test]
+async fn edits_are_not_listed_for_a_server_known_to_serve_no_causal_locks() {
+    for (remote, listed) in [
+        (Ok(lore_transport::Connection::detached(Vec::new())), 0),
+        (Err(ProtocolError::from(lore_base::error::NoRemote)), 1),
+    ] {
+        let (immutable, mutable, execution) = test_store_create().await.expect("the stores");
+        let edits = LORE_CONTEXT
+            .scope(execution, async {
+                let instance = crate::helper::test_repository_create_over_stores_with_remote(
+                    immutable,
+                    mutable,
+                    RepositoryId::from(uuid::Uuid::now_v7()),
+                    remote,
+                )
+                .await;
+                crate::dirty_move_fixture::committed(&instance, &["a.txt"]).await;
+                crate::helper::test_file_write(&instance.path.join("a.txt"), b"an edit");
+                crate::dirty_move_fixture::dirtied(&instance, "a.txt").await;
+                lore_revision::lock::causal_client::moves::edits_on(
+                    &instance.repository,
+                    BranchId::default(),
+                )
+                .await
+                .len()
+            })
+            .await;
+        assert_eq!(edits, listed);
     }
 }

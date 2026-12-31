@@ -93,6 +93,18 @@ pub struct FileLockAcquireArgs {
         value_parser = clap::builder::NonEmptyStringValueParser::new()
     )]
     owner: Option<String>,
+    /// Move the locks this branch holds for you to the current branch, or the one --branch names,
+    /// with no moment at which another branch can take them: those on the paths, or with no paths
+    /// every one it holds in the current repository, not those in repositories it links. A path it
+    /// holds no lock on is acquired; with no paths the command takes no new lock, and fails, naming
+    /// the file, for a lock that ends before it moves. A lock that moves stays yours, whoever --owner
+    /// names. Needs a branch in the same scope and a server that serves causal locks
+    #[clap(
+        long,
+        value_name = "branch",
+        value_parser = clap::builder::NonEmptyStringValueParser::new()
+    )]
+    from: Option<String>,
 }
 
 #[derive(Args)]
@@ -160,6 +172,7 @@ fn handle_lock_acquire(globals: LoreGlobalArgs, args: &FileLockAcquireArgs) -> u
         partial: u8::from(args.partial),
         override_indeterminate: u8::from(args.override_indeterminate),
         owner: LoreString::from(&args.owner),
+        branch_from: LoreString::from(&args.from),
     };
 
     let display_path = util::cwd_relativizer(&globals);

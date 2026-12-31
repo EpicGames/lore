@@ -92,6 +92,7 @@ use crate::store::test_support::store_repository_metadata;
 use crate::store::test_support::test_store_create;
 use crate::util::shared_read::Recorder;
 
+mod moves;
 mod service;
 mod unlocked;
 
@@ -1155,6 +1156,17 @@ async fn lock_for(
     branch: BranchId,
     user: &'static str,
 ) {
+    lock_files_for(fixture, service, branch, user, 0..1).await;
+}
+
+/// Takes the locks of the files at `indices` for `branch` and `user`.
+async fn lock_files_for(
+    fixture: &Fixture,
+    service: &LoreCausalLockService,
+    branch: BranchId,
+    user: &'static str,
+    indices: std::ops::Range<usize>,
+) {
     let repository = fixture.repository;
     let mut client = fixture
         .open(service, fixture.open_message(branch), move |request| {
@@ -1162,9 +1174,12 @@ async fn lock_for(
         })
         .await
         .expect("the acquisition opens");
-    fixture.entry(&client, 0).await;
+    let count = indices.len() as u32;
+    for index in indices {
+        fixture.entry(&client, index).await;
+    }
     client.confirm().await;
-    assert_eq!(client.confirmed().await.1.granted, 1);
+    assert_eq!(client.confirmed().await.1.granted, count);
 }
 
 /// The result of an acquisition of file 0 opened with `open` by `user` holding `actions`, and
@@ -3679,26 +3694,6 @@ async fn an_entry_for_a_mergeable_file_is_not_unmergeable_and_reserves_nothing()
         assert_eq!(outcome(&results[0]), Outcome::NotUnmergeable);
         assert_eq!(confirmed.granted, 0);
         assert!(fixture.holder(0).await.is_none());
-    })
-    .await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn moving_locks_from_another_branch_is_not_served() {
-    run(|| async {
-        let fixture = Fixture::new(1).await;
-        let service = fixture.service();
-        let other = fixture.another_branch("other").await;
-        let open = lock_v1::Open {
-            branch_from: Bytes::copy_from_slice(other.data()),
-            ..fixture.open_message(fixture.branch)
-        };
-        let refused = fixture
-            .open(&service, open, |request| request)
-            .await
-            .err()
-            .expect("the move is refused");
-        assert_eq!(refused.code(), Code::Unimplemented);
     })
     .await;
 }

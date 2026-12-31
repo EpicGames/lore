@@ -414,7 +414,8 @@ pub struct Reaped {
 }
 
 /// A lock [`CausalLockStore::release`], [`CausalLockStore::force_release`] or
-/// [`CausalLockStore::reap`] released, as the item it released carried it.
+/// [`CausalLockStore::reap`] released, as the item it released carried it, or one that
+/// [`CausalLockStore::confirm_moves`] moved, as its source branch held it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReleasedLock {
     /// The repository the lock was in.
