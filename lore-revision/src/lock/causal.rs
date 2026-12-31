@@ -9,6 +9,7 @@
 //! a reservation and a held lock last, and a lock whose expiry is earlier than the store's
 //! [`Clock`] reads as free.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -70,6 +71,9 @@ pub fn backfill_key(repository: RepositoryId) -> Hash {
 /// bits. Ids compare by their bytes, so byte order is time order: the id of a transaction opened
 /// in an earlier millisecond compares less, and ids made in one process within one millisecond
 /// compare in the order they were made.
+///
+/// The id of a transaction that brings a lock already held elsewhere into the store
+/// ([`Self::for_held_lock`]) is a version 8 UUID, with the time the lock was taken in the same bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TransactionId([u8; 16]);
 
@@ -77,6 +81,27 @@ impl TransactionId {
     /// A fresh id for a transaction that opens now.
     pub fn now() -> Self {
         Self(uuid::Uuid::now_v7().into_bytes())
+    }
+
+    /// A fresh id for a transaction that brings into the store a lock its holder took at `taken_at`,
+    /// in Unix milliseconds, and has held since: every such id is another, however often one lock is
+    /// brought. The transaction reserves the key of that one lock alone: acquisitions wait for its
+    /// reservation whatever their age, so with a second key to wait for it could wait on one of them
+    /// while that one waits on it.
+    pub fn for_held_lock(taken_at: u64) -> Self {
+        let mut bytes = uuid::Uuid::new_v4().into_bytes();
+        bytes[..6].copy_from_slice(&taken_at.to_be_bytes()[2..]);
+        Self(
+            uuid::Builder::from_custom_bytes(bytes)
+                .into_uuid()
+                .into_bytes(),
+        )
+    }
+
+    /// Whether [`Self::for_held_lock`] made the id. Its time tells nothing of when its transaction
+    /// reserves, nor does an acquisition's, which can reserve long after it opened.
+    pub fn is_for_held_lock(&self) -> bool {
+        uuid::Uuid::from_bytes(self.0).get_version_num() == 8
     }
 
     /// The id with the 16 bytes `bytes`.
@@ -89,7 +114,8 @@ impl TransactionId {
         &self.0
     }
 
-    /// The Unix time in milliseconds at which the transaction opened: the id's first 6 bytes.
+    /// The Unix time in milliseconds at which the transaction opened, or the lock it brings was
+    /// taken: the id's first 6 bytes.
     pub fn millis(&self) -> u64 {
         let mut time = [0u8; 8];
         time[2..].copy_from_slice(&self.0[..6]);
@@ -456,15 +482,15 @@ pub type KeyStream = BoxStream<'static, Result<Hash, LockError>>;
 ///
 /// Every operation that takes several keys applies a separate conditional write per key: a key
 /// whose condition fails leaves the others as they are. An operation that reports the keys whose
-/// condition failed returns an empty list, with nothing allocated, when every key's condition
-/// held. A lock whose expiry is earlier than the store's clock is free: [`Self::reserve_one`]
-/// takes it over, [`Self::holders`] and [`Self::held`] report it absent, and [`Self::confirm`],
+/// condition failed returns an empty list, with nothing allocated, when every key's condition held.
+/// A lock whose expiry is earlier than the store's clock is free: [`Self::reserve_one`] takes it
+/// over, [`Self::holders`] and [`Self::held`] report it absent, and [`Self::confirm`],
 /// [`Self::confirm_moves`] and [`Self::renew`] refuse it. An item left with no lock, no chain and
 /// no pending mark is deleted, unless that delete fails after the write that emptied the item
-/// applied. The empty item then stays: [`Self::release`] reports the key released,
-/// [`Self::reap`] reports the lock released and counts its repository failed,
-/// [`Self::force_release`] reports the lock released and returns the failure, and
-/// [`Self::cancel`] and [`Self::clear_latest`] return the failure. No listing returns the empty
+/// applied. The empty item then stays: [`Self::release`] reports the key released, [`Self::reap`]
+/// reports the lock released and counts its repository failed, [`Self::force_release`] reports the
+/// lock released and returns the failure, and [`Self::cancel`], [`Self::release_taken`] where the
+/// store implements it, and [`Self::clear_latest`] return the failure. No listing returns the empty
 /// item, though [`Self::count`] counts it, and the file's next lock reuses it. Each call that
 /// completes records one `store.latency` sample through [`metrics::CausalLockMetrics`], except a
 /// [`Self::count`] answered from a count the store read before, which reads nothing.
@@ -593,6 +619,27 @@ pub trait CausalLockStore: Send + Sync {
         keys: &[(BranchId, FileKey)],
         released: &mut Released,
     ) -> Result<(), LockError>;
+
+    /// Releases each key's lock that `transaction` took, reserved or confirmed, expired or not, and
+    /// leaves every other as it is, one its branch and user have taken since included. Keeps the
+    /// chain.
+    ///
+    /// Per key, one conditional delete where the item carries nothing else, and otherwise that
+    /// refused delete and an update that removes the lock; where the chain or the mark was cleared
+    /// between the two, so the update left the item bare, a delete conditional on its being bare
+    /// follows. A call that fails partway starts no write after the failure, and lets those in
+    /// flight end.
+    ///
+    /// By default it is [`release_taken_by_holder`], for a store without a write conditional on the
+    /// transaction: it leaves an expired lock to the reaper, can release one its branch and user take
+    /// again meanwhile, and succeeds where it leaves an item empty, as [`Self::release`] does.
+    async fn release_taken(
+        &self,
+        transaction: TransactionId,
+        keys: &[FileKey],
+    ) -> Result<(), LockError> {
+        release_taken_by_holder(self, transaction, keys).await
+    }
 
     /// Writes each entry's latest entry, clearing a pending mark, and releases its lock in one
     /// write per key, conditional on the lock being confirmed and held by `holder` for `owner`
@@ -776,6 +823,32 @@ pub trait CausalLockStore: Send + Sync {
         reaped: &mut Reaped,
         sink: &mut dyn ReapSink,
     );
+}
+
+/// Releases each key's lock that `transaction` took: reads the lock of each of `keys`, and releases
+/// those the transaction holds, each conditional on its branch and user. A lock that ends between the
+/// two, and that its branch takes again for the same user meanwhile, is released with them. One that
+/// has expired is left to the reaper.
+pub async fn release_taken_by_holder(
+    store: &(impl CausalLockStore + ?Sized),
+    transaction: TransactionId,
+    keys: &[FileKey],
+) -> Result<(), LockError> {
+    let locks: Vec<Hash> = keys.iter().map(|file| file.key).collect();
+    let holders = store.holders(&locks).await?;
+    let mut taken: BTreeMap<Arc<str>, Vec<(BranchId, FileKey)>> = BTreeMap::new();
+    for (file, holder) in keys.iter().zip(holders) {
+        if let Some(holder) = holder.filter(|holder| holder.transaction == transaction) {
+            let of_user = taken.entry(holder.owner).or_default();
+            of_user.push((holder.branch, *file));
+        }
+    }
+    for (owner, files) in taken {
+        store
+            .release(Some(&owner), &files, &mut Released::default())
+            .await?;
+    }
+    Ok(())
 }
 
 /// The most released locks a reap gathers before it hands them to its [`ReapSink`].

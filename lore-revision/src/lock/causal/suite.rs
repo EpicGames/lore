@@ -104,6 +104,7 @@ macro_rules! causal_lock_store_suite {
             release_is_conditional_on_holder_and_owner,
             release_checks_each_key_against_its_own_branch,
             release_removes_a_reservation_and_an_expired_lock,
+            release_taken_releases_what_its_transaction_took_alone,
             pending_mark_reads_as_pending_and_seeding_clears_it,
             cancel_keeps_the_chain_or_mark_its_reservation_found,
             cancel_keeps_a_chain_or_mark_written_after_its_reservation,
@@ -126,6 +127,10 @@ macro_rules! causal_lock_store_suite {
             clear_latest_removes_the_chain_and_keeps_the_lock,
             backfill_marker_records_completion_and_pending_extensions,
             adding_a_listed_pending_extension_keeps_it_listed_once,
+            the_id_of_a_held_lock_s_transaction_is_kept_with_its_time_and_kind,
+            a_reservation_that_ran_out_reads_as_gone_and_goes_to_another_transaction,
+            reserve_all_waits_for_a_transaction_that_brings_a_held_lock,
+            reserve_all_yields_to_an_acquisition_open_for_longer_than_a_reservation_lasts,
             reserve_all_reserves_a_key_listed_twice,
             reserve_all_holds_each_key_with_whether_it_found_a_chain,
             reserve_all_gives_up_holding_nothing_once_its_backoff_runs_out,
@@ -1437,6 +1442,53 @@ pub async fn cancel_keeps_a_chain_or_mark_its_reservation_found_when_told_it_fou
     let mut listed = keys(&[chained, pending]);
     listed.sort();
     assert_eq!(scope_entries(harness, &scene).await, listed);
+}
+
+/// A release of what a transaction took releases its reservations and its confirmed locks, expired
+/// ones included, and leaves those another transaction took for the same branch and user. It keeps
+/// each chain and mark, and leaves no item for a file with neither.
+pub async fn release_taken_releases_what_its_transaction_took_alone(harness: &dyn Harness) {
+    let scene = Scene::new();
+    let mine = scene.files(4);
+    let theirs = scene.files(3);
+    let free = scene.file();
+    let chained = [mine[1], mine[3], theirs[1]];
+    seed(harness, &scene, &chained, latest(1)).await;
+    let transaction = TransactionId::now();
+    let other = TransactionId::now();
+    reserve(harness, &scene, transaction, scene.a, ALICE, &mine).await;
+    reserve(harness, &scene, other, scene.a, ALICE, &theirs).await;
+    let confirmed = |files: &[FileKey]| -> Vec<(Hash, Option<Hash>)> {
+        files.iter().map(|file| (file.key, None)).collect()
+    };
+    let store = harness.store();
+    for (transaction, files) in [(transaction, &mine[2..]), (other, &theirs[1..])] {
+        let not_confirmed = store.confirm(transaction, &confirmed(files)).await;
+        assert_eq!(not_confirmed.unwrap(), []);
+    }
+
+    let listed = [&mine[..], &theirs[..], &[free]].concat();
+    store.release_taken(transaction, &listed).await.unwrap();
+    for file in &mine {
+        assert!(holder(harness, file).await.is_none());
+    }
+    for (file, confirmed) in theirs.iter().zip([false, true, true]) {
+        let held = holder(harness, file).await.expect("the lock stays");
+        assert_eq!((held.transaction, held.confirmed), (other, confirmed));
+    }
+    for file in &chained {
+        assert_eq!(chain(harness, &scene, file).await, Chain::Latest(latest(1)));
+    }
+    for (file, stays) in mine.iter().zip([false, true, false, true]) {
+        assert_eq!(harness.has_item(file.key).await, stays);
+    }
+    assert!(!harness.has_item(free.key).await);
+
+    harness.clock().advance(harness.lease().lock_ms + 1);
+    store.release_taken(other, &listed).await.unwrap();
+    for file in &theirs {
+        assert_eq!(harness.has_item(file.key).await, file.key == chained[2].key);
+    }
 }
 
 /// A cancel leaves another transaction's reservation and its own confirmed lock as they are,

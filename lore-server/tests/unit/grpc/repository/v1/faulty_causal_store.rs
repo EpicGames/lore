@@ -1,8 +1,9 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
 //! A causal lock store whose scope index fails, lags, or runs a step of the test, whose
-//! reservations, confirms or cancels take a while or fail, whose releases fail or run a step of
-//! the test, or whose listing of held locks runs a step of the test, when a test arms it.
+//! reservations, confirms, cancels or reads of the holders take a while, fail or run a step of the
+//! test, whose releases fail or run a step of the test, or whose listing of held locks runs a step
+//! of the test, when a test arms it.
 
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -35,6 +36,7 @@ use lore_revision::lock::causal::Reservation;
 use lore_revision::lock::causal::ReservationFailure;
 use lore_revision::lock::causal::Seed;
 use lore_revision::lock::causal::TransactionId;
+use lore_revision::lock::causal::release_taken_by_holder;
 use lore_revision::lore::BranchId;
 use lore_revision::lore::RepositoryId;
 
@@ -92,14 +94,17 @@ pub(crate) enum Fault {
     SlowCancel(Duration),
     /// [`CausalLockStore::cancel`] fails once, while the flag is still set.
     CancelFailsOnce(AtomicBool),
-    /// [`CausalLockStore::release`] and [`CausalLockStore::force_release`] forward their first
-    /// `allowed` keys, counted in `forwarded`, and a call that reaches past them forwards the keys
-    /// before it, reports what the wrapped store released of them, and fails as unavailable, as
-    /// a store whose write of a later key fails does.
+    /// [`CausalLockStore::release`], [`CausalLockStore::release_taken`] and
+    /// [`CausalLockStore::force_release`] forward their first `allowed` keys, counted in
+    /// `forwarded`, and a call that reaches past them forwards the keys before it, reports what the
+    /// wrapped store released of them, and fails as unavailable, as a store whose write of a later
+    /// key fails does.
     ReleaseFails {
         allowed: usize,
         forwarded: AtomicUsize,
     },
+    /// [`CausalLockStore::release_taken`] is what a store that doesn't implement it gets by default.
+    ReleaseTakenByHolder,
     /// [`CausalLockStore::held`] runs the step on each call, after the wrapped store answers it.
     AfterHeld(Step),
     /// [`CausalLockStore::held`] lists the wrapped store's locks one holder branch after another
@@ -116,10 +121,16 @@ pub(crate) enum Fault {
     /// [`CausalLockStore::confirm`] confirms the first key it is given, then fails with
     /// `Unavailable`, as a store that confirms each key on its own and fails part way does.
     ConfirmFailsAfterOne,
+    /// [`Fault::ConfirmFailsAfterOne`] on the second call, counted in the field.
+    ConfirmFailsSecond(AtomicUsize),
     /// [`CausalLockStore::confirm`] confirms every key it is given, then it and
     /// [`CausalLockStore::holders`] fail with `Unavailable`, as an outage that starts as the store
     /// answers the confirm makes them.
     OutageAtConfirm,
+    /// [`CausalLockStore::confirm`] runs the step on each call, then forwards.
+    BeforeConfirm(Step),
+    /// [`CausalLockStore::holders`] fails with the error `error` makes.
+    HoldersFail(fn() -> LockError),
     /// [`CausalLockStore::confirm_moves`] moves the first lock it is given, then fails with
     /// `Unavailable`.
     MovesFailAfterOne,
@@ -264,7 +275,16 @@ impl CausalLockStore for FaultyCausalStore {
         transaction: TransactionId,
         entries: &[(Hash, Option<Hash>)],
     ) -> Result<Vec<Hash>, LockError> {
-        if let Fault::ConfirmFailsAfterOne = &self.fault {
+        let fails = match &self.fault {
+            Fault::ConfirmFailsAfterOne => true,
+            Fault::ConfirmFailsSecond(calls) => calls.fetch_add(1, Ordering::Relaxed) == 1,
+            Fault::BeforeConfirm(step) => {
+                step().await;
+                false
+            }
+            _ => false,
+        };
+        if fails {
             self.inner.confirm(transaction, &entries[..1]).await?;
             return Err(lore_base::error::Unavailable.into());
         }
@@ -344,6 +364,21 @@ impl CausalLockStore for FaultyCausalStore {
         outcome.and(failed)
     }
 
+    async fn release_taken(
+        &self,
+        transaction: TransactionId,
+        keys: &[FileKey],
+    ) -> Result<(), LockError> {
+        if let Fault::ReleaseTakenByHolder = &self.fault {
+            return release_taken_by_holder(&*self.inner, transaction, keys).await;
+        }
+        let (keys, failed) = self.forwarded(keys);
+        self.inner
+            .release_taken(transaction, keys)
+            .await
+            .and(failed)
+    }
+
     async fn conclude(
         &self,
         repository: RepositoryId,
@@ -373,6 +408,9 @@ impl CausalLockStore for FaultyCausalStore {
     async fn holders(&self, keys: &[Hash]) -> Result<Vec<Option<LockHolder>>, LockError> {
         if let Fault::OutageAtConfirm | Fault::OutageAtMoves = &self.fault {
             return Err(lore_base::error::Unavailable.into());
+        }
+        if let Fault::HoldersFail(error) = &self.fault {
+            return Err(error());
         }
         self.inner.holders(keys).await
     }
@@ -423,13 +461,17 @@ impl CausalLockStore for FaultyCausalStore {
             | Fault::SlowCancel(_)
             | Fault::CancelFailsOnce(_)
             | Fault::ReleaseFails { .. }
+            | Fault::ReleaseTakenByHolder
             | Fault::AfterHeld(_)
             | Fault::InterleavedHeld
             | Fault::AfterRelease(_)
             | Fault::ReleaseReports(_)
             | Fault::CancelFailsSecond(_)
             | Fault::ConfirmFailsAfterOne
+            | Fault::ConfirmFailsSecond(_)
             | Fault::OutageAtConfirm
+            | Fault::BeforeConfirm(_)
+            | Fault::HoldersFail(_)
             | Fault::MovesFailAfterOne
             | Fault::OutageAtMoves => {}
         }
@@ -499,13 +541,17 @@ impl CausalLockStore for FaultyCausalStore {
             | Fault::SlowCancel(_)
             | Fault::CancelFailsOnce(_)
             | Fault::ReleaseFails { .. }
+            | Fault::ReleaseTakenByHolder
             | Fault::AfterHeld(_)
             | Fault::InterleavedHeld
             | Fault::AfterRelease(_)
             | Fault::ReleaseReports(_)
             | Fault::CancelFailsSecond(_)
             | Fault::ConfirmFailsAfterOne
+            | Fault::ConfirmFailsSecond(_)
             | Fault::OutageAtConfirm
+            | Fault::BeforeConfirm(_)
+            | Fault::HoldersFail(_)
             | Fault::MovesFailAfterOne
             | Fault::OutageAtMoves => {
                 return self.inner.scope_entries(repository, scope).await;

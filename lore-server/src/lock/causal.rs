@@ -731,6 +731,23 @@ impl LocalCausalLockStore {
         })
     }
 
+    /// [`CausalLockStore::release_taken`], without a boxed future.
+    pub fn release_taken(
+        &self,
+        transaction: TransactionId,
+        keys: &[FileKey],
+    ) -> impl Future<Output = Result<(), LockError>> + Send {
+        self.metrics.timed(Operation::ReleaseTaken, async move {
+            for file in keys {
+                self.change_row(file.key, |row| {
+                    row.lock
+                        .take_if(|lock| lock.holder.transaction == transaction);
+                });
+            }
+            Ok(())
+        })
+    }
+
     /// [`CausalLockStore::conclude`], without a boxed future.
     pub fn conclude(
         &self,
@@ -1135,6 +1152,14 @@ impl CausalLockStore for LocalCausalLockStore {
         LocalCausalLockStore::release(self, owner, keys, released).await
     }
 
+    async fn release_taken(
+        &self,
+        transaction: TransactionId,
+        keys: &[FileKey],
+    ) -> Result<(), LockError> {
+        LocalCausalLockStore::release_taken(self, transaction, keys).await
+    }
+
     async fn conclude(
         &self,
         repository: RepositoryId,
@@ -1313,6 +1338,18 @@ impl CausalStore {
         match self {
             Self::Local(store) => Either::Left(store.release(owner, keys, released)),
             Self::Plugin(store) => Either::Right(store.release(owner, keys, released)),
+        }
+    }
+
+    /// [`CausalLockStore::release_taken`].
+    pub fn release_taken<'a>(
+        &'a self,
+        transaction: TransactionId,
+        keys: &'a [FileKey],
+    ) -> impl Future<Output = Result<(), LockError>> + Send + 'a {
+        match self {
+            Self::Local(store) => Either::Left(store.release_taken(transaction, keys)),
+            Self::Plugin(store) => Either::Right(store.release_taken(transaction, keys)),
         }
     }
 

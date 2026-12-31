@@ -48,6 +48,7 @@ mod causal_lock_store_tests {
     use lore_revision::lock::causal::suite::Harness;
     use lore_revision::lock::causal::suite::SlowSink;
     use lore_revision::lore::RepositoryId;
+    use lore_revision::node::NodeID;
     use lore_revision::repository::RepositoryContext;
     use lore_revision::scope;
     use lore_revision::state::allow_all_repositories;
@@ -56,6 +57,8 @@ mod causal_lock_store_tests {
     use lore_server::grpc::causal_lock::CausalLockServiceParts;
     use lore_server::grpc::causal_lock::DEFAULT_MAX_ACQUIRE_STREAMS;
     use lore_server::grpc::causal_lock::LoreCausalLockService;
+    use lore_server::grpc::causal_lock::acquire::call::BranchFiles;
+    use lore_server::grpc::causal_lock::acquire::call::NotLocked;
     use lore_server::grpc::repository::v1::scope_purge::clear_entries;
     use lore_server::lock::causal::CausalStore;
     use lore_server::plugins::LockStorePluginFactory;
@@ -1004,9 +1007,6 @@ mod causal_lock_store_tests {
         use lore_proto::lore::lock::v1::acquire_request::Msg;
         use lore_proto::lore::lock::v1::acquire_response::Msg as Answer;
         use lore_revision::branch;
-        use lore_revision::node::ROOT_NODE;
-        use lore_revision::state::State;
-        use lore_revision::test_util::in_memory;
         use lore_server::grpc::causal_lock::AcquireLimits;
         use lore_server::grpc::causal_lock::CausalLockServiceParts;
         use lore_server::grpc::causal_lock::LoreCausalLockService;
@@ -1064,16 +1064,7 @@ mod causal_lock_store_tests {
                     )
                     .await?;
                 }
-                let writer = in_memory::repository_in(immutable.clone(), mutable.clone(), repository);
-                let state = State::new();
-                let mut nodes = Vec::new();
-                for index in 0..3 {
-                    let name = format!("f{index}.bin");
-                    let file = in_memory::file(&name);
-                    let node = in_memory::add(&state, writer.clone(), ROOT_NODE, file, &name).await;
-                    nodes.push((file.address.context, node));
-                }
-                let revision = in_memory::commit(&writer, &state, Hash::default(), holder).await;
+                let (nodes, revision) = commit_files(&context, holder, 3).await;
                 branch::store_latest(
                     context.clone(),
                     mover,
@@ -1083,7 +1074,6 @@ mod causal_lock_store_tests {
                 )
                 .await?;
                 let scope = scope::default_scope_id(repository);
-                nodes.sort_by_key(|(file, _)| *file);
 
                 let service = LoreCausalLockService::new(
                     CausalLockServiceParts {
@@ -1283,6 +1273,141 @@ mod causal_lock_store_tests {
             DEFAULT_MAX_ACQUIRE_STREAMS,
             AcquireLimits::default(),
         )
+    }
+
+    /// A call inside the server that stops at its reservations reads them back from `DynamoDB`, and
+    /// takes again, under another transaction, what was released or ran out: until it cancels them,
+    /// each file is reserved for it. A call that confirms then takes their locks, and one for another
+    /// user is refused.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_call_inside_the_server_takes_again_the_reservations_it_lost()
+    -> Result<(), Box<dyn Error>> {
+        let execution =
+            lore_server::util::setup_execution("test", String::default(), String::default());
+        LORE_CONTEXT
+            .scope(execution, async move {
+                let clock = Clock::manual(1_700_000_000_000);
+                let store = Arc::new(DynamoDbCausalLockStore::new(
+                    client().await?,
+                    fresh_table("causal-call").await?.as_str(),
+                    LEASE,
+                    clock.clone(),
+                    CausalLockMetrics::new(&CausalLockInstrumentProvider),
+                ));
+                let service = service_over(&store, Arc::new(AllowAllRepositoryAuthorizer)).await;
+                let named = files_on_a_branch(3).await;
+                let keys = named.files.iter();
+                let keys: Vec<FileKey> = keys
+                    .map(|&(file, _)| FileKey {
+                        key: entry_key(named.repository.id, named.scope, file),
+                        file,
+                    })
+                    .collect();
+                let holders = async || {
+                    let keys: Vec<Hash> = keys.iter().map(|file| file.key).collect();
+                    let holders = store.holders(&keys).await.expect("the holders read");
+                    let holders = holders.into_iter().flatten();
+                    holders.map(|lock| lock.transaction).collect::<Vec<_>>()
+                };
+
+                let place = service.lock_place(1).await?;
+                let reserved = service.reserve_files(place, "alice", vec![named.clone()]);
+                let mut reserved = reserved.await.expect("the call reserves");
+                let first = holders().await;
+                let mut released = Vec::new();
+                store
+                    .force_release(&keys[1..2], None, &mut released)
+                    .await?;
+                assert_eq!(holders().await.len(), 2);
+                reserved.keep().await.expect("the file is reserved again");
+                let second = holders().await;
+                assert_eq!((second[0], second[2]), (first[0], first[2]));
+                assert_ne!(second[1], first[1]);
+
+                clock.advance(LEASE.reservation_ms + 1);
+                assert_eq!(holders().await, []);
+                reserved.keep().await.expect("the files are reserved again");
+                let third = holders().await;
+                assert_eq!(third.len(), 3);
+                assert!(third.iter().all(|taken| *taken > second[1]));
+                reserved.cancel().await;
+                assert_eq!(holders().await, []);
+
+                let place = service.lock_place(1).await?;
+                let locked = service.lock_files(&place, "alice", vec![named.clone()], None);
+                let taken = locked.await.expect("the call locks")[0].transaction;
+                assert_eq!(holders().await, [taken; 3]);
+                let refused = service.lock_files(&place, "bob", vec![named], None).await;
+                assert!(
+                    matches!(refused, Err(NotLocked::Refused { files, .. }) if files.len() == 3)
+                );
+                assert_eq!(holders().await, [taken; 3]);
+                Ok(())
+            })
+            .await
+    }
+
+    /// A branch of a new repository in memory whose latest revision holds `count` files, named as a
+    /// call that locks them all names it.
+    async fn files_on_a_branch(count: usize) -> BranchFiles {
+        use lore_revision::branch;
+        use lore_revision::test_util::in_memory;
+
+        let context = server_repository().await;
+        let branch = in_memory::branch_id();
+        branch::create_record(
+            context.clone(),
+            branch,
+            "main",
+            branch::default_category(),
+            "creator",
+            1,
+            vec![],
+            None,
+            Hash::default(),
+            branch::BranchLatestStatus::Convergent,
+            Context::default(),
+        )
+        .await
+        .expect("the branch is created");
+        let (files, revision) = commit_files(&context, branch, count).await;
+        BranchFiles {
+            scope: scope::default_scope_id(context.id),
+            named: (context.id, branch),
+            latest: in_memory::revision_state(&context, revision).await,
+            repository: context,
+            branch,
+            files,
+        }
+    }
+
+    /// Commits `count` files with the extension `bin` as the first revision of `branch` of
+    /// `repository`: each file's id and node, in ascending order of id, and the revision.
+    async fn commit_files(
+        repository: &RepositoryContext,
+        branch: Context,
+        count: usize,
+    ) -> (Vec<(Context, NodeID)>, Hash) {
+        use lore_revision::node::ROOT_NODE;
+        use lore_revision::state::State;
+        use lore_revision::test_util::in_memory;
+
+        let (immutable, mutable) = (
+            repository.immutable_store(),
+            repository.mutable_store.clone(),
+        );
+        let writer = in_memory::repository_in(immutable, mutable, repository.id);
+        let state = State::new();
+        let mut files = Vec::with_capacity(count);
+        for index in 0..count {
+            let name = format!("f{index}.bin");
+            let file = in_memory::file(&name);
+            let node = in_memory::add(&state, writer.clone(), ROOT_NODE, file, &name).await;
+            files.push((file.address.context, node));
+        }
+        files.sort_unstable();
+        let revision = in_memory::commit(&writer, &state, Hash::default(), branch).await;
+        (files, revision)
     }
 
     /// A `Query` naming a scope lists, through the `held` index on `DynamoDB`, the held locks of

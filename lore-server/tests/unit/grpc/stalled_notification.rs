@@ -3,6 +3,9 @@
 //! A notification sender that holds up the announcement of locks, for the tests of both lock
 //! services.
 
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
+
 use async_trait::async_trait;
 use lore_base::types::Address;
 use lore_base::types::Hash;
@@ -18,6 +21,8 @@ use tokio_util::sync::CancellationToken;
 #[derive(Default)]
 pub(crate) struct StalledNotification {
     pub(crate) release: CancellationToken,
+    /// How many lock announcements have begun.
+    pub(crate) locks: AtomicUsize,
 }
 
 #[async_trait]
@@ -35,6 +40,7 @@ impl NotificationSender for StalledNotification {
     }
 
     async fn resource_locked(&self, _: RepositoryId, _: BranchId, _: &str, _: &[LockResource]) {
+        self.locks.fetch_add(1, Ordering::Relaxed);
         self.release.cancelled().await;
     }
 

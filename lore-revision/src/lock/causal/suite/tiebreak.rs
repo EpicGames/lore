@@ -414,6 +414,108 @@ pub async fn tiebreak_sustained_overlap_starves_no_transaction(harness: &dyn Har
     assert!(held.unwrap().iter().all(Option::is_none));
 }
 
+/// The store answers the id of a transaction that brought a held lock as it was given: its time is
+/// when the lock was taken, and it is told from an acquisition's, reserved and confirmed.
+pub async fn the_id_of_a_held_lock_s_transaction_is_kept_with_its_time_and_kind(
+    harness: &dyn Harness,
+) {
+    let scene = Scene::new();
+    let file = scene.file();
+    let taken_at = 1_600_000_000_123;
+    let id = TransactionId::for_held_lock(taken_at);
+    assert_ne!(id, TransactionId::for_held_lock(taken_at));
+
+    reserve(harness, &scene, id, scene.a, ALICE, &[file]).await;
+    let reserved = holder(harness, &file).await.expect("the file is reserved");
+    let not_confirmed = harness.store().confirm(id, &[(file.key, None)]).await;
+    assert_eq!(not_confirmed.unwrap(), []);
+    let held = holder(harness, &file).await.expect("the file is locked");
+
+    for lock in [&reserved, &held] {
+        assert_eq!(lock.transaction, id);
+        assert_eq!(lock.transaction.millis(), taken_at);
+        assert!(lock.transaction.is_for_held_lock());
+    }
+    assert!(held.confirmed);
+    assert!(!TransactionId::now().is_for_held_lock());
+}
+
+/// A reservation that ran out is read as gone, and another transaction then reserves its file: the
+/// first can neither confirm it nor cancel the second's.
+pub async fn a_reservation_that_ran_out_reads_as_gone_and_goes_to_another_transaction(
+    harness: &dyn Harness,
+) {
+    let scene = Scene::new();
+    let [lost, kept] = [scene.file(), scene.file()];
+    let store = harness.store();
+    let first = TransactionId::now();
+    reserve(harness, &scene, first, scene.a, ALICE, &[lost]).await;
+    harness.clock().advance(harness.lease().reservation_ms + 1);
+    reserve(harness, &scene, first, scene.a, ALICE, &[kept]).await;
+    let holders = store.holders(&[lost.key, kept.key]).await.unwrap();
+    assert!(holders[0].is_none());
+    assert!(matches!(&holders[1], Some(lock) if lock.transaction == first));
+
+    let second = TransactionId::now();
+    let mut again = transaction(&scene, second, scene.a);
+    let (reserved, _) = reserve_entries(store, &mut again, &[reservation(&lost)]).await;
+    assert_eq!(reserved, Reserved::Settled);
+    let not_confirmed = store.confirm(first, &[(lost.key, None)]).await;
+    assert_eq!(not_confirmed.unwrap(), [lost.key]);
+    store.cancel(first, &[(lost.key, false)]).await.unwrap();
+    assert!(matches!(
+        holder(harness, &lost).await,
+        Some(lock) if lock.transaction == second && !lock.confirmed
+    ));
+}
+
+/// Runs a transaction over [`KEYS`] files whose last one `met`, opened before it, has reserved for
+/// another branch until the transaction has met it, and answers whether the transaction gave up
+/// what it held on the way to holding them all.
+async fn yields_to(harness: &dyn Harness, met: TransactionId) -> bool {
+    let store = Interleaved::new(harness.store());
+    let scene = Scene::new();
+    let entries = ascending(&scene);
+    let last = entries[KEYS - 1];
+    let file = FileKey {
+        key: last.key,
+        file: last.file,
+    };
+    reserve(harness, &scene, met, scene.b, ALICE, &[file]).await;
+    let mut transaction = transaction(&scene, TransactionId::now(), scene.a);
+    let end_met = async {
+        store.started(KEYS + 1).await;
+        store.0.cancel(met, &[(last.key, false)]).await.unwrap();
+    };
+    let reserving = reserve_entries(&store, &mut transaction, &entries);
+    let ((reserved, _), ()) = futures::join!(reserving, end_met);
+    assert_eq!(reserved, Reserved::Settled);
+    assert_eq!(transaction.held(&entries).count(), KEYS);
+    transaction.take_dropped()
+}
+
+/// A transaction that meets the reservation of one that brings a held lock into the store waits for
+/// it, though its id is older, and keeps what it holds.
+pub async fn reserve_all_waits_for_a_transaction_that_brings_a_held_lock(harness: &dyn Harness) {
+    let brings = TransactionId::for_held_lock(1_600_000_000_000);
+    assert!(brings < TransactionId::now());
+    assert!(!yields_to(harness, brings).await);
+}
+
+/// A transaction yields to an older acquisition's reservation however long that has been open: an
+/// acquisition can reserve files long after it opened, so its age doesn't tell it from a transaction
+/// that brings a held lock.
+pub async fn reserve_all_yields_to_an_acquisition_open_for_longer_than_a_reservation_lasts(
+    harness: &dyn Harness,
+) {
+    let mut bytes = *TransactionId::now().as_bytes();
+    let opened_at = TransactionId::now().millis() - 10 * harness.lease().reservation_ms;
+    bytes[..6].copy_from_slice(&opened_at.to_be_bytes()[2..]);
+    let acquisition = TransactionId::from_bytes(bytes);
+    assert_eq!(acquisition.millis(), opened_at);
+    assert!(yields_to(harness, acquisition).await);
+}
+
 /// A transaction whose entries list one key twice reserves it both times, and holds it under one
 /// unconfirmed reservation.
 pub async fn reserve_all_reserves_a_key_listed_twice(harness: &dyn Harness) {

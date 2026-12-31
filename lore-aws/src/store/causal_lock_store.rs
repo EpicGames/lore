@@ -386,6 +386,11 @@ const RELEASE_OWNER_DELETE: &str = "holder = :holder AND owner_id = :owner AND \
                                     attribute_not_exists(revision) AND \
                                     attribute_not_exists(pending)";
 
+const TAKEN: &str = "#transaction = :transaction";
+const RELEASE_TAKEN_DELETE: &str = "#transaction = :transaction AND \
+                                    attribute_not_exists(revision) AND \
+                                    attribute_not_exists(pending)";
+
 const CONCLUDE_CONDITION: &str = "holder = :holder AND owner_id = :owner AND \
                                   #transaction = :transaction AND confirmed = :true";
 
@@ -1981,6 +1986,26 @@ impl DynamoDbCausalLockStore {
         })
     }
 
+    /// Releases `key`'s lock where `transaction` took it, confirmed or not.
+    async fn release_taken_one(
+        &self,
+        transaction: TransactionId,
+        key: &Hash,
+    ) -> Result<(), LockError> {
+        let values = ExprValues::from_iter([(":transaction", transaction_value(transaction))]);
+        self.table
+            .delete_or_remove(
+                &key_item(key),
+                guard(RELEASE_TAKEN_DELETE, names(), values),
+                |values| remove_lock(TAKEN, values),
+                SESSION_ATTRIBUTES,
+                |found| Ok(lock_session(found)?.is_some_and(|(found, _)| found == transaction)),
+                "releasing the locks a transaction took",
+            )
+            .await?
+            .1
+    }
+
     async fn conclude_one(
         &self,
         scope: ScopePrefix,
@@ -2517,6 +2542,23 @@ impl CausalLockStore for DynamoDbCausalLockStore {
                 )
                 .await
             })
+            .await
+    }
+
+    async fn release_taken(
+        &self,
+        transaction: TransactionId,
+        keys: &[FileKey],
+    ) -> Result<(), LockError> {
+        self.metrics
+            .timed(
+                Operation::ReleaseTaken,
+                each_bounded(
+                    keys,
+                    |file| self.release_taken_one(transaction, &file.key),
+                    |()| {},
+                ),
+            )
             .await
     }
 

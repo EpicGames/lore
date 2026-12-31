@@ -377,7 +377,7 @@ async fn forward_unlock(
 
 /// Where a lock acquisition reports to the `Lock` post-handlers, and who asked for it.
 #[derive(Clone)]
-pub(crate) struct LockHook {
+pub struct LockHook {
     dispatcher: Arc<HookDispatcher>,
     correlation_id: String,
     /// The user ID of the caller who made the request, [`METADATA_CALLER`].
@@ -404,6 +404,7 @@ impl LockHook {
 
     /// [`Self::new`] for an acquisition `request` asks this server for, reading the request's
     /// caller, correlation ID and user agent only where a `Lock` post-handler is registered.
+    #[lore_macro::test_pub]
     pub(crate) fn of_request<T>(
         dispatcher: &Arc<HookDispatcher>,
         request: &Request<T>,

@@ -7,7 +7,9 @@
 //! and the older waits and retries the key it met, keeping what it holds. Ids are time ordered
 //! and assigned by the server, so the oldest transaction wins every meeting and none starves.
 //! Entries in one order that every two overlapping transactions share, the acquisition's file-id
-//! order, bound the work a yield throws away. A transaction whose conflicts are final
+//! order, bound the work a yield throws away. A transaction that brings a held lock into the store
+//! ([`TransactionId::for_held_lock`]) is waited for whatever its age: its id is as old as its lock,
+//! and it reserves one key alone, for a moment. A transaction whose conflicts are final
 //! ([`Transaction::with_final_conflicts`]) settles no meeting: another transaction's reservation is
 //! its entry's outcome, as a confirmed lock is.
 //!
@@ -337,6 +339,22 @@ impl Transaction {
         }
     }
 
+    /// The transaction, ending at `ends_at` rather than its bounds' deadline after its first call of
+    /// [`reserve_all`].
+    pub fn ending_at(mut self, ends_at: Instant) -> Self {
+        self.ends_at = Some(ends_at);
+        self
+    }
+
+    /// Until when the transaction can settle, and each of its reservations has at least
+    /// [`CONFIRM_MARGIN_MS`] left, so that a confirm still has one store call's full budget, where its
+    /// deadline is [`DEADLINE_MARGIN_MS`] inside a reservation lease that begins no later than its
+    /// first reservation. `None` before its first call of [`reserve_all`], unless it was given its end
+    /// ([`Self::ending_at`]).
+    pub fn confirms_until(&self) -> Option<Instant> {
+        self.ends_at.map(|ends_at| ends_at + SETTLE_GRACE)
+    }
+
     /// The transaction, with another transaction's unconfirmed reservation of a key as that key's
     /// outcome, as a confirmed lock is: it never yields and never waits, so it delivers each
     /// entry's outcome once. For a transaction that keeps no reservation, which has none to give up
@@ -454,7 +472,8 @@ enum Step {
 enum Age {
     /// Older: the transaction cancels everything and starts again.
     Older,
-    /// Newer: the transaction waits and retries the key.
+    /// Newer, or one that brings a held lock into the store: the transaction waits and retries the
+    /// key.
     Newer,
 }
 
@@ -462,7 +481,9 @@ enum Age {
 fn step(transaction: TransactionId, outcome: Result<Chain, ReservationFailure>) -> Step {
     match outcome {
         Err(ReservationFailure::Conflict(conflict)) => match contender(&conflict) {
-            Some(holder) if holder < transaction => Step::Met(conflict, Age::Older),
+            Some(holder) if holder < transaction && !holder.is_for_held_lock() => {
+                Step::Met(conflict, Age::Older)
+            }
             Some(_newer) => Step::Met(conflict, Age::Newer),
             None => Step::Next(Err(ReservationFailure::Conflict(conflict))),
         },
@@ -627,7 +648,8 @@ pub async fn cancel<S: Reserve + ?Sized>(
 /// Reservations run through a window of [`IN_FLIGHT`] entries from the first entry with no outcome,
 /// so the transaction reserves at most `IN_FLIGHT - 1` keys past one it yields or waits on. Each
 /// meeting with another transaction's unconfirmed reservation is settled by the oldest-wins
-/// tiebreak, except in a transaction whose conflicts are final. A yield cancels what the
+/// tiebreak, except in a transaction whose conflicts are final, and with one that brings a held lock
+/// into the store ([`TransactionId::for_held_lock`]), which it waits for. A yield cancels what the
 /// transaction holds and, after a backoff, reserves every entry again from the first under the same
 /// id. Where the retry changes an entry's outcome, `deliver` is called with its new outcome, which
 /// replaces the one delivered before; an unchanged outcome isn't delivered again. The transaction
@@ -635,10 +657,11 @@ pub async fn cancel<S: Reserve + ?Sized>(
 /// reservation or checks its deadline, so a caller that holds a delivery back delays all three.
 ///
 /// Each yield takes one backoff, and so does each round of waits: entries that wait at the same
-/// time retry together. Once the backoff runs out, or once the deadline from the start of the
-/// transaction's first call passes while an entry has no outcome, the transaction cancels what it
-/// holds, delivers each entry still waiting on, or yielded to, another transaction's reservation as
-/// that conflict, which names its holder, and gives up.
+/// time retry together. Once the backoff runs out, or once the deadline, counted from the start of
+/// the transaction's first call or given as its end ([`Transaction::ending_at`]), passes while an
+/// entry has no outcome, the transaction cancels what it holds, delivers each entry still waiting
+/// on, or yielded to, another transaction's reservation as that conflict, which names its holder,
+/// and gives up.
 ///
 /// The deadline stops only reservations the transaction would start: where those in flight give
 /// every entry its outcome, the call settles, unless the last outcome arrives
@@ -787,10 +810,10 @@ async fn back_off(backoff: &mut Retry, ends_at: Instant) -> Option<End> {
 /// until each has one or the attempt stops. Records each outcome in the entry's hold once it is
 /// delivered, and each tiebreak conflict in `conflicts`, which a transaction whose conflicts are
 /// final has none of: a conflict with an older transaction stops the attempt as a yield, and one
-/// with a newer transaction has the entry wait for the window's retry, which stops the attempt
-/// where the backoff has run out. Returns why it stopped, if it did. It waits for every reservation
-/// in flight before it returns. `signal` carries the transaction's deadline, and records the
-/// attempt's stop for the reservations it queues.
+/// with a newer transaction, or with one that brings a held lock into the store, has the entry wait
+/// for the window's retry, which stops the attempt where the backoff has run out. Returns why it
+/// stopped, if it did. It waits for every reservation in flight before it returns. `signal` carries
+/// the transaction's deadline, and records the attempt's stop for the reservations it queues.
 ///
 /// Not an `async fn`, which would hold a second copy of its arguments.
 #[allow(clippy::manual_async_fn)]

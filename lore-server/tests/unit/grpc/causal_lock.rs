@@ -93,6 +93,7 @@ use crate::store::test_support::store_repository_metadata;
 use crate::store::test_support::test_store_create;
 use crate::util::shared_read::Recorder;
 
+mod call;
 mod lock_hook;
 mod moves;
 mod service;
@@ -1445,10 +1446,13 @@ async fn a_lock_the_branch_holds_for_the_caller_is_granted_already_held_and_writ
     .await;
 }
 
-/// The original lock service's store, counting the queries it answers by path hash.
+/// The original lock service's store, counting the queries it answers by path hash, and answering
+/// whether a repository holds a lock after `delay`.
+#[derive(Default)]
 struct CountingLockStore {
     inner: LocalLockStore,
     by_path: AtomicUsize,
+    delay: Duration,
 }
 
 #[async_trait::async_trait]
@@ -1478,6 +1482,7 @@ impl LockStore for CountingLockStore {
         &self,
         repository: RepositoryId,
     ) -> Result<bool, lore_revision::lock::LockError> {
+        tokio::time::sleep(self.delay).await;
         self.inner.holds_any(repository).await
     }
 
@@ -1506,10 +1511,7 @@ impl LockStore for CountingLockStore {
 async fn entries_read_no_path_where_the_original_lock_service_holds_no_lock_in_the_repository() {
     run(|| async {
         let fixture = Fixture::new(3).await;
-        let legacy = Arc::new(CountingLockStore {
-            inner: LocalLockStore::default(),
-            by_path: AtomicUsize::new(0),
-        });
+        let legacy = Arc::new(CountingLockStore::default());
         legacy
             .lock_resources(
                 "dave",

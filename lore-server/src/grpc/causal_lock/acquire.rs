@@ -33,6 +33,10 @@
 //! advisory whatever they say: it grants what strict chain enforcement would deny for
 //! `CHAIN_BEHIND` or `INDETERMINATE`, with the denial in `strict_outcome`, and counts it in
 //! `advisory.allowed`. Only the chain axis bears on an acquisition.
+//!
+//! A call inside the server drives an [`Acquisition`] of its own for entries it has resolved, with no
+//! client stream ([`call`]). It keeps the result of each entry it isn't newly granted, about 240
+//! bytes, until it ends.
 
 use std::collections::HashMap;
 use std::collections::hash_map;
@@ -110,6 +114,7 @@ use tracing::debug;
 use tracing::warn;
 
 use super::Shared;
+use super::metrics::Surface;
 use super::metrics::Tally;
 use super::metrics::TransactionEnd;
 use super::unlocked::UnlockNaming;
@@ -132,6 +137,8 @@ use crate::grpc::until_request_cancelled;
 use crate::hooks::HookDispatcher;
 use crate::util::core_hop::outliving_request;
 use crate::util::setup_execution;
+
+pub mod call;
 
 /// The response stream of `Acquire`.
 pub type AcquireStream =
@@ -917,9 +924,11 @@ where
             let mut requests = Box::pin(until_request_cancelled(requests));
             let open = first_open(&mut requests, &shared).await?;
             let Ok(permit) = shared.streams.clone().try_acquire_owned() else {
-                shared
-                    .metrics
-                    .refused(TransactionEnd::StreamCapRefused, open.entry_count as usize);
+                shared.metrics.refused(
+                    Surface::Causal,
+                    TransactionEnd::StreamCapRefused,
+                    open.entry_count as usize,
+                );
                 return Err(Status::resource_exhausted(
                     "The server runs as many lock acquisitions as it takes",
                 ));
@@ -1097,15 +1106,28 @@ fn open_moves<'a>(
     })
 }
 
-/// One `Acquire` stream after `Open`.
+/// Where the answers of an acquisition go.
+enum Answers {
+    /// To the client, through its response stream.
+    Client(mpsc::Sender<Result<lock_v1::AcquireResponse, Status>>),
+    /// To the call inside the server that drives the acquisition: in ascending order of file id, the
+    /// last result of each file it didn't newly grant.
+    Call(Vec<lock_v1::EntryResult>),
+    /// Nowhere: the response stream has ended.
+    Ended,
+}
+
+/// One `Acquire` stream after `Open`, or one branch's share of a call inside the server
+/// ([`call`]), which "the stream" stands for below.
 struct Acquisition {
     shared: Arc<Shared>,
+    /// The service that asked for the acquisition.
+    surface: Surface,
     repository: Arc<RepositoryContext>,
     /// The request's extensions, which answer the caller's permissions and hold the [`LockHook`]
     /// the transaction reports to, where a `Lock` hook is registered.
     extensions: Extensions,
     branch: BranchId,
-    scope: ScopeId,
     /// The scope's id as a result carries it.
     scope_bytes: Bytes,
     /// The branch's latest revision when the stream opened.
@@ -1114,10 +1136,15 @@ struct Acquisition {
     client: ClientState,
     override_indeterminate: bool,
     /// The repository's extension list, which decides whether a file without a decision of its
-    /// own is unmergeable.
-    unmergeable: UnmergeableExtensions,
-    /// Whether `Open.owner` named another user than the caller to hold the locks.
+    /// own is unmergeable, or `None` where the acquisition takes mergeable files too.
+    unmergeable: Option<UnmergeableExtensions>,
+    /// Whether the locks are for a user the caller doesn't act for by its role, so that only that
+    /// user's own lock counts as already held: `Open.owner` named another user than the caller, or
+    /// the original lock service asks.
     names_owner: bool,
+    /// Whether the acquisition ends once its entries are reserved, for a caller that keeps its lock
+    /// elsewhere: it asks no other store for their locks, and grants each whatever its chain.
+    reserves_only: bool,
     /// The branch `Open.branch_from` named and the locks to move from it, where it named one.
     moves: Option<Box<Moves>>,
     /// Whether the caller may act for another user's lock, asked once where a lock needs it.
@@ -1161,14 +1188,15 @@ struct Acquisition {
     ended: bool,
     gave_up: bool,
     /// Whether the transaction may hold the keys of decided entries again, as a yield's retry
-    /// reserves every entry anew, until the round's cancel of them.
+    /// reserves every entry anew, until the round's cancel of them. Recorded as a round ends: for one
+    /// dropped part way, [`Transaction::take_dropped`] answers it.
     reheld: bool,
     /// The reservations the stream keeps for entries it granted or holds for the walk.
     open_count: i64,
     /// The value of `open_count` the stream last recorded in `acquire.entries_open`.
     reported_open: i64,
     tally: Tally,
-    tx: Option<mpsc::Sender<Result<lock_v1::AcquireResponse, Status>>>,
+    answers: Answers,
     /// The place in the response channel kept for the status a failed stream ends with, so that
     /// the status never waits for room.
     last: Option<mpsc::OwnedPermit<Result<lock_v1::AcquireResponse, Status>>>,
@@ -1234,9 +1262,11 @@ impl Acquisition {
         }
         let cap = shared.limits.max_entries.get();
         if open.entry_count > cap {
-            shared
-                .metrics
-                .refused(TransactionEnd::EntryCapRefused, open.entry_count as usize);
+            shared.metrics.refused(
+                Surface::Causal,
+                TransactionEnd::EntryCapRefused,
+                open.entry_count as usize,
+            );
             return Err(entry_cap_refusal(cap));
         }
         let access = PushAccess::of(&shared.authorizer, &extensions, repository_id).await?;
@@ -1315,19 +1345,44 @@ impl Acquisition {
         tx.try_send(Ok(opened))
             .map_err(|_full| Status::internal("The response stream refused Opened"))?;
         Ok(Self {
-            walk: CaughtUpWalk::new(repository.clone(), pinned.clone()),
-            repository,
             extensions,
-            branch,
-            scope,
-            scope_bytes: Bytes::copy_from_slice(scope.data()),
-            pinned,
             client_revision,
-            client: ClientState::new(),
             override_indeterminate: open.override_indeterminate,
-            unmergeable,
+            unmergeable: Some(unmergeable),
             names_owner,
             moves,
+            last: tx.clone().try_reserve_owned().ok(),
+            opened_at,
+            ..Self::new(shared, repository, pinned, transaction, Answers::Client(tx))
+        })
+    }
+
+    /// An acquisition by `transaction` that has taken no entry, against `pinned`, the latest revision
+    /// of its branch: for the causal lock service, of mergeable files too, with nothing else that
+    /// `Open` names.
+    fn new(
+        shared: Arc<Shared>,
+        repository: Arc<RepositoryContext>,
+        pinned: Arc<State>,
+        transaction: Transaction,
+        answers: Answers,
+    ) -> Self {
+        let now = Instant::now();
+        Self {
+            walk: CaughtUpWalk::new(repository.clone(), pinned.clone()),
+            surface: Surface::Causal,
+            repository,
+            extensions: Extensions::new(),
+            branch: transaction.holder,
+            scope_bytes: Bytes::copy_from_slice(transaction.scope.data()),
+            pinned,
+            client_revision: Hash::default(),
+            client: ClientState::new(),
+            override_indeterminate: false,
+            unmergeable: None,
+            names_owner: false,
+            reserves_only: false,
+            moves: None,
             may_act: None,
             transaction,
             entries: Vec::new(),
@@ -1350,12 +1405,12 @@ impl Acquisition {
             open_count: 0,
             reported_open: 0,
             tally: Tally::default(),
-            last: tx.clone().try_reserve_owned().ok(),
-            tx: Some(tx),
-            last_activity: Instant::now(),
-            opened_at,
+            answers,
+            last: None,
+            last_activity: now,
+            opened_at: now,
             shared,
-        })
+        }
     }
 
     /// Serves the stream to its end, then cancels every key the store may hold for the transaction
@@ -1388,15 +1443,7 @@ impl Acquisition {
             }
             self.send_failure(status);
         }
-        self.open_count = 0;
-        self.report_open();
-        self.shared.metrics.stream(
-            self.scope.to_string(),
-            end,
-            self.taken as usize,
-            self.opened_at.elapsed(),
-            &self.tally,
-        );
+        self.record_end(end);
         #[cfg(feature = "test-util")]
         {
             self.shared.probe.walk_held(self.walk.peak_held_blocks());
@@ -1404,12 +1451,26 @@ impl Acquisition {
                 .probe
                 .kept(self.taken as usize, self.entry_bytes());
         }
-        drop(self.tx.take());
+        self.answers = Answers::Ended;
         drop(self.last.take());
         if !confirmed.is_empty() {
             outliving_request(self.notify(confirmed)).await;
         }
         drop(permit);
+    }
+
+    /// Records that the acquisition ended as `end`, keeping no reservation, and what it counted.
+    fn record_end(&mut self, end: TransactionEnd) {
+        self.open_count = 0;
+        self.report_open();
+        self.shared.metrics.acquisition(
+            self.surface,
+            self.transaction.scope.to_string(),
+            end,
+            self.taken as usize,
+            self.opened_at.elapsed(),
+            &self.tally,
+        );
     }
 
     /// Reads the client's messages and answers them until the stream confirms, closes or fails.
@@ -1585,14 +1646,14 @@ impl Acquisition {
                     continue;
                 }
                 Resolved::Held { node, content } => Reservation {
-                    key: entry_key(self.transaction.repository, self.scope, file),
+                    key: entry_key(self.transaction.repository, self.transaction.scope, file),
                     file,
                     granted_content: Some(content),
                     node_id: node,
                     resolved_revision: self.pinned.revision(),
                 },
                 Resolved::Removed { node } => Reservation {
-                    key: entry_key(self.transaction.repository, self.scope, file),
+                    key: entry_key(self.transaction.repository, self.transaction.scope, file),
                     file,
                     granted_content: None,
                     node_id: node,
@@ -1667,16 +1728,20 @@ impl Acquisition {
         })
     }
 
-    /// Whether the file `record`, node `node` of `state`, is unmergeable: by its own decision,
-    /// or else by the repository's extension list `Open` read, which costs one read of its name
-    /// where the list isn't empty.
+    /// Whether the acquisition takes the file `record`, node `node` of `state`: any file where it
+    /// takes mergeable ones, and otherwise one that is unmergeable by its own decision, or else by
+    /// the repository's extension list `Open` read, which costs one read of its name where the list
+    /// isn't empty.
     async fn unmergeable(
         &self,
         state: &State,
         node: NodeID,
         record: &Node,
     ) -> Result<bool, Status> {
-        unmergeable::decide(state, &self.repository, node, record, &self.unmergeable)
+        let Some(extensions) = &self.unmergeable else {
+            return Ok(true);
+        };
+        unmergeable::decide(state, &self.repository, node, record, extensions)
             .await
             .map(|decided| decided.unmergeable)
             .map_err(|error| read_status(&error))
@@ -1725,7 +1790,9 @@ impl Acquisition {
             return Ok(());
         }
         let started = Instant::now();
-        let repository = self.transaction.repository;
+        let Transaction {
+            repository, scope, ..
+        } = self.transaction;
         let paths = Paths {
             entries: &self.entries,
             pinned: &self.pinned,
@@ -1737,6 +1804,7 @@ impl Acquisition {
         let queue = &mut self.queue;
         let mut failed = false;
         let legacy_from = self.legacy.len();
+        let legacy = self.shared.legacy.as_deref();
         let (reserved, locked) = futures::join!(
             reserve_all(
                 &self.shared.causal,
@@ -1752,10 +1820,10 @@ impl Acquisition {
                 },
             ),
             paths.legacy_holders(
-                self.shared.legacy.as_deref(),
+                legacy.filter(|_| !self.reserves_only),
                 repository,
                 self.reserved..self.entries.len(),
-                self.scope,
+                scope,
                 &mut self.legacy_scopes,
                 &mut self.legacy,
             ),
@@ -1785,11 +1853,13 @@ impl Acquisition {
         } else {
             self.cancel_denied().await?;
         }
-        if self.walking.len() >= WALK_GROUP {
+        if self.walking.len() >= WALK_GROUP && !matches!(self.answers, Answers::Call(_)) {
             self.flush_walk().await?;
         }
         self.report_open();
-        self.shared.metrics.batch(round, started.elapsed());
+        self.shared
+            .metrics
+            .batch(self.surface, round, started.elapsed());
         Ok(())
     }
 
@@ -1969,9 +2039,13 @@ impl Acquisition {
     /// holds `chain`: denied where the original lock service holds a lock on its path in the scope,
     /// granted where its file has no chain latest or holds the chain latest's content, not in the
     /// branch where the branch lacks the file and the chain has no tombstone, and otherwise held
-    /// back for the walk, with no path where the branch lacks the file ([`WALK_PATH_BYTES`]).
+    /// back for the walk, with no path where the branch lacks the file ([`WALK_PATH_BYTES`]). An
+    /// acquisition that only reserves grants it whatever its chain.
     async fn decide_chain(&mut self, index: usize, chain: &Chain) -> Result<(), Failure> {
         self.decided.clear(index);
+        if self.reserves_only {
+            return self.grant(index, None, None).await;
+        }
         let found_chain = *chain != Chain::None;
         let entry = &self.entries[index];
         let (file, granted_content) = (entry.file, entry.granted_content);
@@ -2141,7 +2215,7 @@ impl Acquisition {
         relation: Relation,
         latest: &Latest,
     ) -> Result<(), Failure> {
-        self.shared.metrics.relation(relation);
+        self.shared.metrics.relation(self.surface, relation);
         let strict = match relation {
             Relation::CaughtUp | Relation::CarriesDelete | Relation::Ahead { .. } => None,
             Relation::Indeterminate { .. } if self.override_indeterminate => {
@@ -2345,7 +2419,7 @@ impl Acquisition {
     fn report_open(&mut self) {
         self.shared
             .metrics
-            .entries_open(self.open_count - self.reported_open);
+            .entries_open(self.surface, self.open_count - self.reported_open);
         self.reported_open = self.open_count;
     }
 
@@ -2386,10 +2460,12 @@ impl Acquisition {
     /// for it although it doesn't hold the key ([`Transaction::unheld`]), as a reservation whose
     /// write the store applied and answered with a failure, in one store call, to its end whatever
     /// the request's cancellation: the end of a stream that doesn't confirm. Those keys cost one
-    /// more pass over the transaction's entries, and no store call of their own. A failure is
+    /// more pass over the transaction's entries, and no store call of their own. Where the last round
+    /// was dropped part way, asks the transaction whether it had begun to reserve every entry again,
+    /// the decided ones included, which [`Self::reserve`] records once a round ends. A failure is
     /// logged, and the reservations lapse with their lease.
     async fn cancel_remaining(&mut self) {
-        let reheld = self.reheld;
+        let reheld = self.reheld || self.transaction.take_dropped();
         let mut held: Vec<(Hash, bool)> = self
             .transaction
             .held(&self.entries)
@@ -2580,7 +2656,7 @@ impl Acquisition {
                 self.transaction.id,
                 self.branch,
                 &moves.caller,
-                self.scope,
+                self.transaction.scope,
                 &entries,
             )
             .await
@@ -2892,9 +2968,19 @@ impl Acquisition {
             + self.transaction.entry_bytes()
     }
 
-    /// Sends `result` and counts its outcome.
+    /// Counts the outcome of `result`, and sends it to the client or keeps it for the call.
     async fn send_result(&mut self, result: lock_v1::EntryResult) -> Result<(), Failure> {
         self.tally.result(result.outcome());
+        if let Answers::Call(results) = &mut self.answers {
+            let newly_granted = result.outcome() == Outcome::Granted && !result.already_held;
+            match results.binary_search_by(|held| held.file_id.cmp(&result.file_id)) {
+                Ok(at) if newly_granted => drop(results.remove(at)),
+                Ok(at) => results[at] = result,
+                Err(_) if newly_granted => {}
+                Err(at) => results.insert(at, result),
+            }
+            return Ok(());
+        }
         self.send(Response::Result(result)).await
     }
 
@@ -2903,7 +2989,7 @@ impl Acquisition {
     /// meanwhile. Fails as cancelled where the client left. Waits only where the response channel
     /// is full.
     async fn send(&mut self, message: Response) -> Result<(), Failure> {
-        let Some(tx) = &self.tx else {
+        let Answers::Client(tx) = &self.answers else {
             return Err(Status::cancelled("The response stream ended").into());
         };
         let reserved = match tx.try_reserve() {
