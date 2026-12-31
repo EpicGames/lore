@@ -75,6 +75,7 @@ pub struct HeldProtocol {
     revision: Option<Box<dyn Fn() -> Arc<dyn Revision> + Send + Sync>>,
     environment: EnvironmentConfig,
     locks: Vec<(RepositoryId, Arc<dyn Lock>)>,
+    unnamed_locks: Vec<(RepositoryId, Arc<dyn Lock>)>,
     environments: AtomicUsize,
 }
 
@@ -88,6 +89,7 @@ impl HeldProtocol {
             revision: None,
             environment: EnvironmentConfig::default(),
             locks: Vec::new(),
+            unnamed_locks: Vec::new(),
             environments: AtomicUsize::new(0),
         }
     }
@@ -103,6 +105,7 @@ impl HeldProtocol {
             revision: Some(Box::new(revision)),
             environment: EnvironmentConfig::default(),
             locks: Vec::new(),
+            unnamed_locks: Vec::new(),
             environments: AtomicUsize::new(0),
         }
     }
@@ -120,7 +123,8 @@ impl HeldProtocol {
     }
 
     /// The protocol, answering the environment request with `environment` and each connect of the
-    /// lock service of a repository `locks` names with its service.
+    /// lock service of a repository `locks` names with its service. Where `environment` advertises a
+    /// lock endpoint, only a connect to it is answered.
     pub fn serving_locks(
         self,
         environment: EnvironmentConfig,
@@ -129,6 +133,16 @@ impl HeldProtocol {
         Self {
             environment,
             locks,
+            ..self
+        }
+    }
+
+    /// The protocol, answering each connect of the lock service of a repository `locks` names, for a
+    /// caller that sends no identity, with its service in place of the one
+    /// [`Self::serving_locks`] names.
+    pub fn serving_unnamed_locks(self, locks: Vec<(RepositoryId, Arc<dyn Lock>)>) -> Self {
+        Self {
+            unnamed_locks: locks,
             ..self
         }
     }
@@ -214,14 +228,18 @@ impl Protocol for HeldProtocol {
     async fn lock(
         &self,
         _: Weak<Connection>,
-        _: &str,
+        url: &str,
         _: &AuthEndpoint,
-        _: &str,
+        identity: &str,
         repository: RepositoryId,
         _: &Arc<SuppliedCredentials>,
     ) -> Result<Arc<dyn Lock>, ProtocolError> {
-        self.locks
-            .iter()
+        if url != self.environment.lock_url(url) {
+            return Err(ProtocolError::from(Disconnected));
+        }
+        let unnamed = self.unnamed_locks.iter().filter(|_| identity.is_empty());
+        unnamed
+            .chain(&self.locks)
             .find(|(served, _)| *served == repository)
             .map(|(_, lock)| lock.clone())
             .ok_or_else(|| ProtocolError::from(Disconnected))

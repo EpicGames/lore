@@ -206,8 +206,7 @@ pub(crate) async fn resolve_user_info(
 
     // Fast path: if the current user id is in the list and a local JWT token
     // is cached for that identity, decode the name locally instead of calling
-    // the auth service. Safe to use vulnerable_all_tokens here — the token is
-    // only decoded for its `name` field and is never sent over the network.
+    // the auth service.
     //
     // All occurrences of the current user id are stripped from the list so
     // the remote call never emits a duplicate event for the id already
@@ -215,15 +214,7 @@ pub(crate) async fn resolve_user_info(
     let (has_current_user, mut remaining_ids) =
         strip_current_user(user_ids_vec, current_user_id.as_str());
     if has_current_user {
-        if let Some(user_info) = lore_credential::user_info(
-            &auth_url,
-            current_user_id.as_str(),
-            vulnerable_all_tokens(),
-            globals.identity_token(),
-            globals.access_token(),
-        )
-        .await
-        {
+        if let Some(user_info) = caller_info(&auth_url, current_user_id.as_str()).await {
             lore_debug!("User info fast path: current user resolved from local token");
             LoreEvent::AuthUserInfo(LoreAuthUserInfoEventData {
                 // Echo the input id rather than the token's `sub` claim —
@@ -376,16 +367,12 @@ pub async fn repository_access_token(
     with_token: bool,
     with_claims: bool,
 ) -> Result<(), UserInfoError> {
-    let remote = repository
-        .remote()
-        .await
-        .forward::<UserInfoError>("Not connected")?;
+    let (remote, user_id) = caller_connection(&repository).await?;
     let auth_url = remote.auth_url().to_string();
     let remote_domain = get_domain_or_empty(remote.remote_url());
 
     let execution = execution_context();
     let globals = execution.globals();
-    let user_id = execution.user_id().await;
 
     lore_debug!("Get authorization token for identity {user_id} using auth url {auth_url}");
     let token = lore_transport::auth::exchange::exchange(
@@ -636,6 +623,34 @@ pub fn resolve_local_user_info_boxed<'a>(
     Box::pin(resolve_local_user_info(auth_url, user_ids))
 }
 
+/// The connection of `repository`, and the ID the caller connects as.
+async fn caller_connection(
+    repository: &Arc<RepositoryContext>,
+) -> Result<(Arc<Connection>, String), UserInfoError> {
+    let remote = repository
+        .remote()
+        .await
+        .forward::<UserInfoError>("Not connected")?;
+    Ok((remote, execution_context().user_id().await))
+}
+
+/// What the caller's own identity token says of them, `user_id` being the ID they connect as: the
+/// token supplied to the call, or else the one stored for them at `auth_url`. `None` without one,
+/// and where only an access token is supplied. Any stored token does, whatever its recipients, as
+/// it's decoded locally and sent nowhere.
+async fn caller_info(auth_url: &str, user_id: &str) -> Option<lore_credential::UserInfo> {
+    let execution = execution_context();
+    let globals = execution.globals();
+    lore_credential::user_info(
+        auth_url,
+        user_id,
+        vulnerable_all_tokens(),
+        globals.identity_token(),
+        globals.access_token(),
+    )
+    .await
+}
+
 /// Resolves a single user ID to a display name.
 ///
 /// Requires a repository context. If the requested ID matches the current
@@ -649,33 +664,15 @@ pub async fn user_display_name(
     repository: Arc<RepositoryContext>,
     id: &str,
 ) -> Result<String, UserInfoError> {
-    let remote = repository
-        .remote()
-        .await
-        .forward::<UserInfoError>("Not connected")?;
-    let auth_url = remote.auth_url().to_string();
-
-    let execution = execution_context();
-    let globals = execution.globals();
-    let user_id = execution.user_id().await;
-
-    // Safe to use vulnerable_all_tokens here: this is a local JWT decode for
-    // the current user's own identity — the token is not sent over the network.
+    let (remote, user_id) = caller_connection(&repository).await?;
     if user_id == id
-        && let Some(user_info) = lore_credential::user_info(
-            auth_url.as_str(),
-            user_id.as_str(),
-            vulnerable_all_tokens(),
-            globals.identity_token(),
-            globals.access_token(),
-        )
-        .await
+        && let Some(user_info) = caller_info(remote.auth_url(), user_id.as_str()).await
     {
         return Ok(display_name(&user_info));
     }
 
     let service_access = open_user_service(&remote, repository.id, &user_id).await?;
-    let correlation_id = globals.correlation_id.to_string();
+    let correlation_id = execution_context().globals().correlation_id.to_string();
 
     lore_debug!(
         "Start user info request for {id} on repository {}",
@@ -710,6 +707,86 @@ pub async fn user_display_name(
     Ok(id.to_string())
 }
 
+/// The ID of the user `user` names, by name or by ID: the caller's for the ID they connect as and
+/// for the username their token carries, the one supplied to the call or else the one stored for
+/// them, and otherwise as the connection's `UserService` knows the user ([`find_user`]). `None`
+/// where the service knows no single user of the name and none of the ID. Against a server that
+/// names no such service, the caller's is also the display name their token carries, and any other
+/// name is taken as an ID.
+///
+/// Requires a repository context. Asks the service with a token cleared for it (see
+/// [`open_user_service`]), and asks nothing for the caller's own ID and username.
+pub(crate) async fn known_user_id(
+    repository: Arc<RepositoryContext>,
+    user: &str,
+) -> Result<Option<String>, UserInfoError> {
+    let (remote, identity) = caller_connection(&repository).await?;
+    if user == remote.identity() {
+        return Ok(Some(user.to_owned()));
+    }
+    let execution = execution_context();
+    let globals = execution.globals();
+    let caller = caller_info(remote.auth_url(), &identity)
+        .await
+        .or_else(|| lore_credential::user_info_from_token(globals.access_token().to_owned()));
+    // Where a service can tell whether several users share the name, only it decides.
+    if let Some(caller) = caller
+        && (caller.preferred_username == user
+            || (remote.user_directory().url().is_empty() && caller.name == user))
+    {
+        return Ok(Some(caller.id));
+    }
+    let access = open_user_service(&remote, repository.id, &identity).await?;
+    find_user(
+        access.service.as_ref(),
+        &access.user_url,
+        &access.token,
+        repository.id,
+        user,
+        globals.correlation_id.as_str(),
+    )
+    .await
+}
+
+/// The ID of the user of `service` that `user` names, by display name, or else by ID, which costs a
+/// second lookup. `None` where neither lookup finds one user. Fails as the first lookup that fails
+/// does, so that a name isn't taken for the ID of another user.
+#[lore_macro::test_pub]
+async fn find_user(
+    service: &dyn UserService,
+    user_url: &str,
+    token: &str,
+    repository: RepositoryId,
+    user: &str,
+    correlation_id: &str,
+) -> Result<Option<String>, UserInfoError> {
+    let named = service
+        .get_user_id(user_url, token, repository, user, correlation_id)
+        .await;
+    match named {
+        Ok(Some(named)) => return Ok(Some(named.user_id)),
+        Err(err) if !err.is_not_found() => {
+            return Err(err.forward::<UserInfoError>("asking the user service for a user by name"));
+        }
+        _ => {}
+    }
+    let id = user.to_owned();
+    let known = service
+        .get_user_info(
+            user_url,
+            token,
+            repository,
+            std::slice::from_ref(&id),
+            correlation_id,
+        )
+        .await;
+    match known {
+        Ok(known) => Ok(known.iter().any(|known| known.user_id == id).then_some(id)),
+        Err(err) if err.is_not_found() => Ok(None),
+        Err(err) => Err(err.forward::<UserInfoError>("asking the user service for a user by ID")),
+    }
+}
+
 /// Resolves a display name to a user ID via the connection's `UserService`.
 ///
 /// Requires a repository context. Asks the service with a token cleared for
@@ -719,16 +796,9 @@ pub async fn user_id(
     repository: Arc<RepositoryContext>,
     user_name: &str,
 ) -> Result<String, UserInfoError> {
-    let remote = repository
-        .remote()
-        .await
-        .forward::<UserInfoError>("Not connected")?;
-
-    let execution = execution_context();
-    let current_user_id = execution.user_id().await;
-
+    let (remote, current_user_id) = caller_connection(&repository).await?;
     let service_access = open_user_service(&remote, repository.id, &current_user_id).await?;
-    let correlation_id = execution.globals().correlation_id.to_string();
+    let correlation_id = execution_context().globals().correlation_id.to_string();
 
     lore_debug!(
         "Start user id request for {user_name} on repository {}",

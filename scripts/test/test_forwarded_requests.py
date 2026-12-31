@@ -1,15 +1,11 @@
 #!/usr/bin/python3
 # SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 # SPDX-License-Identifier: MIT
-import base64
-import hashlib
-import hmac
-import json
 import logging
 import os
 import uuid
 from pathlib import Path
-from time import sleep, time
+from time import sleep
 
 import grpc
 import pytest
@@ -26,6 +22,7 @@ from protobuf_wire import (
     field_string,
     parse_fields,
 )
+from test_utils import unsigned_identity_token
 
 logger = logging.getLogger(__name__)
 
@@ -133,30 +130,9 @@ def resources_request(resources: list[bytes]) -> bytes:
 def unsigned_identity_metadata(
     repo_id: str, identity: str
 ) -> tuple[tuple[str, bytes], ...]:
-    """Repository metadata plus a bearer token naming `identity`, built as the
-    client builds one for a server with `trust_unsigned_identity`: HS256 under
-    an empty key, with the client's unsigned-identity issuer and claims."""
-
-    def part(raw: bytes) -> str:
-        return base64.urlsafe_b64encode(raw).decode().rstrip("=")
-
-    def json_part(obj: dict) -> str:
-        return part(json.dumps(obj, separators=(",", ":")).encode())
-
-    issuer = "lore-unsigned-identity"
-    now = int(time())
-    claims = {
-        "iss": issuer,
-        "aud": [issuer],
-        "sub": identity,
-        "name": identity,
-        "preferred_username": identity,
-        "iat": now,
-        "exp": now + 3600,
-    }
-    signing_input = f"{json_part({'alg': 'HS256', 'typ': 'JWT'})}.{json_part(claims)}"
-    signature = hmac.new(b"", signing_input.encode(), hashlib.sha256).digest()
-    token = f"{signing_input}.{part(signature)}"
+    """Repository metadata plus the bearer token a client sends for `identity` to a server
+    with `trust_unsigned_identity`."""
+    token = unsigned_identity_token(identity)
     return (*repository_metadata(repo_id), ("authorization", f"Bearer {token}"))
 
 

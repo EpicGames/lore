@@ -5,6 +5,7 @@ use std::sync::atomic::Ordering;
 
 use async_trait::async_trait;
 use lore_base::error::Disconnected;
+use lore_base::error::NotFound;
 use lore_base::error::SlowDown;
 use lore_revision::auth::userinfo::*;
 use lore_revision::lore::RepositoryId;
@@ -530,4 +531,104 @@ async fn batched_lookup_reports_cancellation_when_all_batches_were_already_admit
     assert_eq!(service.completed.load(Ordering::SeqCst), 2);
     assert_eq!(service.in_flight.load(Ordering::SeqCst), 0);
     assert_eq!(resolved, ids);
+}
+
+/// A user service that answers one name and one ID lookup as the test sets.
+struct AnsweringUserService {
+    named: Result<Option<&'static str>, ProtocolError>,
+    known: Result<Vec<&'static str>, ProtocolError>,
+    lookups: AtomicUsize,
+}
+
+fn resolved(user_id: &str) -> ResolvedUser {
+    ResolvedUser {
+        user_id: user_id.to_string(),
+        user_name: format!("name-{user_id}"),
+    }
+}
+
+#[async_trait]
+impl UserService for AnsweringUserService {
+    async fn get_user_info(
+        &self,
+        _user_url: &str,
+        _authz_token: &str,
+        _repository: RepositoryId,
+        _user_ids: &[String],
+        _correlation_id: &str,
+    ) -> Result<Vec<ResolvedUser>, ProtocolError> {
+        self.lookups.fetch_add(1, Ordering::SeqCst);
+        let known = self.known.clone()?;
+        Ok(known.into_iter().map(resolved).collect())
+    }
+
+    async fn get_user_id(
+        &self,
+        _user_url: &str,
+        _authz_token: &str,
+        _repository: RepositoryId,
+        _display_name: &str,
+        _correlation_id: &str,
+    ) -> Result<Option<ResolvedUser>, ProtocolError> {
+        self.lookups.fetch_add(1, Ordering::SeqCst);
+        Ok(self.named.clone()?.map(resolved))
+    }
+}
+
+/// How [`find_user`] answers for the user `alice`, and the lookups it made.
+async fn find_alice(
+    named: Result<Option<&'static str>, ProtocolError>,
+    known: Result<Vec<&'static str>, ProtocolError>,
+) -> (Result<Option<String>, UserInfoError>, usize) {
+    let service = AnsweringUserService {
+        named,
+        known,
+        lookups: AtomicUsize::new(0),
+    };
+    let found = find_user(
+        &service,
+        "https://users.test",
+        "token",
+        RepositoryId::default(),
+        "alice",
+        "correlation",
+    )
+    .await;
+    (found, service.lookups.load(Ordering::SeqCst))
+}
+
+/// A user is found by name with one lookup, and otherwise by ID with a second one. One neither
+/// lookup knows is none, a lookup that finds no such resource included.
+#[tokio::test]
+async fn a_user_is_found_by_name_or_else_by_id() {
+    for (named, known, found, lookups) in [
+        (Ok(Some("u-1")), Ok(vec!["alice"]), Some("u-1"), 1),
+        (Ok(None), Ok(vec!["alice"]), Some("alice"), 2),
+        (Err(NotFound.into()), Ok(vec!["alice"]), Some("alice"), 2),
+        (Ok(None), Ok(vec![]), None, 2),
+        (Ok(None), Ok(vec!["u-1"]), None, 2),
+        (Err(NotFound.into()), Err(NotFound.into()), None, 2),
+    ] {
+        let case = format!("{named:?}, {known:?}");
+        let (answer, made) = find_alice(named, known).await;
+        assert_eq!(answer.expect(&case).as_deref(), found, "{case}");
+        assert_eq!(made, lookups, "{case}");
+    }
+}
+
+/// A lookup that fails fails the search with its error. One by name that fails isn't followed by
+/// one by ID, which could find another user, whose ID is that name.
+#[tokio::test]
+async fn a_failed_user_lookup_fails_the_search() {
+    let (by_name, made) = find_alice(Err(Disconnected.into()), Ok(vec!["alice"])).await;
+    assert!(
+        matches!(by_name, Err(UserInfoError::Disconnected(_))),
+        "{by_name:?}"
+    );
+    assert_eq!(made, 1);
+    let (by_id, _) = find_alice(Ok(None), Err(SlowDown.into())).await;
+    assert!(
+        matches!(by_id, Err(UserInfoError::SlowDown(_))),
+        "{by_id:?}"
+    );
 }

@@ -164,6 +164,10 @@ pub struct ScriptedLockServer {
     unanswered_renewal: Mutex<Option<Bytes>>,
     lacking_branch: Mutex<Option<Bytes>>,
     handing_over_at_force: Mutex<Option<(usize, Bytes, Bytes, String)>>,
+    legacy_holders: Mutex<HashMap<String, String>>,
+    legacy_statuses: Mutex<usize>,
+    legacy_statuses_failing: Mutex<Option<(String, Status)>>,
+    statuses_gathering: Mutex<Option<Arc<tokio::sync::Barrier>>>,
 }
 
 /// When a lock a [`ScriptedLockServer`] renews expires, in Unix milliseconds.
@@ -171,6 +175,10 @@ pub const RENEWED_UNTIL: u64 = 1_800_000_000_000;
 
 /// When each lock a `Query` or a `Status` answers expires.
 pub const HELD_UNTIL: u64 = RENEWED_UNTIL - 1_000;
+
+/// The user a call comes from, in place of the one the server serves as.
+#[derive(Clone, Copy)]
+struct CallFrom(&'static str);
 
 fn locked<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -268,6 +276,12 @@ impl ScriptedLockServer {
     pub fn fail_status(&self) {
         self.failing_status
             .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Answers each causal `Status` stream only once `count` of them have opened, so that streams
+    /// that wait for one another never end.
+    pub fn gather_statuses(&self, count: usize) {
+        *locked(&self.statuses_gathering) = Some(Arc::new(tokio::sync::Barrier::new(count)));
     }
 
     /// Fails every request of both lock services with `status` from now on.
@@ -437,6 +451,23 @@ impl ScriptedLockServer {
         locked(&self.legacy_held).insert(path.to_owned());
     }
 
+    /// Holds the lock of the original service on `path` for the user `owner`, as its `Status`
+    /// answers. It answers a lock held for no user the test names as the caller's.
+    pub fn hold_legacy_for(&self, path: &str, owner: &str) {
+        locked(&self.legacy_holders).insert(path.to_owned(), owner.to_owned());
+        self.hold_legacy(path);
+    }
+
+    /// Fails with `status` each `Status` request of the original service that names `path`.
+    pub fn fail_legacy_statuses_of(&self, path: &str, status: Status) {
+        *locked(&self.legacy_statuses_failing) = Some((path.to_owned(), status));
+    }
+
+    /// How many `Status` requests the original service answered or failed.
+    pub fn legacy_statuses(&self) -> usize {
+        *locked(&self.legacy_statuses)
+    }
+
     /// The paths the original service holds the lock on, sorted.
     pub fn legacy_held(&self) -> Vec<String> {
         let mut held = Vec::from_iter(locked(&self.legacy_held).iter().cloned());
@@ -566,7 +597,26 @@ impl ScriptedLockServer {
     /// A gRPC lock client for `repository` over the server, served on a loopback listener for the
     /// rest of the test.
     pub async fn lock(self: &Arc<Self>, repository: RepositoryId) -> Arc<dyn Lock> {
-        let address = self.serve();
+        self.connect(repository, None).await
+    }
+
+    /// [`Self::lock`], whose every `Release` comes from the user `caller`, whoever the server
+    /// serves as.
+    pub async fn lock_as(
+        self: &Arc<Self>,
+        repository: RepositoryId,
+        caller: &'static str,
+    ) -> Arc<dyn Lock> {
+        self.connect(repository, Some(CallFrom(caller))).await
+    }
+
+    /// The client [`Self::lock`] answers, whose calls carry `from`.
+    async fn connect(
+        self: &Arc<Self>,
+        repository: RepositoryId,
+        from: Option<CallFrom>,
+    ) -> Arc<dyn Lock> {
+        let address = self.serve(from);
         let connection = crate::grpc::connect(Weak::new(), &format!("http://{address}"), false)
             .await
             .expect("connect to the lock server");
@@ -582,8 +632,8 @@ impl ScriptedLockServer {
     }
 
     /// Serves both lock services on a loopback listener for the rest of the test, in a task of
-    /// the process rather than of a call, and returns its address.
-    fn serve(self: &Arc<Self>) -> SocketAddr {
+    /// the process rather than of a call, each call carrying `from`, and returns its address.
+    fn serve(self: &Arc<Self>, from: Option<CallFrom>) -> SocketAddr {
         let incoming = TcpIncoming::bind("127.0.0.1:0".parse().expect("the loopback address"))
             .expect("bind a loopback listener");
         let address = incoming.local_addr().expect("the listener's address");
@@ -592,7 +642,12 @@ impl ScriptedLockServer {
             tonic::transport::Server::builder()
                 .add_service(CausalLockServiceServer::with_interceptor(
                     Serving(self.clone()),
-                    move |request| causal.admit(request),
+                    move |mut request: Request<()>| {
+                        if let Some(from) = from {
+                            request.extensions_mut().insert(from);
+                        }
+                        causal.admit(request)
+                    },
                 ))
                 .add_service(LegacyLockServiceServer::with_interceptor(
                     Serving(self.clone()),
@@ -989,6 +1044,10 @@ impl CausalLockService for Serving {
         request: Request<Streaming<v1::ReleaseRequest>>,
     ) -> Result<Response<Self::ReleaseStream>, Status> {
         let repository = repository_of(&request);
+        let caller = match request.extensions().get::<CallFrom>() {
+            Some(CallFrom(caller)) => (*caller).to_owned(),
+            None => locked(&self.0.caller).clone(),
+        };
         if let Some((file_id, branch, owner)) = locked(&self.0.handing_over).take() {
             self.0.hold_for(repository, file_id, branch, &owner);
         }
@@ -1000,7 +1059,6 @@ impl CausalLockService for Serving {
             let release = release?;
             let holder = stream_key(&mut branch, &release.branch, "branch")?;
             let mut held = locked(&self.0.held);
-            let caller = locked(&self.0.caller).clone();
             for entry in release.entries.iter().rev() {
                 let key = (repository, entry.file_id.clone());
                 let released = held.get(&key) == Some(&holder) && self.0.owner_of(&key) == caller;
@@ -1038,6 +1096,10 @@ impl CausalLockService for Serving {
             .load(std::sync::atomic::Ordering::SeqCst)
         {
             return Err(Status::unavailable("status is failing"));
+        }
+        let gathering = locked(&self.0.statuses_gathering).clone();
+        if let Some(gathering) = gathering {
+            gathering.wait().await;
         }
         let repository = repository_of(&request);
         let mut requests = request.into_inner();
@@ -1226,9 +1288,33 @@ impl LegacyLockService for Serving {
 
     async fn status(
         &self,
-        _request: Request<legacy::StatusRequest>,
+        request: Request<legacy::StatusRequest>,
     ) -> Result<Response<legacy::StatusResponse>, Status> {
-        Ok(Response::new(legacy::StatusResponse::default()))
+        *locked(&self.0.legacy_statuses) += 1;
+        let resources = request.into_inner().resources;
+        if let Some((path, status)) = &*locked(&self.0.legacy_statuses_failing)
+            && resources
+                .iter()
+                .any(|resource| resource.description == *path)
+        {
+            return Err(status.clone());
+        }
+        let held = locked(&self.0.legacy_held);
+        let holders = locked(&self.0.legacy_holders);
+        let caller = locked(&self.0.caller);
+        let locks = resources
+            .into_iter()
+            .filter(|resource| held.contains(&resource.description))
+            .map(|resource| legacy::Lock {
+                owner: holders
+                    .get(&resource.description)
+                    .unwrap_or(&caller)
+                    .clone(),
+                resource: Some(resource),
+                locked_at: None,
+            })
+            .collect();
+        Ok(Response::new(legacy::StatusResponse { locks }))
     }
 
     async fn unlock(

@@ -248,9 +248,13 @@ pub struct LoreLockFileReleaseArgs {
     /// Branch the locks were acquired on; empty for the current branch, and with `holder`, which
     /// takes no branch
     pub branch: LoreString,
-    /// Owner of the lock
+    /// User, by name or ID, whose locks alone to release; empty for no user. With `paths`, a file
+    /// on which the user holds no lock counts as one without a lock, and where the server can look
+    /// users up, the call fails before it releases any lock if no single user has the name and no
+    /// user the ID. Without `paths`, a forced release releases the locks the branch holds for the
+    /// user
     pub owner: LoreString,
-    /// Owner id of the lock
+    /// ID of that user, which counts in place of `owner` and isn't looked up; empty for none
     pub owner_id: LoreString,
     /// User, by name or ID, whose every lock in the repository a forced release releases through
     /// the causal lock service, on whichever branch holds it; empty for none. Needs a repository

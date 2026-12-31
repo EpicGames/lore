@@ -1623,6 +1623,64 @@ async fn released_files_that_cant_be_named_are_reported_by_id() {
     }
 }
 
+/// A status asks the repositories of its routes together, with one request each, and reports the
+/// locks of all of them. Where one can't be reached, it fails so and reports none.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_status_asks_the_repositories_together() {
+    let (first, second) = LORE_CONTEXT
+        .scope(setup_test_execution(), async {
+            (repository().await, repository().await)
+        })
+        .await;
+    let files = files(2);
+    let branch = BranchId::from([1; 16]);
+    let mut routes = Routes {
+        repositories: vec![
+            route_of(&first, branch, &files[..1]),
+            route_of(&second, branch, &files[1..]),
+        ],
+        no_entry: Vec::new(),
+    };
+    routes.repositories[1].entries[0].path = String::from("f1");
+    for served in [2, 1] {
+        let server = ScriptedLockServer::new();
+        server.gather_statuses(served);
+        for route in &routes.repositories {
+            server.hold(route.repository.id, route.entries[0].file_id, branch.into());
+        }
+        let protocol = HeldProtocol::holding_environment().serving_locks(
+            EnvironmentConfig::default(),
+            locks_for(&server, &routes.repositories[..served]).await,
+        );
+        let remote = Connection::detached_protocol(Arc::new(protocol));
+        let (status, events) = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            crate::helper::recorded(
+                LoreGlobalArgs::default(),
+                lore_revision::lock::causal_client::status(&remote, &routes),
+            ),
+        )
+        .await
+        .expect("the requests don't wait for one another");
+
+        let reported: Vec<String> = events
+            .iter()
+            .filter_map(|event| match event {
+                LoreEvent::LockFileStatus(data) => Some(data.path.to_string()),
+                _ => None,
+            })
+            .collect();
+        if served == 2 {
+            assert!(status.is_ok(), "{status:?}");
+            assert_eq!(reported, ["f0", "f1"]);
+        } else {
+            assert!(status.is_err_and(|failure| failure.is_disconnected()));
+            assert_eq!(reported, [] as [String; 0]);
+        }
+        assert_eq!(server.statuses().len(), served);
+    }
+}
+
 /// A renewal asks each repository of its routes on the route's branch, with one request each, and
 /// reports the files of all of them together. Where a repository can't be reached or refuses the
 /// renewal, it fails so, and reports the files of the repositories before it.
@@ -2161,6 +2219,28 @@ fn the_caller_s_locks_are_told_by_the_users_listed_together() {
         let mut kept = listed.clone();
         locks.retain_in(&mut kept, |owner| owner);
         assert_eq!(kept, own, "{user:?} {unauthenticated} {listed:?}");
+    }
+}
+
+/// A server is known to record the caller by the user they send where it authenticates its callers,
+/// and as `<unknown>` where it doesn't and they send no other user.
+#[test]
+fn the_name_a_server_records_the_caller_by_is_known_where_it_can_be_no_other() {
+    let unnamed = UNAUTHENTICATED_USER;
+    for (user, unauthenticated, asked, known) in [
+        ("alice", false, "alice", true),
+        ("alice", false, unnamed, false),
+        ("alice", true, "alice", false),
+        ("alice", true, unnamed, false),
+        ("", true, unnamed, true),
+        (unnamed, true, unnamed, true),
+    ] {
+        let own = OwnLocks {
+            user: user.to_owned(),
+            unauthenticated,
+        };
+        let case = format!("{user:?} {unauthenticated} {asked}");
+        assert_eq!(own.is_recorded_as(asked), known, "{case}");
     }
 }
 

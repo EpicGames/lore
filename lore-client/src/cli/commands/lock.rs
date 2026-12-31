@@ -46,7 +46,7 @@ pub enum LockFileCommands {
     /// it. With --force, it leaves out no path, so it locks a file outside your view, and fails for
     /// one your revision doesn't hold. With --from and no paths, it moves the branch's locks
     /// whether or not your view holds the files. Against a server that doesn't serve causal locks,
-    /// or with --dry-run, what you've staged decides in place of your revision
+    /// or in a dry run that names paths, what you've staged decides in place of your revision
     Acquire(FileLockAcquireArgs),
 
     /// Get lock status on file(s)
@@ -78,11 +78,13 @@ pub enum LockFileCommands {
     /// causal locks, what you've staged decides in place of your revision.
     ///
     /// With --force, release the locks on the paths, or with no paths every lock the branch holds,
-    /// whoever holds them. Against a server that serves causal locks, releasing the caller's own
-    /// locks needs only that the caller holds them; releasing another user's needs a repository
-    /// Owner or Admin. On a server without authentication, which records every caller as one user,
-    /// every lock counts as the caller's own. With paths, it reads each file's lock first, and a
-    /// lock of the caller's that changes hands before its release stays held, left out of "Lock
+    /// whoever holds them, unless --owner names a user. Against a server that serves causal locks,
+    /// releasing the caller's own locks needs only that the caller holds them; releasing another
+    /// user's needs a repository Owner or Admin. On a server without authentication, which records
+    /// every caller as one user, every lock counts as the caller's own, but such a server refuses a
+    /// release of paths for another named user it records a lock for. With paths, against a server
+    /// that serves causal locks, it reads each file's lock first, and a lock of the caller's, or
+    /// with --owner any lock, that changes hands before its release stays held, left out of "Lock
     /// released on files:" and of the count of locks released. With no paths, a listed lock that
     /// moves to another branch, or to a user other than the one --owner names, before its release
     /// stays held and is left out likewise. With no paths, or with --holder, it releases only the
@@ -198,7 +200,22 @@ pub struct FileLockReleaseArgs {
         value_parser = clap::builder::NonEmptyStringValueParser::new()
     )]
     branch: Option<String>,
-    /// Owner of the lock
+    /// Release only the locks this user, by name or ID, holds: on the paths, or with --force and no
+    /// paths, those the branch holds. A file on which the user holds no lock counts as one without
+    /// a lock
+    ///
+    /// Beside paths, your own ID, and the username your login's token carries, always name you. For
+    /// any other, the command fails before it releases any lock where no single user has the name
+    /// and no user the ID; where the server can't look users up, it's taken as an ID, unless it's
+    /// the display name that token carries. Without paths, a name the server doesn't know is taken
+    /// as an ID.
+    ///
+    /// Against a server that serves causal locks, the locks of another user need --force. On one
+    /// without authentication, so do the locks it records for `<unknown>`, which can be yours,
+    /// unless you run without an identity or with an identity token alone.
+    /// Against a server that doesn't serve them, the command reads the locks on the paths first:
+    /// one that passes to another user around that read can still be released, and one taken just
+    /// before it can be missed
     #[clap(
         long,
         value_name = "owner",

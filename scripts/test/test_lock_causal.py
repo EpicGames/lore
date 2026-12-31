@@ -12,7 +12,13 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from error_types import INVALID_ARGUMENTS, LOCK_CONTENTION, LOCK_NOT_FOUND, LoreException
+from error_types import (
+    INVALID_ARGUMENTS,
+    LOCK_CONTENTION,
+    LOCK_NOT_FOUND,
+    NOT_AUTHORIZED,
+    LoreException,
+)
 from grpc_probe import call, repository_metadata
 from lore_parsers import parse_jsonl, parse_lock_release, split_left_out
 from lore_server import (
@@ -28,7 +34,7 @@ from protobuf_wire import (
     field_string,
     parse_fields,
 )
-from test_utils import view_file
+from test_utils import unsigned_identity_token, view_file
 
 from lore import Lore
 
@@ -95,6 +101,18 @@ def unsigned_identity_server(request, tmp_path_factory, lore_server_executable_p
     """A server that serves causal locks and records each caller under the identity it sends."""
     yield from serve_causal_locks(
         request, tmp_path_factory, lore_server_executable_path, {TRUST_UNSIGNED_SETTING: "true"}
+    )
+
+
+@pytest.fixture(scope="module")
+def original_identity_server(request, tmp_path_factory, lore_server_executable_path):
+    """A server that serves the original lock service alone and records each caller under the
+    identity it sends."""
+    yield from serve_causal_locks(
+        request,
+        tmp_path_factory,
+        lore_server_executable_path,
+        {CAUSAL_LOCKS_SETTING: "false", TRUST_UNSIGNED_SETTING: "true"},
     )
 
 
@@ -204,6 +222,76 @@ def test_a_forced_release_without_authentication_releases_the_callers_own_locks(
     assert held(repo, ["art/a.psd", "art/b.psd"]) == ["art/b.psd"]
     assert released_counts(repo.run(["lock", "release"], force=True)) == [1]
     assert held(repo, ["art/a.psd", "art/b.psd"]) == []
+
+
+@pytest.mark.smoke
+@pytest.mark.parametrize("force", [False, True], ids=["unforced", "forced"])
+@pytest.mark.parametrize("server", ["unsigned_identity_server", "original_identity_server"])
+def test_a_release_of_paths_for_a_user_keeps_the_locks_of_others(
+    server, force, request, new_lore_repo
+):
+    """Through either lock service, a release of a user's own locks, named by owner beside the
+    paths, releases those the user holds and keeps the lock another user holds. A file without a
+    lock isn't listed, and a user who holds none of the locks is told that there is none."""
+    repo: Lore = new_lore_repo(remote_url=request.getfixturevalue(server).remote_url)
+    repo.repository_metadata_set(["unmergeable", "psd"])
+    paths = [f"art/{name}.psd" for name in "abc"]
+    repo.write_commit_push("Art", {path: "art\n" for path in paths})
+    repo.lock_acquire(paths[0], identity="alice")
+    repo.lock_acquire(paths[1], identity="bob")
+
+    output = repo.lock_release(paths, owner="carol", identity="alice", force=force, json=True)
+    [release] = parse_jsonl(output, "lockFileReleaseBegin")
+    assert (release["count"], bool(release["notFound"])) == (0, True)
+    assert held(repo, paths) == paths[:2]
+
+    release = repo.lock_release(paths, owner="alice", identity="alice", force=force)
+    assert release.released == paths[:1]
+    assert held(repo, paths) == paths[1:2]
+
+
+@pytest.mark.smoke
+def test_a_forced_release_for_another_user_without_authentication_is_refused(
+    unsigned_identity_server, new_lore_repo
+):
+    """Against a causal lock server without authentication, which lets no caller release another
+    user's lock, a forced release for another user fails and keeps the lock."""
+    repo: Lore = new_lore_repo(remote_url=unsigned_identity_server.remote_url)
+    repo.repository_metadata_set(["unmergeable", "psd"])
+    repo.write_commit_push("Art", {"art/a.psd": "a\n"})
+    repo.lock_acquire("art/a.psd", identity="bob")
+
+    release = lambda: repo.lock_release("art/a.psd", owner="bob", identity="alice", force=True)
+    assert failed_with(release) == NOT_AUTHORIZED
+    assert held(repo, ["art/a.psd"]) == ["art/a.psd"]
+
+
+@pytest.mark.smoke
+@pytest.mark.parametrize(
+    ("server", "own"),
+    [("causal_server", []), ("unsigned_identity_server", ["art/a.psd"])],
+    ids=["one_user", "unsigned_identities"],
+)
+def test_a_release_for_the_identity_sent_keeps_the_locks_of_unknown(
+    server, own, request, new_lore_repo
+):
+    """Against a causal lock server without authentication, a release for the identity the caller
+    sends keeps the locks recorded for `<unknown>`, which on a server that reads no identity are
+    all of them, and a forced release for `<unknown>` releases those."""
+    repo: Lore = new_lore_repo(remote_url=request.getfixturevalue(server).remote_url)
+    repo.repository_metadata_set(["unmergeable", "psd"])
+    paths = ["art/a.psd", "art/b.psd"]
+    repo.write_commit_push("Art", {path: "art\n" for path in paths})
+    repo.lock_acquire(paths[0], identity="alice")
+    repo.lock_acquire(paths[1], identity="<unknown>")
+    unknown = [path for path in paths if path not in own]
+
+    assert repo.lock_release(paths, owner="alice", identity="alice").released == own
+    assert held(repo, paths) == unknown
+    token = unsigned_identity_token("alice")
+    release = repo.lock_release(paths, owner="<unknown>", access_token=token, force=True)
+    assert release.released == unknown
+    assert held(repo, paths) == []
 
 
 @pytest.mark.own_vfs("links a repository, which a virtual clone does not hold")

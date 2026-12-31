@@ -196,7 +196,7 @@ const INVENTORY: &[(&str, &str, &str, Form, usize, Owner)] = &[
     ("lore-revision/src/instance.rs", "remove_leftover_clones", "lore_spawn_blocking!", Form::Direct, 2, Call),
     ("lore-revision/src/lock/file/acquire.rs", "acquire_original", "lore_spawn!", Form::Direct, 1, Call),
     ("lore-revision/src/lock/file/release.rs", "unlock_original", "lore_spawn!", Form::Direct, 1, Call),
-    ("lore-revision/src/lock/file/status.rs", "status_original", "lore_spawn!", Form::Direct, 1, Call),
+    ("lore-revision/src/lock/file/status.rs", "read_original", "lore_spawn!", Form::Direct, 1, Call),
     ("lore-revision/src/merge.rs", "merge3_text_in_operation", "lore_spawn!", Form::Direct, 3, Call),
     ("lore-revision/src/metadata/set.rs", "set_file", "lore_spawn!", Form::Direct, 1, Call),
     ("lore-revision/src/progress.rs", "start", "lore_spawn!", Form::Direct, 1, Call),

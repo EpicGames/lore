@@ -1342,6 +1342,21 @@ def test_cli_lock_operations_follow_the_grant(auth_env, make_actor):
 
 
 @pytest.mark.smoke
+def test_cli_releases_the_callers_lock_by_the_name_status_shows(auth_env, make_actor):
+    """`lore lock status` shows the caller's username, which the auth service's
+    lookup by display name doesn't know, and a release takes it as the owner."""
+    owner = provision_owner(auth_env, make_actor, "user1", USER1)
+    commit_file(owner.repo, "locked.txt", "content")
+    owner.repo.lock_acquire("locked.txt")
+    [lock] = owner.repo.lock_status("locked.txt")
+    assert lock.owner == USER1.preferred_username
+
+    released = owner.repo.lock_release("locked.txt", owner=lock.owner).released
+
+    assert released == ["locked.txt"]
+
+
+@pytest.mark.smoke
 def test_cli_admin_grant_releases_anothers_lock(auth_env, make_actor):
     """The unlock elevation end to end: `admin` on the partition lets a
     member's `lore lock release` take down the owner's lock, which is the

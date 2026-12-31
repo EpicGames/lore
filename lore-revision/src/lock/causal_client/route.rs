@@ -137,12 +137,13 @@ struct Mount {
 /// Routes `paths` as [`route_files`] does, and reads the scope of each repository's branch.
 ///
 /// Beside what [`route_files`] costs, each repository costs one read of the branch's metadata for
-/// its scope, at most [`SCOPE_LOOKUPS`] at once, in the repositories' order ([`in_order_bounded`]),
-/// and one repository's read in place. Where the local store holds no metadata for the branch, as
-/// for a branch the instance never synchronized, the scope is the one the remote's metadata records
-/// ([`routed_scope`]): that miss costs one `BranchMetadataGet`, one read of the metadata blob and
-/// one local write; a branch the remote doesn't hold either fails as `BranchNotFound`, and a
-/// failure to reach the remote or to read from it fails with that failure's error.
+/// its scope, at most [`REPOSITORIES_AT_ONCE`] at once, in the repositories' order
+/// ([`in_order_bounded`]), and one repository's read in place. Where the local store holds no
+/// metadata for the branch, as for a branch the instance never synchronized, the scope is the one
+/// the remote's metadata records ([`routed_scope`]): that miss costs one `BranchMetadataGet`, one
+/// read of the metadata blob and one local write; a branch the remote doesn't hold either fails as
+/// `BranchNotFound`, and a failure to reach the remote or to read from it fails with that failure's
+/// error.
 pub async fn route(
     repository: &Arc<RepositoryContext>,
     tree: &Arc<State>,
@@ -228,17 +229,16 @@ pub async fn route_files(
     Ok(routes)
 }
 
-/// The most scope lookups [`route`] runs at once: on a cold cache each costs a `BranchMetadataGet`
-/// and a write to the local store.
+/// The most repositories a lock command asks at once, for their scopes or their locks.
 #[lore_macro::test_pub]
-const SCOPE_LOOKUPS: usize = 8;
+const REPOSITORIES_AT_ONCE: usize = 8;
 
-/// Runs `lookup` for each index below `count`, at most [`SCOPE_LOOKUPS`] at once, and hands each
-/// result to `done` with its index, in index order. After a failure it starts no more, and once
-/// the lookups in flight have finished it returns the first failure. Allocates one task per lookup
-/// and the queue that orders them.
+/// Runs `lookup` for each index below `count`, at most [`REPOSITORIES_AT_ONCE`] at once, and hands
+/// each result to `done` with its index, in index order. After a failure it starts no more, and
+/// once the lookups in flight have finished it returns the first failure. Allocates one task per
+/// lookup and the queue that orders them.
 #[lore_macro::test_pub]
-async fn in_order_bounded<T, E, Fut>(
+pub(super) async fn in_order_bounded<T, E, Fut>(
     count: usize,
     mut lookup: impl FnMut(usize) -> Fut,
     mut done: impl FnMut(usize, T),
@@ -250,7 +250,7 @@ where
     let mut next = 0;
     let mut failure = None;
     loop {
-        while failure.is_none() && next < count && lookups.len() < SCOPE_LOOKUPS {
+        while failure.is_none() && next < count && lookups.len() < REPOSITORIES_AT_ONCE {
             let at = next;
             lookups.push_back(futures::FutureExt::map(lookup(at), move |found| {
                 (at, found)

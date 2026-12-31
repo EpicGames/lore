@@ -30,11 +30,15 @@ use tonic::Status;
 use crate::call::test_support::recording_callback;
 
 mod moves;
+mod release_owner;
 mod release_view;
 mod renew;
 
 /// The authentication address of the remote of a test that runs against an authenticating server.
 const AUTH_URL: &str = "ucs-auth://auth.invalid";
+
+/// The address the remote of a test serves its locks at, which isn't the remote's own.
+const LOCK_URL: &str = "test-locks://locks.invalid";
 
 /// The access token of the user whose ID is `alice` and whose display name is `Alice`:
 /// `{"iss":"lore","sub":"alice","name":"Alice","exp":2000000000,"aud":["example.com"]}`. A remote
@@ -55,7 +59,8 @@ const PATHS: [&str; 2] = ["dir0/file0.txt", "dir1/file1.txt"];
 
 /// An instance at `root` of a repository of its own holding a committed file at each of
 /// [`PATHS`], whose remote advertises `config`, and [`AUTH_URL`] where `authenticated`, serves the
-/// lock services of `server` for the repository, and holds no metadata of a branch.
+/// lock services of `server` for the repository at [`LOCK_URL`] alone, and holds no metadata of a
+/// branch.
 async fn instance_locking(
     root: &std::path::Path,
     config: EnvironmentServerConfig,
@@ -90,15 +95,20 @@ async fn instance_holding_its_remote(
         .serving_revision(move || revision.clone())
         .serving_locks(
             EnvironmentConfig {
-                endpoint: authenticated.then(|| lore_transport::types::Endpoint {
-                    auth_url: Some(AUTH_URL.to_string()),
+                endpoint: Some(lore_transport::types::Endpoint {
+                    auth_url: authenticated.then(|| AUTH_URL.to_string()),
+                    lock_url: Some(LOCK_URL.to_string()),
                     ..Default::default()
                 }),
                 config: Some(config),
                 ..EnvironmentConfig::default()
             },
             vec![(repository, server.lock(repository).await)],
-        );
+        )
+        .serving_unnamed_locks(vec![(
+            repository,
+            server.lock_as(repository, UNAUTHENTICATED_USER).await,
+        )]);
     let protocol = Arc::new(protocol);
     crate::check_sweep::name_the_remote(root, protocol.clone());
     protocol
@@ -1226,49 +1236,56 @@ async fn a_forced_release_of_the_branch_leaves_a_lock_that_moved_to_another_bran
     assert_eq!(released.len(), 1);
 }
 
-/// A forced release of the branch's locks held for one user, named by `owner_id`, leaves held a
-/// listed lock that passes to another user as the `ForceRelease` arrives, and leaves it out of the
-/// release report; the user's other lock is released and reported.
+/// A forced release for one user, named by `owner_id`, of the locks on named files or of every lock
+/// the branch holds for that user, leaves held one that passes to another user as the
+/// `ForceRelease` arrives, and leaves it out of the release report; the user's other lock is
+/// released and reported.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_forced_release_of_a_users_locks_leaves_a_lock_that_passed_to_another_user() {
-    let root = TempDir::new("lore-lock-force-owner-passed-");
-    let server = ScriptedLockServer::new();
-    server.serve_as("test-identity");
-    instance_holding(root.path(), &server, true).await;
-    let acquisition = &server.acquisitions()[0];
-    let repository = acquisition.repository;
-    let passed = acquisition.entries[0].file_id.clone();
-    let kept = acquisition.entries[1].file_id.clone();
-    let branch = server
-        .holder(repository, &passed)
-        .expect("the lock is held");
-    server.hold_for(repository, passed.clone(), branch.clone(), "someone");
-    server.hold_for(repository, kept.clone(), branch.clone(), "someone");
-    server.hand_over_at_force_release(0, passed.clone(), branch.clone(), "another");
+    for paths in [true, false] {
+        let root = TempDir::new("lore-lock-force-owner-passed-");
+        let server = ScriptedLockServer::new();
+        server.serve_as("test-identity");
+        instance_holding(root.path(), &server, true).await;
+        let acquisition = &server.acquisitions()[0];
+        let repository = acquisition.repository;
+        let passed = acquisition.entries[0].file_id.clone();
+        let kept = acquisition.entries[1].file_id.clone();
+        let branch = server
+            .holder(repository, &passed)
+            .expect("the lock is held");
+        server.hold_for(repository, passed.clone(), branch.clone(), "someone");
+        server.hold_for(repository, kept.clone(), branch.clone(), "someone");
+        server.hand_over_at_force_release(0, passed.clone(), branch.clone(), "another");
 
-    let (status, totals, released) = force_release_with(
-        root.path(),
-        lore::lock::LoreLockFileReleaseArgs {
-            paths: LoreArray::default(),
-            branch: LoreString::default(),
-            owner: LoreString::default(),
-            owner_id: LoreString::from("someone"),
-            holder: LoreString::default(),
-        },
-        false,
-    )
-    .await;
+        let (status, totals, released) = force_release_with(
+            root.path(),
+            lore::lock::LoreLockFileReleaseArgs {
+                paths: if paths {
+                    named_paths(root.path())
+                } else {
+                    LoreArray::default()
+                },
+                branch: LoreString::default(),
+                owner: LoreString::default(),
+                owner_id: LoreString::from("someone"),
+                holder: LoreString::default(),
+            },
+            false,
+        )
+        .await;
 
-    assert_eq!(status, 0);
-    assert_eq!(server.force_releases(), 1);
-    assert_eq!(server.holder(repository, &passed), Some(branch));
-    assert_eq!(
-        server.owner(repository, &passed).as_deref(),
-        Some("another")
-    );
-    assert!(server.holder(repository, &kept).is_none());
-    assert_eq!(totals, [1]);
-    assert_eq!(released.len(), 1);
+        assert_eq!(status, 0, "with paths: {paths}");
+        assert_eq!(server.force_releases(), 1);
+        assert_eq!(server.holder(repository, &passed), Some(branch));
+        assert_eq!(
+            server.owner(repository, &passed).as_deref(),
+            Some("another")
+        );
+        assert!(server.holder(repository, &kept).is_none());
+        assert_eq!(totals, [1]);
+        assert_eq!(released.len(), 1);
+    }
 }
 
 /// Against a server without authentication, which records every caller as one user, a forced

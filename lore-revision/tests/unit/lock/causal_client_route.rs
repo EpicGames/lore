@@ -16,8 +16,8 @@ use lore_revision::link::LinkFlags;
 use lore_revision::lock::causal_client::moves::check_source_scope;
 use lore_revision::lock::causal_client::route::LockEntry;
 use lore_revision::lock::causal_client::route::NoEntry;
+use lore_revision::lock::causal_client::route::REPOSITORIES_AT_ONCE;
 use lore_revision::lock::causal_client::route::RouteError;
-use lore_revision::lock::causal_client::route::SCOPE_LOOKUPS;
 use lore_revision::lock::causal_client::route::in_file_order;
 use lore_revision::lock::causal_client::route::in_order_bounded;
 use lore_revision::lock::causal_client::route::route;
@@ -1181,12 +1181,12 @@ async fn counted_lookup(
     if failing == Some(at) { Err(at) } else { Ok(at) }
 }
 
-/// The scope lookups of more owning repositories than [`SCOPE_LOOKUPS`] run at most that many at
-/// once and answer in the repositories' order; after a failure no more start, and those already
-/// started end before the failure returns.
+/// The scope lookups of more owning repositories than [`REPOSITORIES_AT_ONCE`] run at most that
+/// many at once and answer in the repositories' order; after a failure no more start, and those
+/// already started end before the failure returns.
 #[tokio::test(flavor = "multi_thread")]
 async fn scope_lookups_run_bounded_in_the_repositories_order() {
-    let count = SCOPE_LOOKUPS * 2 + 1;
+    let count = REPOSITORIES_AT_ONCE * 2 + 1;
     let (in_flight, peak, ended) = (
         AtomicUsize::new(0),
         AtomicUsize::new(0),
@@ -1201,7 +1201,7 @@ async fn scope_lookups_run_bounded_in_the_repositories_order() {
     )
     .await
     .expect("every lookup succeeds");
-    assert_eq!(peak.load(Ordering::Relaxed), SCOPE_LOOKUPS);
+    assert_eq!(peak.load(Ordering::Relaxed), REPOSITORIES_AT_ONCE);
     assert_eq!(answered, (0..count).map(|at| (at, at)).collect::<Vec<_>>());
 
     let (in_flight, peak, ended) = (

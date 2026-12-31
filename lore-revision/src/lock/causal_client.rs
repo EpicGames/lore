@@ -573,22 +573,41 @@ pub(crate) fn not_acquired_event(
 
 /// Releases the locks each route of `routes` names that its branch holds for the caller, through
 /// `Release` on `remote`, one repository after another ([`in_each_repository`]), and reports those
-/// released ([`emit_released`]), where it didn't fail before it released any.
+/// released ([`emit_released`]), where it didn't fail before it released any. With `owner`, it
+/// reads the locks of each route first, through one `Status` stream, and asks for the release of
+/// those the branch holds for that user alone, and for none where there is none.
 pub async fn release(
     remote: &Arc<Connection>,
     routes: &Routes,
+    owner: Option<&str>,
 ) -> Result<(), lore_transport::CausalLockError> {
-    let done = in_each_repository(remote, routes, |lock, route| async move {
-        let ids = FileIds::of(route.entries.iter());
-        let entries: Vec<v1::Entry> = route
-            .entries
-            .iter()
-            .enumerate()
-            .map(|(at, entry)| v1::Entry {
-                file_id: ids.get(at),
-                node_id: entry.node_id,
-            })
-            .collect();
+    let done = in_each_repository(remote, false, routes, |lock, route| async move {
+        let entries: Vec<v1::Entry> = if let Some(owner) = owner {
+            match statuses(lock.as_ref(), route).await {
+                Ok(statuses) => statuses
+                    .into_iter()
+                    .filter(|status| {
+                        status.holder_owner == owner && status.holder == route.branch.as_ref()
+                    })
+                    .filter_map(|status| {
+                        entry_of(&route.entries, &status.file_id).map(|at| v1::Entry {
+                            file_id: status.file_id,
+                            node_id: route.entries[at].node_id,
+                        })
+                    })
+                    .collect(),
+                Err(err) => return (Vec::new(), Err(err)),
+            }
+        } else {
+            let ids = FileIds::of(route.entries.iter());
+            let entries = route.entries.iter().enumerate();
+            entries
+                .map(|(at, entry)| v1::Entry {
+                    file_id: ids.get(at),
+                    node_id: entry.node_id,
+                })
+                .collect()
+        };
         let mut paths = Vec::new();
         let result = release_held(
             lock.as_ref(),
@@ -615,10 +634,10 @@ pub async fn caller_user(remote: &Connection) -> Option<String> {
     Some(execution_context().user_id().await)
 }
 
-/// The users whose locks are the caller's own to move or renew, as the server names them.
+/// The users whose locks are the caller's own to move, renew or release, as the server names them.
 #[derive(Clone, Debug, Default)]
 pub struct OwnLocks {
-    /// The user the connection to the server acts as, empty where it sends none.
+    /// The user the requests to the server name, empty where they name none.
     pub user: String,
     /// Whether the server authenticates no caller, so that a lock held for
     /// [`UNAUTHENTICATED_USER`] is the caller's too. One held for another identity, which such a
@@ -630,7 +649,7 @@ impl OwnLocks {
     /// The caller's own locks on `remote`, read with no call.
     pub fn of(remote: &Connection) -> Self {
         Self {
-            user: remote.identity().to_owned(),
+            user: remote.sent_identity(),
             unauthenticated: remote.auth_url().is_empty(),
         }
     }
@@ -639,6 +658,26 @@ impl OwnLocks {
     /// user.
     pub fn recorded(&self) -> Option<&str> {
         (!self.unauthenticated).then_some(self.user.as_str())
+    }
+
+    /// Whether `user` can name the caller alone: the user the requests name, or
+    /// [`UNAUTHENTICATED_USER`] where it sends none. Unlike [`Self::holds`], it answers `false` for
+    /// [`UNAUTHENTICATED_USER`] where the caller sends a user: a server that authenticates no
+    /// caller may record the caller so, and one that trusts unsigned identities records others so.
+    pub fn is_caller(&self, user: &str) -> bool {
+        if self.user.is_empty() {
+            user == UNAUTHENTICATED_USER
+        } else {
+            user == self.user
+        }
+    }
+
+    /// Whether the server is known to record the caller as `user`. One that authenticates its
+    /// callers records the user their requests name. One that doesn't can record a caller that
+    /// sends a user as that user or as [`UNAUTHENTICATED_USER`], and records one that sends none,
+    /// or [`UNAUTHENTICATED_USER`] itself, as [`UNAUTHENTICATED_USER`].
+    pub fn is_recorded_as(&self, user: &str) -> bool {
+        self.is_caller(user) && (!self.unauthenticated || user == UNAUTHENTICATED_USER)
     }
 
     /// Whether a lock held for `owner` is the caller's.
@@ -678,28 +717,34 @@ impl OwnLocks {
     }
 }
 
-/// Releases the locks on the files each route of `routes` names, whoever holds them, as one
-/// `Status` stream on `remote` reads them for the route: those held for `caller` through `Release`
-/// on their holder branch, which needs only that the caller holds them, and the others through
-/// `ForceRelease` in the route's scope, which needs `Owner` or `Admin`. With no `caller`, every
-/// lock goes through `Release` ([`caller_user`]). A file with no lock is left alone. A lock of
-/// `caller` that changes hands between the read and its `Release` is answered not released and
-/// stays held, and the release report leaves it out. Releases and reports as [`release`] does.
+/// Releases the locks on the files each route of `routes` names, those held for `owner` where it is
+/// given and whoever holds them otherwise, as one `Status` stream on `remote` reads them for the
+/// route: those held for `caller` through `Release` on their holder branch, which needs only that
+/// the caller holds them, and the others through `ForceRelease` in the route's scope, which needs
+/// `Owner` or `Admin`. With no `caller`, every lock goes through `Release` ([`caller_user`]), sent
+/// without an identity for the `owner` [`UNAUTHENTICATED_USER`], as whom a server without
+/// authentication then records the caller. A file with no lock, or none held for `owner`, is left
+/// alone. A lock of `caller`, or with `owner` any lock, that passes to another user between the
+/// read and its release stays held, and the release report leaves it out. Releases and reports as
+/// [`release`] does.
 pub async fn force_release(
     remote: &Arc<Connection>,
     routes: &Routes,
     caller: Option<&str>,
+    owner: Option<&str>,
 ) -> Result<(), lore_transport::CausalLockError> {
-    let done = in_each_repository(remote, routes, |lock, route| async move {
-        let files = status_requests(route.scope, FileIds::of(route.entries.iter()).iter());
-        let statuses = match lock.causal_status(&files).await {
+    let unnamed = caller.is_none()
+        && owner == Some(UNAUTHENTICATED_USER)
+        && !OwnLocks::of(remote).is_recorded_as(UNAUTHENTICATED_USER);
+    let done = in_each_repository(remote, unnamed, routes, |lock, route| async move {
+        let statuses = match statuses(lock.as_ref(), route).await {
             Ok(statuses) => statuses,
             Err(err) => return (Vec::new(), Err(err)),
         };
         let mut own: Vec<(BranchId, Vec<v1::Entry>)> = Vec::new();
         let mut others = Vec::new();
         for status in statuses {
-            if status.holder.is_empty() {
+            if status.holder.is_empty() || owner.is_some_and(|owner| status.holder_owner != owner) {
                 continue;
             }
             let Some(at) = entry_of(&route.entries, &status.file_id) else {
@@ -722,7 +767,7 @@ pub async fn force_release(
         let others = (!others.is_empty()).then(|| v1::ForceReleaseRequest {
             scope_id: route.scope.into(),
             file_ids: others,
-            owner: String::new(),
+            owner: owner.unwrap_or_default().to_owned(),
             branch: Bytes::new(),
         });
         let mut paths = Vec::new();
@@ -786,12 +831,23 @@ pub(crate) async fn release_own_then_others(
     result
 }
 
+/// What `lock` answers of the lock on each file of `route`, as one `Status` stream reads them.
+async fn statuses(
+    lock: &dyn lore_transport::Lock,
+    route: &route::OwningRepository,
+) -> Result<Vec<v1::StatusResponse>, lore_transport::CausalLockError> {
+    let files = status_requests(route.scope, FileIds::of(route.entries.iter()).iter());
+    lock.causal_status(&files).await
+}
+
 /// Runs `act` for each route of `routes`, one repository after another, on the lock service
-/// `remote` connects for it, `act` answering what it did, before a failure included, and how it
-/// ended. Answers what each did, together, and how the last ended: a failure stops at its
-/// repository, and is all it answers where nothing was done before it.
+/// `remote` connects for it, without an identity where `unnamed`, `act` answering what it did,
+/// before a failure included, and how it ended. Answers what each did, together, and how the last
+/// ended: a failure stops at its repository, and is all it answers where nothing was done before
+/// it.
 async fn in_each_repository<'a, T, F, Fut>(
     remote: &Arc<Connection>,
+    unnamed: bool,
     routes: &'a Routes,
     act: F,
 ) -> Result<(Vec<T>, Result<(), lore_transport::CausalLockError>), lore_transport::CausalLockError>
@@ -802,7 +858,7 @@ where
     let mut done = Vec::new();
     for route in &routes.repositories {
         let (acted, result) = match check_cancelled() {
-            Ok(()) => match connect(remote, route).await {
+            Ok(()) => match connect(remote, unnamed, route).await {
                 Ok(lock) => act(lock, route).await,
                 Err(err) => (Vec::new(), Err(err)),
             },
@@ -820,15 +876,19 @@ where
     Ok((done, Ok(())))
 }
 
-/// The lock service of the repository of `route` on `remote`.
+/// The lock service of the repository of `route` on `remote`, for a caller that sends no identity
+/// where `unnamed`.
 async fn connect(
     remote: &Arc<Connection>,
+    unnamed: bool,
     route: &route::OwningRepository,
 ) -> Result<Arc<dyn lore_transport::Lock>, lore_transport::CausalLockError> {
-    remote
-        .lock(route.repository.id)
-        .await
-        .forward::<lore_transport::CausalLockError>("connecting to the lock service")
+    let lock = if unnamed {
+        remote.lock_without_identity(route.repository.id).await
+    } else {
+        remote.lock(route.repository.id).await
+    };
+    lock.forward::<lore_transport::CausalLockError>("connecting to the lock service")
 }
 
 /// The path `route` names the file of `file_id` by.
@@ -879,17 +939,18 @@ pub async fn renew(
     remote: &Arc<Connection>,
     routes: &Routes,
 ) -> Result<bool, lore_transport::CausalLockError> {
-    let (mut answered, result) = in_each_repository(remote, routes, |lock, route| async move {
-        let file_ids: Vec<Context> = route.entries.iter().map(|entry| entry.file_id).collect();
-        match renew_on(lock.as_ref(), route.branch, &file_ids).await {
-            Ok(expiries) => {
-                let paths = route.entries.iter().map(|entry| entry.path.as_str());
-                (paths.zip(expiries).collect(), Ok(()))
+    let (mut answered, result) =
+        in_each_repository(remote, false, routes, |lock, route| async move {
+            let file_ids: Vec<Context> = route.entries.iter().map(|entry| entry.file_id).collect();
+            match renew_on(lock.as_ref(), route.branch, &file_ids).await {
+                Ok(expiries) => {
+                    let paths = route.entries.iter().map(|entry| entry.path.as_str());
+                    (paths.zip(expiries).collect(), Ok(()))
+                }
+                Err(err) => (Vec::new(), Err(err)),
             }
-            Err(err) => (Vec::new(), Err(err)),
-        }
-    })
-    .await?;
+        })
+        .await?;
     let all = emit_renewed(&mut answered);
     result.map(|()| all)
 }
@@ -1014,26 +1075,17 @@ pub async fn status(
     for (path, _) in &routes.no_entry {
         emit_path_ignore(path).await;
     }
-    let mut held = Vec::new();
-    for route in &routes.repositories {
-        check_cancelled()?;
-        held.extend(
-            held_locks(remote, route)
-                .await?
-                .into_iter()
-                .map(|lock| (lock.path, lock.owner, lock.acquired_at)),
-        );
-    }
+    let mut held = locks_on_routes(remote, routes, |_, status| status.confirmed).await?;
     held.sort();
     event::LoreEvent::LockFileStatusBegin(LoreLockFileStatusBeginEventData {
         count: held.len() as u64,
     })
     .send();
-    for (path, owner, locked_at) in held {
+    for lock in held {
         event::LoreEvent::LockFileStatus(LoreLockFileStatusEventData {
-            path: path.into(),
-            owner: LoreString::from(&owner),
-            locked_at,
+            path: lock.path.into(),
+            owner: LoreString::from(&lock.owner),
+            locked_at: lock.acquired_at,
         })
         .send();
     }
@@ -1052,19 +1104,50 @@ pub struct ListedLock {
     pub expires_at: u64,
 }
 
-/// Each lock held, confirmed, on a file of `route`, as one `Status` stream on `remote` reads it,
-/// named by the path `route` names its file by. A reservation is left out.
+/// Each lock or reservation on a file of `routes` that `keep` keeps by its route and its answer, in
+/// the order of the repositories, whose `Status` streams run together, bounded
+/// ([`route::in_order_bounded`]). Allocates one task for each repository. Fails as the first of
+/// them that fails.
+pub(crate) async fn locks_on_routes(
+    remote: &Arc<Connection>,
+    routes: &Routes,
+    keep: impl Fn(&route::OwningRepository, &v1::StatusResponse) -> bool,
+) -> Result<Vec<ListedLock>, lore_transport::CausalLockError> {
+    let mut locks = Vec::new();
+    route::in_order_bounded(
+        routes.repositories.len(),
+        |at| {
+            let route = &routes.repositories[at];
+            locks_on_route(remote, route, |status| keep(route, status))
+        },
+        |_, found| locks.extend(found),
+    )
+    .await?;
+    Ok(locks)
+}
+
+/// Each lock held, confirmed, on a file of `route`, as [`locks_on_route`] reads it. A reservation
+/// is left out.
 pub async fn held_locks(
     remote: &Arc<Connection>,
     route: &route::OwningRepository,
 ) -> Result<Vec<ListedLock>, lore_transport::CausalLockError> {
-    let lock = connect(remote, route).await?;
-    let files = status_requests(route.scope, FileIds::of(route.entries.iter()).iter());
-    Ok(lock
-        .causal_status(&files)
+    locks_on_route(remote, route, |status| status.confirmed).await
+}
+
+/// Each lock or reservation on a file of `route` whose answer `keep` keeps, as one `Status` stream
+/// on `remote` reads it, named by the path `route` names its file by.
+async fn locks_on_route(
+    remote: &Arc<Connection>,
+    route: &route::OwningRepository,
+    keep: impl Fn(&v1::StatusResponse) -> bool,
+) -> Result<Vec<ListedLock>, lore_transport::CausalLockError> {
+    check_cancelled()?;
+    let lock = connect(remote, false, route).await?;
+    Ok(statuses(lock.as_ref(), route)
         .await?
         .into_iter()
-        .filter(|status| !status.holder.is_empty() && status.confirmed)
+        .filter(|status| !status.holder.is_empty() && keep(status))
         .filter_map(|status| {
             path_of(route, &status.file_id).map(|path| ListedLock {
                 path,

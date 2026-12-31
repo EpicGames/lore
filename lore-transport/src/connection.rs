@@ -1014,6 +1014,30 @@ impl Default for SuppliedCredentials {
     }
 }
 
+/// The identity a request authorized for a repository names, on a connection that acts as
+/// `identity`, `authenticated` or not, given the tokens the call supplied, empty where it supplied
+/// none. Such a request carries the access token alone. One supplied with an identity token can
+/// name another user, and without authentication an identity token alone is exchanged for none.
+/// Decodes a token only where both are supplied.
+#[lore_macro::test_pub]
+fn identity_sent<'a>(
+    identity: &'a str,
+    authenticated: bool,
+    identity_token: &str,
+    access_token: &str,
+) -> std::borrow::Cow<'a, str> {
+    if identity_token.is_empty() {
+        return identity.into();
+    }
+    if access_token.is_empty() {
+        return if authenticated { identity } else { "" }.into();
+    }
+    match lore_credential::identity_from_token(access_token) {
+        named if named.is_empty() => identity.into(),
+        named => named.into(),
+    }
+}
+
 impl SuppliedCredentials {
     pub fn new(identity_token: &str, access_token: &str) -> Self {
         Self {
@@ -1414,6 +1438,19 @@ impl Connection {
         self.identity.as_str()
     }
 
+    /// The identity each request authorized for a repository names, such as a lock request, empty
+    /// where it names none, as [`identity_sent`] tells it.
+    pub fn sent_identity(&self) -> String {
+        let tokens = self.credentials.tokens.read();
+        identity_sent(
+            &self.identity,
+            !self.auth_endpoint.is_none(),
+            &tokens.0,
+            &tokens.1,
+        )
+        .into_owned()
+    }
+
     /// The congestion controller the storage connections run, as the connection was established
     /// with it.
     pub fn congestion_algorithm(&self) -> CongestionAlgorithm {
@@ -1788,6 +1825,29 @@ impl Connection {
             .await?;
         self.lock.insert(repository, lock.clone());
         Ok(lock)
+    }
+
+    /// The lock service of `repository` for a caller that sends no identity, whatever identity the
+    /// connection acts as, on the gRPC connection [`Self::lock`] uses. A server without
+    /// authentication records such a caller as it records every caller that sends none. Any other
+    /// server refuses its requests. Makes no request, and builds a client on each call. The gRPC
+    /// connection keeps the authorization of each repository so asked for, and the task that
+    /// refreshes it, for as long as it lives.
+    pub async fn lock_without_identity(
+        self: &Arc<Self>,
+        repository: RepositoryId,
+    ) -> Result<Arc<dyn Lock>, ProtocolError> {
+        self.ensure_lock_connected().await?;
+        self.protocol
+            .lock(
+                Arc::downgrade(self),
+                self.environment.lock_url(self.remote_url.as_str()),
+                &AuthEndpoint::none(),
+                "",
+                repository,
+                &Arc::new(SuppliedCredentials::default()),
+            )
+            .await
     }
 
     pub async fn connect_module(&self, module: RepositoryId) -> Result<Arc<Self>, ProtocolError> {

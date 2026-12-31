@@ -6016,9 +6016,13 @@ typedef struct lore_lock_file_release_args_t {
   // Branch the locks were acquired on; empty for the current branch, and with `holder`, which
   // takes no branch
   struct lore_string_t branch;
-  // Owner of the lock
+  // User, by name or ID, whose locks alone to release; empty for no user. With `paths`, a file
+  // on which the user holds no lock counts as one without a lock, and where the server can look
+  // users up, the call fails before it releases any lock if no single user has the name and no
+  // user the ID. Without `paths`, a forced release releases the locks the branch holds for the
+  // user
   struct lore_string_t owner;
-  // Owner id of the lock
+  // ID of that user, which counts in place of `owner` and isn't looked up; empty for none
   struct lore_string_t owner_id;
   // User, by name or ID, whose every lock in the repository a forced release releases through
   // the causal lock service, on whichever branch holds it; empty for none. Needs a repository
@@ -11771,8 +11775,8 @@ void lore_file_dependency_list_async(const struct lore_global_args_t *globals,
 // Unless the acquisition is forced, a path that the instance's view leaves out, or that an ignore
 // rule names and the instance's revision doesn't hold, is left out: the call takes and moves no
 // lock on it, reports it through `LORE_EVENT_FILTER_EXCLUDE`, and processes the other paths as if
-// it weren't named. Where the server doesn't serve causal locks, and in a dry run, the staged tree
-// decides in place of the revision.
+// it weren't named. Where the server doesn't serve causal locks, and in a dry run that names
+// paths, the staged tree decides in place of the revision.
 //
 // Where the server serves causal locks, each path is followed through its links to the repository
 // that owns its file, and the repositories are taken one after another, each in its own
@@ -12097,18 +12101,43 @@ void lore_lock_file_query_async(const struct lore_global_args_t *globals,
 // Where the server serves causal locks, each path is followed through its links to the repository
 // that owns its file, and released there. A forced release with paths releases their locks whoever
 // holds them, one with `holder` and no paths every lock that user holds in the repository, and a
-// forced release with neither releases every lock the branch holds, only those held for the user
-// `owner_id` or `owner` names where one is given; without paths, only the current repository's
-// locks. A forced release releases the caller's own locks through `Release`, which needs only that
-// the caller holds them, and another user's, or every lock `holder` holds, through `ForceRelease`,
-// which needs a repository `Owner` or `Admin`. Against a server without authentication, which
-// records every caller as one user, a forced release without `holder` releases every lock through
-// `Release`. A path that names a directory fails the call with
-// `LORE_ERROR_CODE_INVALID_PATH`, and any other the instance's revision doesn't hold, or one behind
-// a link that doesn't follow the branch, with `LORE_ERROR_CODE_FILE_NOT_FOUND`. A release whose
-// answer was lost with the connection can report that it found no lock although it released the
-// locks. Where the server doesn't serve causal locks, `holder` fails the call with
+// forced release with neither releases every lock the branch holds; without paths, only the
+// current repository's locks. A forced release releases the caller's own locks through `Release`,
+// which needs only that the caller holds them, and another user's, or every lock `holder` holds,
+// through `ForceRelease`, which needs a repository `Owner` or `Admin`. Against a server without
+// authentication, which records every caller as one user, a forced release without `holder`
+// releases every lock through `Release`, but those on paths for a user who can't be the caller,
+// through `ForceRelease`, which such a server refuses. A path that names a directory fails the
+// call with `LORE_ERROR_CODE_INVALID_PATH`, and any other the instance's revision doesn't hold, or
+// one behind a link that doesn't follow the branch, with `LORE_ERROR_CODE_FILE_NOT_FOUND`. A
+// release whose answer was lost with the connection can report that it found no lock although it
+// released the locks. Where the server doesn't serve causal locks, `holder` fails the call with
 // `LORE_ERROR_CODE_INVALID_ARGUMENTS`.
+//
+// With `owner_id` or `owner`, the call releases only the locks held for that user, as the server
+// records the holder, and a file on which the user holds no lock counts as one without a lock.
+// `owner` names the user by name or by ID. With paths, the caller is known by their ID and by the
+// username the token of their login carries. Any other name or ID is looked up on the server where
+// it advertises a service for that: the call fails with `LORE_ERROR_CODE_INVALID_ARGUMENTS` before
+// it releases any lock where no single user has that name and no user that ID, and with the
+// lookup's code where that fails. Without such a service, the caller is also known by the display
+// name that token carries, and any other name is taken as an ID. In a call without paths, so is
+// one the service doesn't know.
+//
+// Where the server serves causal locks, a release for a user that isn't forced releases only the
+// caller's own locks, so none for another user, which it logs as a warning. The caller is the
+// identity they send, or `<unknown>` where they send none, as one that supplies an identity token
+// alone sends none to a server without authentication. A server without authentication can record
+// a caller that sends an identity as `<unknown>` all the same. So there, for such a caller, the
+// call reads the locks on the paths first and releases only those held for that identity. The
+// locks held for `<unknown>` take a forced release for `<unknown>`. A release of paths for a user,
+// forced or not, leaves held a lock that passes to another user before its release. Where the
+// server doesn't serve causal locks, the call reads the locks on the paths first: a lock that
+// passes to another user around that read can still be released, and one taken just before it can
+// be missed. A dry run of a release of paths for a user that reads their locks reads them too, and
+// reports each the user holds or has reserved. One that would ask the server nothing, for another
+// user, reports that it found no lock. Any other dry run with paths reports each of them, whoever
+// holds its lock.
 //
 // A call that fails because the server answers that its lock store is unavailable completes with
 // `LORE_ERROR_CODE_UNAVAILABLE`.

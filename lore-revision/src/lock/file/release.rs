@@ -18,6 +18,7 @@ use crate::lock::causal_client;
 use crate::lock::causal_client::LockSurface;
 use crate::lock::causal_client::lock_surface;
 use crate::lock::causal_client::route;
+use crate::lock::file::status::read_original;
 use crate::lock::util::assemble_resource_for_path;
 use crate::lock::util::fold_batch_results;
 use crate::lock::util::lock_batch_size;
@@ -29,6 +30,7 @@ use crate::lore::execution_context;
 use crate::lore_debug;
 use crate::lore_error;
 use crate::lore_trace;
+use crate::lore_warn;
 use crate::repository::RepositoryContext;
 use crate::util::path::RelativePath;
 
@@ -36,7 +38,9 @@ use crate::util::path::RelativePath;
 pub struct ReleaseOptions {
     pub paths: LoreArray<LoreString>,
     pub branch: String,
+    /// The user, by name or id, whose locks alone to release; empty for no user.
     pub owner: String,
+    /// The id of that user, which counts in place of `owner`; empty for none.
     pub owner_id: String,
     /// Under the causal lock service with `--force`, the user, by name or id, whose every lock in
     /// the repository to release whoever holds it.
@@ -124,18 +128,31 @@ pub struct LoreLockFileReleaseEventData {
 /// track, emitting a `LoreEvent::FilterExclude`, and fails for any other path the tree doesn't hold.
 /// Where it leaves every path out, it asks the server nothing and reports no release.
 ///
+/// With `options.owner_id` or `options.owner`, it releases only the locks held for that user, as
+/// the service records the holder: a path whose lock the user doesn't hold counts as one without
+/// a lock. It resolves the user before it releases any lock, and beside paths fails with
+/// [`InvalidArguments`] where `options.owner` names no known user ([`known_owner_id`]).
+///
 /// Through the causal lock service, each path is resolved through its links to the repository that
-/// owns its file, and released there ([`causal_client::release`]). With `--force`, the paths' locks
-/// are released whoever holds them ([`causal_client::force_release`]), and with `options.holder`
-/// and no paths every lock that user holds in the repository is; with `--force` and neither, every
-/// lock the branch holds is released, only those held for the user `options.owner_id` or
-/// `options.owner` names where one is given. A forced release releases the caller's own locks
-/// through `Release`, which needs only that the caller holds them, and other users' through
-/// `ForceRelease`, which needs a repository `Owner` or `Admin`; on a connection without
-/// authentication, whose server records every caller as one user, it releases every lock through
-/// `Release`. `options.holder` always goes through `ForceRelease`, needs the causal lock service
-/// and `--force`, and refuses paths, a branch and an owner beside it with [`InvalidArguments`],
-/// before any request.
+/// owns its file, and released there ([`release_routed`]): the caller's own lock alone, or with
+/// `--force` whoever holds it. With `--force` and `options.holder` and no paths, every lock that
+/// user holds in the repository is released; with `--force` and neither, every lock the branch
+/// holds. A forced release releases the caller's own locks through `Release`, which needs only
+/// that the caller holds them, and other users' through `ForceRelease`, which needs a repository
+/// `Owner` or `Admin`. `options.holder` always goes through `ForceRelease`, needs the causal lock
+/// service and `--force`, and refuses paths, a branch and an owner beside it with
+/// [`InvalidArguments`], before any request.
+///
+/// Through the original lock service, whose release can't name a user, a release of paths for a
+/// user reads the paths' locks first ([`held_by_owner`]), which costs one request for each request
+/// the release would make, and asks for those the user holds alone. It fails, releasing none,
+/// where any of those reads fails. A lock that passes to another user between its read and its
+/// release can be released, and the read can lag behind a lock just taken or handed over.
+///
+/// A dry run of paths reports each of them, without asking the server, but for a user: where the
+/// release would read the locks to find that user's, it reads them and reports those of them the
+/// user holds or has reserved, or that it found none, and where the release would ask the server
+/// nothing, it reports that it found none.
 pub async fn release(
     repository: Arc<RepositoryContext>,
     options: ReleaseOptions,
@@ -193,7 +210,7 @@ async fn release_causal(
         if !force {
             return Ok(());
         }
-        let owner = owner_id(&repository, options.owner_id, &options.owner).await?;
+        let owner = owner_id(&repository, &options.owner_id, &options.owner).await?;
         return release_of_branch(
             &repository,
             &remote,
@@ -213,33 +230,91 @@ async fn release_causal(
         lore_debug!("No paths to release lock on");
         return Ok(());
     }
-    if execution_context().globals().dry_run() {
-        let paths: Vec<String> = routes
-            .repositories
-            .iter()
-            .flat_map(|route| route.entries.iter().map(|entry| entry.path.clone()))
-            .collect();
-        causal_client::emit_planned(paths);
+    let owner = known_owner_id(&repository, &options.owner_id, &options.owner).await?;
+    release_routed(&remote, &routes, owner).await
+}
+
+/// Releases the locks on the files of `routes` through the causal lock service on `remote`, only
+/// those held for the user of id `owner` where one is given, or, in a dry run, reports them.
+///
+/// A release that isn't forced releases the caller's own locks alone. For a user the caller doesn't
+/// act as ([`causal_client::OwnLocks::is_caller`]), it asks the server nothing, warns that it needs
+/// `--force`, and reports that it found no lock. For the caller, it reads no lock where the server
+/// is known to record them as `owner` ([`causal_client::OwnLocks::is_recorded_as`]). A server
+/// without authentication may record every caller as [`lock::UNAUTHENTICATED_USER`], so it reads
+/// the locks first there and asks for those held for `owner` alone. Such a lock shows that the
+/// server records its callers by the users they send, unless it stopped doing so since the lock
+/// was taken, so its `Release` leaves a lock that passes to another user held.
+///
+/// On a connection without authentication, a forced release releases every lock through `Release`,
+/// but those held for an `owner` who can't be the caller through `ForceRelease`, which such a
+/// server refuses. For [`lock::UNAUTHENTICATED_USER`] it sends no identity, which has every such
+/// server record the caller as that user, so it releases that user's locks alone.
+///
+/// A dry run for an `owner` reads the locks where the release does, and reports each the release
+/// would ask for, whether or not the caller may release it. Any other dry run asks the server
+/// nothing, and reports every file, or none where the release would ask nothing either.
+async fn release_routed(
+    remote: &Arc<lore_transport::Connection>,
+    routes: &route::Routes,
+    owner: Option<String>,
+) -> Result<(), ReleaseError> {
+    let execution = execution_context();
+    let force = execution.globals().force();
+    let own = match &owner {
+        Some(_) => causal_client::OwnLocks::of(remote),
+        None => causal_client::OwnLocks::default(),
+    };
+    if !force
+        && let Some(owner) = &owner
+        && !own.is_caller(owner)
+    {
+        lore_warn!(
+            "Without --force, a release releases only your own locks, so none of another user's"
+        );
+        causal_client::emit_released(&mut []);
+        return Ok(());
+    }
+    let read_for = owner
+        .as_deref()
+        .filter(|owner| force || !own.is_recorded_as(owner));
+    if execution.globals().dry_run() {
+        if let Some(owner) = read_for {
+            let locks = causal_client::locks_on_routes(remote, routes, |route, status| {
+                status.holder_owner == owner && (force || status.holder == route.branch.as_ref())
+            })
+            .await
+            .forward::<ReleaseError>("reading the locks to release")?;
+            let mut paths: Vec<String> = locks.into_iter().map(|lock| lock.path).collect();
+            causal_client::emit_released(&mut paths);
+            return Ok(());
+        }
+        let entries = routes.repositories.iter().flat_map(|route| &route.entries);
+        causal_client::emit_planned(entries.map(|entry| entry.path.clone()).collect());
         return Ok(());
     }
     let released = if force {
-        let caller = causal_client::caller_user(&remote).await;
-        causal_client::force_release(&remote, &routes, caller.as_deref()).await
+        let caller = match &owner {
+            None => causal_client::caller_user(remote).await,
+            Some(owner) if own.unauthenticated && own.holds(owner) => None,
+            Some(_) => Some(own.user),
+        };
+        causal_client::force_release(remote, routes, caller.as_deref(), owner.as_deref()).await
     } else {
-        causal_client::release(&remote, &routes).await
+        causal_client::release(remote, routes, read_for).await
     };
     released.forward::<ReleaseError>("Failed to release the lock")
 }
 
-/// The id of the user a release names: `owner_id` where it isn't empty, else the id of the user
-/// `owner` names, `None` where both are empty.
+/// The id of the user a release names: `id` where it isn't empty, else the id of the user `owner`
+/// names, `None` where both are empty.
 async fn owner_id(
     repository: &Arc<RepositoryContext>,
-    owner_id: String,
+    id: &str,
     owner: &str,
 ) -> Result<Option<String>, ReleaseError> {
-    if !owner_id.is_empty() {
-        return Ok(Some(owner_id));
+    if !id.is_empty() {
+        return Ok(Some(id.to_owned()));
     }
     if owner.is_empty() {
         return Ok(None);
@@ -248,6 +323,29 @@ async fn owner_id(
         .await
         .map(Some)
         .forward::<ReleaseError>("Failed to resolve user id from user name")
+}
+
+/// As [`owner_id`], but fails with [`InvalidArguments`] where the remote's user directory knows no
+/// single user of the name `owner` and none of that id ([`auth::userinfo::known_user_id`]), rather
+/// than take the name as an id.
+async fn known_owner_id(
+    repository: &Arc<RepositoryContext>,
+    id: &str,
+    owner: &str,
+) -> Result<Option<String>, ReleaseError> {
+    if !id.is_empty() || owner.is_empty() {
+        return owner_id(repository, id, owner).await;
+    }
+    let known = auth::userinfo::known_user_id(repository.clone(), owner)
+        .await
+        .forward::<ReleaseError>("Failed to resolve user id from user name")?;
+    if known.is_none() {
+        return Err(InvalidArguments {
+            reason: format!("no user, or more than one, has the name or ID {owner}"),
+        }
+        .into());
+    }
+    Ok(known)
 }
 
 /// Releases every lock `holder` holds in `repository`, whoever holds it, through `ForceRelease`. A
@@ -425,6 +523,24 @@ async fn named(
         .forward_any::<ReleaseError>("naming the released files")
 }
 
+/// Those of `resources` of the repository `repository_id` whose lock the original lock service on
+/// `remote` holds for the user of id `owner`, as it answers one `Status` request for each batch.
+async fn held_by_owner(
+    repository_id: RepositoryId,
+    remote: &Arc<lore_transport::Connection>,
+    resources: Vec<lock::LockResource>,
+    owner: &str,
+) -> Result<Vec<lock::LockResource>, ReleaseError> {
+    let locks = read_original(repository_id, remote, resources)
+        .await
+        .forward::<ReleaseError>("reading the locks to release")?;
+    Ok(locks
+        .into_iter()
+        .filter(|lock| lock.owner == owner)
+        .map(|lock| lock.resource)
+        .collect())
+}
+
 /// [`release`] through the original lock service on `remote`.
 async fn release_original(
     repository: Arc<RepositoryContext>,
@@ -443,8 +559,6 @@ async fn release_original(
             .forward::<ReleaseError>("Invalid branch")?;
         resolved.id
     };
-
-    let owner = owner_id(&repository, options.owner_id, &options.owner).await?;
 
     let mut resources = HashSet::<lock::LockResource>::with_capacity(options.paths.len());
     let force = execution_context().globals().force();
@@ -491,6 +605,8 @@ async fn release_original(
             resources.insert(resource);
         }
     } else if force {
+        let owner = owner_id(&repository, &options.owner_id, &options.owner).await?;
+
         // If there are no paths and --force flag IS enabled we attempt to release all locks for
         // i) the current branch or the branch passed in by the --branch option
         // ii) the current user or the user passed in by the --owner option
@@ -516,8 +632,19 @@ async fn release_original(
         lore_debug!("No paths to release lock on");
         return Ok(());
     }
+    let mut resources = Vec::from_iter(resources);
+    if !options.paths.is_empty()
+        && let Some(owner) = known_owner_id(&repository, &options.owner_id, &options.owner).await?
+    {
+        resources = held_by_owner(repository.id, &remote, resources, &owner).await?;
+        if resources.is_empty() {
+            causal_client::emit_released(&mut []);
+            return Ok(());
+        }
+    }
 
-    // We cannot know which locks are going to be released without contacting the server, so every path is reported as a would-be release.
+    // Only the server knows which paths have a lock, so a dry run reports every path it would ask
+    // for.
     if execution_context().globals().dry_run() {
         let paths = resources
             .iter()
@@ -528,7 +655,7 @@ async fn release_original(
         return Ok(());
     }
 
-    unlock_original(repository.id, &remote, &Vec::from_iter(resources))
+    unlock_original(repository.id, &remote, &resources)
         .await
         .map(drop)
 }

@@ -219,6 +219,8 @@ class MockOidcProvider:
         # The lifetime of the access tokens the device and refresh grants and the
         # partition exchange mint.
         self.token_lifetime = DEFAULT_TOKEN_LIFETIME_SECONDS
+        #: Whether access tokens carry the user's names too, as some providers' do.
+        self.names_in_access_tokens = False
         # The scope the last device authorization asked for.
         self._device_scope = ""
         # Refresh tokens in the order issued, each to its login and whether it
@@ -266,6 +268,7 @@ class MockOidcProvider:
             self.token_endpoint_auth_methods = None
             self.user = USER
             self.token_lifetime = DEFAULT_TOKEN_LIFETIME_SECONDS
+            self.names_in_access_tokens = False
             self._device_scope = ""
             self.refresh_tokens.clear()
             self.lose_refresh_answers = False
@@ -550,8 +553,8 @@ class MockOidcProvider:
     ) -> str:
         """An access token for `user`, carrying only the claims a stock
         provider emits: no display name, so the name must come from the ID
-        token. With `resources`, a partition-scoped token carrying that
-        claim, as an exchange mints."""
+        token, unless `names_in_access_tokens` is set. With `resources`, a
+        partition-scoped token carrying that claim, as an exchange mints."""
         now = int(time.time())
         claims = {
             "iss": self.issuer,
@@ -564,6 +567,9 @@ class MockOidcProvider:
         }
         if user.identity is not None:
             claims["identity"] = user.identity
+        if self.names_in_access_tokens:
+            claims["name"] = user.display_name
+            claims["preferred_username"] = user.preferred_username
         if resources is not None:
             claims["resources"] = resources
         token = self._sign(claims)

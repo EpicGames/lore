@@ -201,6 +201,27 @@ def test_a_withdrawn_grant_is_refused_once_the_partition_token_expires(
 
 
 @pytest.mark.smoke
+def test_a_user_releases_their_own_lock_by_the_name_status_shows(
+    exchange_env, make_repo
+):
+    """Without a user directory, a release of a path takes the owner by the name
+    `lore lock status` shows for the caller and by their display name, which the
+    stored login token carries, and any other name as an ID, which holds no
+    lock."""
+    exchange_env.provider.names_in_access_tokens = True
+    repo, _ = created_repository(exchange_env, make_repo)
+    commit_a_file(repo, "a.txt", "a")
+    repo.lock_acquire("a.txt")
+    [lock] = repo.lock_status("a.txt")
+    assert lock.owner == USER.preferred_username
+
+    assert repo.lock_release("a.txt", owner="someone").released == []
+    for name in (lock.owner, USER.display_name):
+        repo.lock_acquire("a.txt")
+        assert repo.lock_release("a.txt", owner=name).released == ["a.txt"]
+
+
+@pytest.mark.smoke
 def test_a_partition_scoped_token_reaches_its_partition_alone(exchange_env, make_repo):
     """A token whose `resources` claim names one partition is accepted for
     that partition and denied for another: it clones the first and not the

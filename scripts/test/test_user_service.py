@@ -20,11 +20,13 @@ import pytest
 from error_types import (
     ALREADY_EXISTS,
     INTERNAL,
+    INVALID_ARGUMENTS,
     NOT_AUTHORIZED,
     NOT_SUPPORTED,
     LoreException,
     NotFound,
 )
+from lore_parsers import parse_jsonl
 from lore_server import (
     _kill_server_by_pid,
     allocate_free_port,
@@ -92,10 +94,11 @@ def _reset_stubs(stubs):
     stubs.directory.on("RepositoryUnregister").respond(empty_response())
 
 
-def _launch(request, tmp_path_factory, executable, stubs, user_url):
+def _launch(request, tmp_path_factory, executable, stubs, user_url, **settings):
     """A lore server authenticating against the auth stub and advertising
-    `user_url` as its user directory. Yields the shape `provision_owner`
-    reads: the auth stub as `mock`, plus the remote URL."""
+    `user_url` as its user directory, with the extra environment `settings`.
+    Yields the shape `provision_owner` reads: the auth stub as `mock`, plus
+    the remote URL."""
     shared_port = allocate_free_port()
     ports = {
         "quic": shared_port,
@@ -104,6 +107,7 @@ def _launch(request, tmp_path_factory, executable, stubs, user_url):
         "internal": allocate_free_port(),
     }
     server_root, server_env = generate_server_config(request, tmp_path_factory, ports)
+    server_env.update(settings)
     config_path = server_root / "lore-server" / "config" / "gha.toml"
     config_path.write_text(
         config_path.read_text()
@@ -142,6 +146,20 @@ def service_env(request, tmp_path_factory, lore_server_executable_path, stubs):
         lore_server_executable_path,
         stubs,
         stubs.directory.auth_url,
+    )
+
+
+@pytest.fixture(scope="module", params=["true", "false"], ids=["causal", "original"])
+def lock_service_env(request, tmp_path_factory, lore_server_executable_path, stubs):
+    """`service_env` on a server that serves causal locks, and on one that
+    serves the original lock service alone."""
+    yield from _launch(
+        request,
+        tmp_path_factory,
+        lore_server_executable_path,
+        stubs,
+        stubs.directory.auth_url,
+        LORE__ENVIRONMENT__CONFIG__CAUSAL_LOCKS=request.param,
     )
 
 
@@ -317,6 +335,80 @@ def test_a_shared_display_name_finds_no_lock_owner(service_env, make_actor):
     output = lock_query_by_owner_name(service_env, make_actor, USER1.display_name)
 
     assert "locked.txt" not in output
+
+
+@pytest.mark.smoke
+def test_a_release_for_a_user_releases_that_users_locks(lock_service_env, make_actor):
+    """Through either lock service, a forced release of two files, one locked by
+    the caller and one held for another user, releases for a user it names, by
+    username or by ID, the lock that user holds and keeps the other. For a name
+    the directory doesn't know, it fails and releases neither."""
+    env = lock_service_env
+    owner = provision_owner(env, make_actor(env), "owner", USER1)
+    env.directory.on("UserFind").respond(user_list_response())
+    env.directory.on("UserFind", username=USER2.preferred_username).respond(
+        user_list_response(USER2)
+    )
+    env.directory.on("UserGet").respond(user_list_response(USER2))
+    repo = owner.repo
+    repo.repository_metadata_set(["unmergeable", "psd"])
+    paths = ["mine.psd", "theirs.psd"]
+    for path in paths:
+        commit_file(repo, path)
+    repo.lock_acquire(paths[0])
+    # The original lock service asks for `migrate` to lock for another user.
+    permissions = ("admin", "write", "read", "migrate")
+    resources = authz_resources(owner.resource_id, permissions)
+    locks_for_others = env.mock.mint_token(USER1, resources=resources)
+
+    def release(user: str) -> list[str]:
+        return repo.lock_release(paths, owner=user, force=True).released
+
+    def held() -> list[str]:
+        status = parse_jsonl(repo.lock_status(paths, json=True), "lockFileStatus")
+        return sorted(event["path"] for event in status)
+
+    for user in (USER2.preferred_username, USER2.user_id):
+        repo.run(
+            ["lock", "acquire", "theirs.psd", "--owner", USER2.preferred_username],
+            identity_token=owner.login_token,
+            access_token=locks_for_others,
+        )
+        with pytest.raises(LoreException) as refused:
+            release("nobody")
+        assert refused.value.returncode == INVALID_ARGUMENTS
+        assert held() == paths
+        assert release(user) == ["theirs.psd"]
+        assert held() == ["mine.psd"]
+
+
+@pytest.mark.smoke
+def test_a_release_knows_the_caller_by_id_and_asks_who_a_shared_name_is(
+    lock_service_env, make_actor
+):
+    """Through either lock service, a release of a path fails for the caller's
+    display name where another user shares it, and releases the caller's lock by
+    their ID without asking the directory, which needn't know them."""
+    env = lock_service_env
+    owner = provision_owner(env, make_actor(env), "owner", USER1)
+    namesake = MockUser("mock-user-3", USER1.display_name, "namesake")
+    env.directory.on("UserFind").respond(user_list_response())
+    env.directory.on("UserFind", display_name=USER1.display_name).respond(
+        user_list_response(USER1, namesake)
+    )
+    env.directory.on("UserGet").respond(user_list_response())
+    owner.repo.repository_metadata_set(["unmergeable", "psd"])
+    commit_file(owner.repo, "mine.psd")
+    owner.repo.lock_acquire("mine.psd")
+
+    with pytest.raises(LoreException) as refused:
+        owner.repo.lock_release("mine.psd", owner=USER1.display_name)
+    assert refused.value.returncode == INVALID_ARGUMENTS
+    calls = env.directory.calls["UserFind"] + env.directory.calls["UserGet"]
+
+    released = owner.repo.lock_release("mine.psd", owner=USER1.user_id).released
+    assert released == ["mine.psd"]
+    assert env.directory.calls["UserFind"] + env.directory.calls["UserGet"] == calls
 
 
 @pytest.mark.smoke

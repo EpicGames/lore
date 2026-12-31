@@ -1761,3 +1761,30 @@ mod congestion_algorithm {
         }
     }
 }
+
+/// A request authorized for a repository names the user of the access token supplied, whoever the
+/// identity token beside it names, and none for an identity token alone without authentication.
+#[test]
+fn a_repository_request_names_the_user_of_the_token_it_carries() {
+    let token = |user| lore_credential::unsigned_identity_token(user).expect("the token");
+    let (alice, bob) = (token("alice"), token("bob"));
+    for (authenticated, identity_token, access_token, sent) in [
+        (true, "", "", "alice"),
+        (false, "", "", "alice"),
+        (true, "", alice.as_str(), "alice"),
+        (false, "", alice.as_str(), "alice"),
+        (true, alice.as_str(), "", "alice"),
+        (false, alice.as_str(), "", ""),
+        (true, alice.as_str(), bob.as_str(), "bob"),
+        (false, alice.as_str(), bob.as_str(), "bob"),
+        (true, alice.as_str(), "opaque", "alice"),
+    ] {
+        assert_eq!(
+            identity_sent("alice", authenticated, identity_token, access_token),
+            sent,
+            "authenticated {authenticated}, identity token {}, access token {}",
+            !identity_token.is_empty(),
+            !access_token.is_empty()
+        );
+    }
+}

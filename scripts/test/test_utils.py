@@ -2,9 +2,14 @@
 # SPDX-License-Identifier: MIT
 """Shared test utility functions."""
 
+import base64
+import hashlib
+import hmac
+import json
 import os
 import stat
 import subprocess
+import time
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -24,6 +29,33 @@ if TYPE_CHECKING:
 _LORE_DIRECTORIES = frozenset({".urc", ".lore"})
 
 ZERO_HASH = "0" * 64
+
+
+def unsigned_identity_token(identity: str) -> str:
+    """A bearer token naming `identity`, built as the client builds one for a server with
+    `trust_unsigned_identity`: HS256 under an empty key, with the client's unsigned-identity
+    issuer and claims."""
+
+    def part(raw: bytes) -> str:
+        return base64.urlsafe_b64encode(raw).decode().rstrip("=")
+
+    def json_part(obj: dict) -> str:
+        return part(json.dumps(obj, separators=(",", ":")).encode())
+
+    issuer = "lore-unsigned-identity"
+    now = int(time.time())
+    claims = {
+        "iss": issuer,
+        "aud": [issuer],
+        "sub": identity,
+        "name": identity,
+        "preferred_username": identity,
+        "iat": now,
+        "exp": now + 3600,
+    }
+    signing_input = f"{json_part({'alg': 'HS256', 'typ': 'JWT'})}.{json_part(claims)}"
+    signature = hmac.new(b"", signing_input.encode(), hashlib.sha256).digest()
+    return f"{signing_input}.{part(signature)}"
 
 
 def posix_join(*parts: str) -> str:
