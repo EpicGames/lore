@@ -16,6 +16,7 @@ use crate::connection::SuppliedCredentials;
 use crate::error::BranchCreateError;
 use crate::error::BranchPushError;
 use crate::error::CausalLockError;
+use crate::error::OriginalLockError;
 use crate::error::ProtocolError;
 use crate::error::RepositoryRenameError;
 use crate::error::ScopeRequestError;
@@ -507,7 +508,7 @@ pub trait Lock: Send + Sync {
         &self,
         resources: &[LockResource],
         owner: Option<&str>,
-    ) -> Result<Vec<LockData>, ProtocolError>;
+    ) -> Result<Vec<LockData>, OriginalLockError>;
 
     /// Query the lock(s) on a branch, by an owner or by a description
     async fn query(
@@ -515,13 +516,16 @@ pub trait Lock: Send + Sync {
         branch: Option<Context>,
         owner: Option<&str>,
         description: Option<&str>,
-    ) -> Result<Vec<LockData>, ProtocolError>;
+    ) -> Result<Vec<LockData>, OriginalLockError>;
 
     /// Get the locking status of the resource(s)
-    async fn status(&self, resources: &[LockResource]) -> Result<Vec<LockData>, ProtocolError>;
+    async fn status(&self, resources: &[LockResource]) -> Result<Vec<LockData>, OriginalLockError>;
 
     /// Remove the lock over the resource(s)
-    async fn unlock(&self, resources: &[LockResource]) -> Result<Vec<LockResource>, ProtocolError>;
+    async fn unlock(
+        &self,
+        resources: &[LockResource],
+    ) -> Result<Vec<LockResource>, OriginalLockError>;
 
     /// Open an acquisition of the causal lock service with `open`, on the repository this client
     /// serves.
@@ -536,12 +540,13 @@ pub trait Lock: Send + Sync {
 
     /// Release the causal locks `branch` holds on the files of `entries`, adding the answer for
     /// each entry to `answered` as it arrives, so `answered` holds every answer that arrived
-    /// whether the call fails or is dropped. After a dropped connection, only the entries the
-    /// call's own answers in `answered` don't answer are sent again; answers `answered` held before
-    /// the call, or that another call in flight adds to it, count for none. Each file is sent once,
-    /// with its first entry, whatever `entries` repeats, as [`Self::force_release`] sends each id:
-    /// entries in strictly ascending order of file id are sent as they are, and any others are
-    /// sorted into a copy without repeats, one allocation and a sort per call.
+    /// whether the call fails or is dropped. After a dropped connection or an unavailable lock
+    /// store, only the entries the call's own answers in `answered` don't answer are sent again;
+    /// answers `answered` held before the call, or that another call in flight adds to it, count
+    /// for none. Each file is sent once, with its first entry, whatever `entries` repeats, as
+    /// [`Self::force_release`] sends each id: entries in strictly ascending order of file id are
+    /// sent as they are, and any others are sorted into a copy without repeats, one allocation and
+    /// a sort per call.
     async fn release(
         &self,
         branch: BranchId,

@@ -4,7 +4,11 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use bytes::Bytes;
+use lore_base::types::Context;
+use lore_base::types::Hash;
+use lore_base::types::LockResource;
 use lore_base::types::RepositoryId;
+use lore_error_set::Trace;
 use lore_proto::lore::environment::v1 as environment;
 use lore_proto::lore::error::v1::ErrorReason;
 use lore_proto::lore::lock::v1;
@@ -14,12 +18,15 @@ use lore_transport::CausalLockError;
 use lore_transport::Lock;
 use lore_transport::error::causal_lock_error;
 use lore_transport::error::entry_cap;
+use lore_transport::error::original_lock_error;
+use lore_transport::grpc::MAX_RECONNECTS_PER_OP;
 use lore_transport::grpc::causal_lock_client::AcquireFailure;
 use lore_transport::grpc::causal_lock_client::REQUEST_FILES;
 use lore_transport::grpc::handle_error;
 use lore_transport::test_util::lock_server::ScriptedLockServer;
 use lore_transport::test_util::lock_server::branch_moved;
 use lore_transport::test_util::lock_server::entry_cap_refusal;
+use lore_transport::test_util::lock_server::lock_store_unavailable;
 use lore_transport::test_util::lock_server::refusal;
 use lore_transport::types::EnvironmentConfig;
 use tonic::Status;
@@ -37,7 +44,8 @@ fn refused_for(reason: ErrorReason) -> Status {
 
 /// The causal lock service's refusals map to the errors a client acts on: a moved branch to
 /// `BranchAdvanced`, a refused move source to `InvalidArguments`, an order of messages the client
-/// must not send to `Internal`, and the statuses any call meets as any call's do.
+/// must not send to `Internal`, an unavailable lock store to `Unavailable`, and the statuses any
+/// call meets as any call's do.
 #[test]
 fn causal_lock_statuses_map_to_the_errors_a_client_acts_on() {
     assert!(causal_lock_error(branch_moved()).is_branch_advanced());
@@ -48,8 +56,120 @@ fn causal_lock_statuses_map_to_the_errors_a_client_acts_on() {
     assert!(causal_lock_error(Status::invalid_argument("both")).is_invalid_arguments());
     assert!(causal_lock_error(Status::permission_denied("no push")).is_not_authorized());
     assert!(causal_lock_error(Status::resource_exhausted("cap")).is_slow_down());
-    assert!(causal_lock_error(Status::unavailable("store")).is_disconnected());
+    assert!(causal_lock_error(lock_store_unavailable()).is_unavailable());
+    assert!(causal_lock_error(Status::unavailable("going away")).is_disconnected());
     assert!(causal_lock_error(Status::deadline_exceeded("idle")).is_disconnected());
+}
+
+/// The original lock service's failure for an unavailable lock store maps to `Unavailable`, and an
+/// `UNAVAILABLE` with no reason, with another reason or with that reason of another domain, as any
+/// other status, maps as any call's does.
+#[test]
+fn an_original_lock_status_maps_an_unavailable_store_apart_from_a_dropped_connection() {
+    let other = |reason, domain| {
+        refusal(
+            tonic::Code::Unavailable,
+            "going away",
+            reason,
+            domain,
+            HashMap::new(),
+        )
+    };
+    assert!(original_lock_error(lock_store_unavailable()).is_unavailable());
+    for dropped in [
+        Status::unavailable("going away"),
+        other(ErrorReason::Unspecified, "lore.error.v1"),
+        other(ErrorReason::LockStoreUnavailable, "example.com"),
+    ] {
+        assert!(original_lock_error(dropped).is_disconnected());
+    }
+    assert!(original_lock_error(Status::permission_denied("no")).is_not_authorized());
+}
+
+/// Every call of both lock services that the server fails for its unavailable lock store makes the
+/// attempts it makes for a dropped connection, and fails as `Unavailable`, with the server's reason,
+/// where that one fails as `Disconnected`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lock_call_retries_an_unavailable_store_as_a_dropped_connection() {
+    let (repository, branch) = test_branch();
+    let resources = [LockResource {
+        branch,
+        hash: Hash::default(),
+        description: "a.psd".to_owned(),
+    }];
+    let files = numbered_files(1);
+    let scope_id = Bytes::from_static(&[1; 16]);
+    for (status, unavailable) in [
+        (lock_store_unavailable(), true),
+        (Status::unavailable("going away"), false),
+    ] {
+        let reason = status.message().to_owned();
+        let names_the_reason = |trace: &Trace| {
+            let mut locations = trace.locations().iter();
+            locations.any(|location| location.context() == Some(reason.as_str()))
+        };
+        let server = ScriptedLockServer::new();
+        server.fail_requests(status);
+        let lock = server.lock(repository).await;
+        let original = [
+            lock.lock(&resources, None).await.map(drop),
+            lock.lock(&resources, Some("someone else")).await.map(drop),
+            Lock::query(&*lock, Some(branch), None, None)
+                .await
+                .map(drop),
+            lock.status(&resources).await.map(drop),
+            lock.unlock(&resources).await.map(drop),
+        ]
+        .map(|failed| {
+            let failure = failed.expect_err("the server fails the call");
+            (
+                failure.is_unavailable(),
+                failure.is_disconnected(),
+                names_the_reason(failure.trace()),
+            )
+        });
+        let causal = [
+            lock.acquire(v1::Open::default())
+                .await
+                .map(drop)
+                .map_err(AcquireFailure::into_error),
+            lock.renew(branch, &[Context::default()]).await.map(drop),
+            release(&*lock, branch, &entries(&files)).await.0,
+            lock.causal_status(&[v1::StatusRequest {
+                scope_id: scope_id.clone(),
+                file_ids: files.clone(),
+            }])
+            .await
+            .map(drop),
+            lock.causal_query(&v1::QueryRequest::default())
+                .await
+                .map(drop),
+            force_release(
+                &*lock,
+                &v1::ForceReleaseRequest {
+                    scope_id: scope_id.clone(),
+                    file_ids: files.clone(),
+                    ..v1::ForceReleaseRequest::default()
+                },
+            )
+            .await
+            .0,
+        ]
+        .map(|failed| {
+            let failure = failed.expect_err("the server fails the call");
+            (
+                failure.is_unavailable(),
+                failure.is_disconnected(),
+                names_the_reason(failure.trace()),
+            )
+        });
+        assert_eq!(original, [(unavailable, !unavailable, unavailable); 5]);
+        assert_eq!(causal, [(unavailable, !unavailable, unavailable); 6]);
+        assert_eq!(
+            server.failed_requests(),
+            (original.len() + causal.len()) * usize::from(MAX_RECONNECTS_PER_OP)
+        );
+    }
 }
 
 /// The refusal at the cap on the entries of one acquisition names the cap in its `ErrorInfo`, which
@@ -208,6 +328,7 @@ async fn force_release(
 async fn a_release_cut_short_resends_only_the_unanswered_entries() {
     for cut in [
         Status::unavailable("the connection dropped"),
+        lock_store_unavailable(),
         Status::resource_exhausted("slow down"),
     ] {
         let server = ScriptedLockServer::new();
@@ -238,6 +359,7 @@ async fn a_release_cut_short_resends_only_the_unanswered_entries() {
 async fn a_forced_release_cut_short_resends_only_the_unanswered_files() {
     for cut in [
         Status::unavailable("the connection dropped"),
+        lock_store_unavailable(),
         Status::resource_exhausted("slow down"),
     ] {
         let server = ScriptedLockServer::new();

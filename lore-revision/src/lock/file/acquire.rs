@@ -60,6 +60,7 @@ pub enum AcquireError {
     Disconnected,
     InvalidArguments,
     SlowDown,
+    Unavailable,
     NotAuthorized,
     NotAuthenticated,
     Maintenance,
@@ -325,11 +326,11 @@ fn report_unreleased(taken: &[lock::LockResource], released: &[String], failed: 
 /// leaves out succeeds offline. Where a batch fails, it releases the locks the other batches took,
 /// to its end under a cancel, bounded by the transport's retries of a throttled request and its
 /// reconnects, and keeps those the caller held before. A lock a request took whose answer didn't
-/// arrive stays held. The acquisition fails with `Cancelled` where a batch was cancelled, and
-/// otherwise with a failed batch's failure, even where that release fails in part or whole: it
-/// reports each lock the release released, logs a release whose every request failed, and reports
-/// each other lock it asked to release not acquired, as [`LoreLockFileNotAcquiredReason::Unknown`],
-/// since it may remain held ([`report_unreleased`]).
+/// arrive, or said the lock store was unavailable, stays held. The acquisition fails with
+/// `Cancelled` where a batch was cancelled, and otherwise with a failed batch's failure, even where
+/// that release fails in part or whole: it reports each lock the release released, logs a release
+/// whose every request failed, and reports each other lock it asked to release not acquired, as
+/// [`LoreLockFileNotAcquiredReason::Unknown`], since it may remain held ([`report_unreleased`]).
 async fn acquire_original(
     repository: Arc<RepositoryContext>,
     remote: Result<Arc<lore_transport::Connection>, AcquireError>,

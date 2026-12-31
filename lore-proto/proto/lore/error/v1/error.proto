@@ -36,4 +36,8 @@ enum ErrorReason {
   // a throttle, it doesn't pass with time, so a client splits the acquisition
   // at the cap rather than retrying it.
   ERROR_REASON_ENTRY_CAP = 7;
+  // With `UNAVAILABLE`: the server's lock store couldn't be reached, didn't
+  // answer in time or failed on its side. An `UNAVAILABLE` for another cause,
+  // such as a server shutting down, carries no such reason.
+  ERROR_REASON_LOCK_STORE_UNAVAILABLE = 8;
 }

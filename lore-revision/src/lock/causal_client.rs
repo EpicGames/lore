@@ -861,6 +861,7 @@ pub enum QueryLocksError {
     Cancelled,
     Disconnected,
     SlowDown,
+    Unavailable,
     NotAuthorized,
     NotAuthenticated,
     Maintenance,

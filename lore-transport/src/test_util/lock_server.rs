@@ -103,8 +103,8 @@ type Held = HashMap<(RepositoryId, Bytes), Bytes>;
 /// the test sets. It counts its requests. Its `Status` reads one scope a stream, and its `Release`
 /// and `Renew` one branch, as [`stream_key`] reads them. Its `Release` answers each request's
 /// entries last first. It cuts a `Release` short, leaves a `Release` or `ForceRelease` open after
-/// its first answer, and replaces a result at a confirm when told to, and it records each `Query`
-/// request.
+/// its first answer, and replaces a result at a confirm when told to, it records each `Query`
+/// request, and it fails every request of both services with the status the test sets.
 #[derive(Default)]
 pub struct ScriptedLockServer {
     outcomes: Mutex<HashMap<Bytes, v1::EntryResult>>,
@@ -132,6 +132,8 @@ pub struct ScriptedLockServer {
     unconfirmed: Mutex<Vec<Bytes>>,
     unmoved: Mutex<Vec<Bytes>>,
     failing_status: std::sync::atomic::AtomicBool,
+    failing: Mutex<Option<Status>>,
+    failed: std::sync::atomic::AtomicUsize,
     cutting_force_release: Mutex<Option<Status>>,
     cutting_release: Mutex<Option<Status>>,
     on_cut: Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -248,6 +250,27 @@ impl ScriptedLockServer {
     pub fn fail_status(&self) {
         self.failing_status
             .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Fails every request of both lock services with `status` from now on.
+    pub fn fail_requests(&self, status: Status) {
+        *locked(&self.failing) = Some(status);
+    }
+
+    /// How many requests [`Self::fail_requests`] failed.
+    pub fn failed_requests(&self) -> usize {
+        self.failed.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// `request`, failed as [`Self::fail_requests`] says.
+    #[allow(clippy::result_large_err)]
+    fn admit(&self, request: Request<()>) -> Result<Request<()>, Status> {
+        let Some(status) = locked(&self.failing).clone() else {
+            return Ok(request);
+        };
+        self.failed
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Err(status)
     }
 
     /// Ends the next `ForceRelease` with `status` after the message of the first file it releases,
@@ -511,10 +534,17 @@ impl ScriptedLockServer {
         let incoming = TcpIncoming::bind("127.0.0.1:0".parse().expect("the loopback address"))
             .expect("bind a loopback listener");
         let address = incoming.local_addr().expect("the listener's address");
+        let (causal, original) = (self.clone(), self.clone());
         lore_base::lore_spawn_nocontext!(
             tonic::transport::Server::builder()
-                .add_service(CausalLockServiceServer::new(Serving(self.clone())))
-                .add_service(LegacyLockServiceServer::new(Serving(self.clone())))
+                .add_service(CausalLockServiceServer::with_interceptor(
+                    Serving(self.clone()),
+                    move |request| causal.admit(request),
+                ))
+                .add_service(LegacyLockServiceServer::with_interceptor(
+                    Serving(self.clone()),
+                    move |request| original.admit(request),
+                ))
                 .serve_with_incoming(incoming)
         );
         address
@@ -797,6 +827,17 @@ pub fn branch_moved() -> Status {
         tonic::Code::FailedPrecondition,
         "the branch moved",
         lore_proto::lore::error::v1::ErrorReason::BranchMoved,
+        lore_proto::lore::error::v1::LORE_ERROR_DOMAIN,
+        HashMap::new(),
+    )
+}
+
+/// The failure of a request whose lock store is unavailable, as Lore Server encodes it.
+pub fn lock_store_unavailable() -> Status {
+    refusal(
+        tonic::Code::Unavailable,
+        "the lock store is unavailable",
+        lore_proto::lore::error::v1::ErrorReason::LockStoreUnavailable,
         lore_proto::lore::error::v1::LORE_ERROR_DOMAIN,
         HashMap::new(),
     )

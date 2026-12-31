@@ -35,6 +35,10 @@ pub enum ErrorReason {
     /// a throttle, it doesn't pass with time, so a client splits the acquisition
     /// at the cap rather than retrying it.
     EntryCap = 7,
+    /// With `UNAVAILABLE`: the server's lock store couldn't be reached, didn't
+    /// answer in time or failed on its side. An `UNAVAILABLE` for another cause,
+    /// such as a server shutting down, carries no such reason.
+    LockStoreUnavailable = 8,
 }
 impl ErrorReason {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -51,6 +55,7 @@ impl ErrorReason {
             Self::EntryAfterEnd => "ERROR_REASON_ENTRY_AFTER_END",
             Self::BranchMoved => "ERROR_REASON_BRANCH_MOVED",
             Self::EntryCap => "ERROR_REASON_ENTRY_CAP",
+            Self::LockStoreUnavailable => "ERROR_REASON_LOCK_STORE_UNAVAILABLE",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -64,6 +69,7 @@ impl ErrorReason {
             "ERROR_REASON_ENTRY_AFTER_END" => Some(Self::EntryAfterEnd),
             "ERROR_REASON_BRANCH_MOVED" => Some(Self::BranchMoved),
             "ERROR_REASON_ENTRY_CAP" => Some(Self::EntryCap),
+            "ERROR_REASON_LOCK_STORE_UNAVAILABLE" => Some(Self::LockStoreUnavailable),
             _ => None,
         }
     }

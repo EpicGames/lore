@@ -93,8 +93,6 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::Code;
 use tonic::Status;
 use tonic::codegen::http::Extensions;
-use tonic_types::ErrorDetails;
-use tonic_types::StatusExt;
 use tracing::debug;
 use tracing::warn;
 
@@ -112,6 +110,7 @@ use crate::grpc::is_elevated;
 use crate::grpc::lock_service::handle_lock_error;
 use crate::grpc::log_server_error;
 use crate::grpc::may_act_on_behalf;
+use crate::grpc::refusal;
 use crate::grpc::repository_metadata::lock_policy;
 use crate::grpc::until_request_cancelled;
 use crate::util::core_hop::outliving_request;
@@ -282,9 +281,6 @@ fn encoded_resource_len(resource: &LockResource) -> usize {
 /// many is about 18 KB, far below the 4 MiB a client decodes in one message.
 const NOT_TAKEN_IDS: usize = 1_024;
 
-/// The domain of the `ErrorInfo` a refusal carries.
-const ERROR_DOMAIN: &str = "lore.error.v1";
-
 /// Why a stream ended without confirming, and the status it fails with.
 struct Failure {
     end: TransactionEnd,
@@ -318,30 +314,6 @@ enum End {
     GaveUp,
     /// The client closed the stream without `Confirm`.
     Closed,
-}
-
-/// `code` carrying an `ErrorInfo` of `reason` with the metadata entry `metadata` where one is
-/// given, as the rich error model encodes it. An `ErrorInfo`'s type URL alone is 40 bytes, before
-/// its domain and reason, so the details are never 32 or 48 bytes long, the lengths of a branch
-/// latest and an address a client reads from the details of other refusals.
-fn refusal(
-    code: Code,
-    reason: ErrorReason,
-    metadata: Option<(&str, String)>,
-    message: &str,
-) -> Status {
-    Status::with_error_details(
-        code,
-        message,
-        ErrorDetails::with_error_info(
-            reason.as_str_name(),
-            ERROR_DOMAIN,
-            metadata
-                .map(|(key, value)| (key.to_string(), value))
-                .into_iter()
-                .collect::<std::collections::HashMap<_, _>>(),
-        ),
-    )
 }
 
 /// `FAILED_PRECONDITION` with an `ErrorInfo` of `reason`, naming the request field `field` where

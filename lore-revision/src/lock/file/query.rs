@@ -34,6 +34,7 @@ pub enum QueryError {
     Disconnected,
     InvalidArguments,
     SlowDown,
+    Unavailable,
     NotAuthorized,
     NotAuthenticated,
     Maintenance,

@@ -78,6 +78,7 @@ use crate::connection::authenticates_server;
 use crate::error::BranchCreateError;
 use crate::error::BranchPushError;
 use crate::error::CausalLockError;
+use crate::error::OriginalLockError;
 use crate::error::ProtocolError;
 use crate::error::RepositoryRenameError;
 use crate::error::ScopeRequestError;
@@ -1465,14 +1466,21 @@ struct GRPCStorage {
 /// `GRPCConnection::reconnect` gives up permanently once its own connect retries are exhausted,
 /// but that only covers a remote it cannot reach. One that accepts connections while every RPC
 /// on them fails reconnects successfully every time, so the driving loop needs its own bound.
+/// A `u8`, since every request's future holds the loop's count.
 #[lore_macro::test_pub]
-const MAX_RECONNECTS_PER_OP: usize = 3;
+const MAX_RECONNECTS_PER_OP: u8 = 3;
 
-/// Run an operation, reconnecting and reissuing if it reports the channel is gone.
+/// Run an operation, reconnecting and reissuing if it fails with an error that
+/// [`Reconnects::reconnects`] names.
 ///
-/// The counterpart of the QUIC client's `send_with_reconnect`. Only `Disconnected` provokes a
-/// reconnect: anything else the remote answers is its verdict on this request, and the stream
-/// layer has already reissued whatever was recoverable there.
+/// The counterpart of the QUIC client's `send_with_reconnect`. Only an error that
+/// [`Reconnects::reconnects`] names provokes a reconnect: anything else the remote answers is its
+/// verdict on this request, and the stream layer has already reissued whatever was recoverable
+/// there. A rebuild that fails ends the operation with its error, as cancelled where a cancel ended
+/// it. Once the attempts run out, the operation fails with the last one's error. The rebuild after
+/// that attempt readies the connection for the next operation. Where it fails, and not at a cancel,
+/// after an attempt the remote answered ([`Reconnects::answered`]), the attempt's error still ends
+/// the operation, and the rebuild's is logged at debug.
 ///
 /// The epoch is read per attempt, not once. `GRPCConnection::reconnect` treats an epoch older
 /// than the current one as "somebody else already reconnected" and returns without doing
@@ -1481,9 +1489,9 @@ const MAX_RECONNECTS_PER_OP: usize = 3;
 /// loop sets. Bounding the attempts covers the remaining case: a remote that accepts
 /// connections while failing every RPC on them reconnects successfully every round.
 ///
-/// The rebuild is boxed. It runs only after a lost channel, and inline it would make every
-/// request's future as large as a reconnect. It runs after the match ends, so the future does
-/// not hold an attempt's result across it.
+/// The rebuild is boxed. It runs only after such a failure, and inline it would make every
+/// request's future as large as a reconnect. It runs after the match ends, so of an attempt the
+/// future holds only its error across it, in the place of the attempt's future.
 #[lore_macro::test_pub]
 async fn with_reconnect<T, E, Op, OpFut, Rebuild, RebuildFut>(
     connection: &GRPCConnection,
@@ -1491,21 +1499,32 @@ async fn with_reconnect<T, E, Op, OpFut, Rebuild, RebuildFut>(
     rebuild: Rebuild,
 ) -> Result<T, E>
 where
-    E: Disconnects + From<ProtocolError>,
+    E: Reconnects,
     Op: Fn() -> OpFut,
     OpFut: Future<Output = Result<T, E>>,
     Rebuild: Fn(u32) -> RebuildFut,
     RebuildFut: Future<Output = Result<(), ProtocolError>>,
 {
-    for _ in 0..MAX_RECONNECTS_PER_OP {
+    let mut attempts = 0;
+    loop {
         let reconnect_id = connection.reconnect.load(Ordering::Relaxed);
-        match op().await {
-            Err(err) if err.disconnected() => {}
+        let err = match op().await {
+            Err(err) if err.reconnects() => err,
             result => return result,
+        };
+        let rebuilt = Box::pin(rebuild(reconnect_id)).await;
+        attempts += 1;
+        let last = attempts == MAX_RECONNECTS_PER_OP;
+        match rebuilt {
+            Ok(()) if last => return Err(err),
+            Ok(()) => {}
+            Err(failure) if last && err.answered() && !failure.is_cancelled() => {
+                lore_debug!("The reconnect after the last attempt failed: {failure:?}");
+                return Err(err);
+            }
+            Err(failure) => return Err(E::from(failure)),
         }
-        Box::pin(rebuild(reconnect_id)).await?;
     }
-    Err(E::from(ProtocolError::from(lore_base::error::Disconnected)))
 }
 
 /// Reconnects `connection` from epoch `reconnect_id` with its waits made as `W` makes them, then,
@@ -1524,52 +1543,75 @@ async fn rebuild_client<W: ReconnectWait, C, A: Future<Output = GRPCAuthRef>>(
     Ok(())
 }
 
-/// An error that tells a dropped connection, which a reconnect may clear, from the remote's
-/// answer.
+/// An error that says whether another attempt over a new connection may clear it.
 #[lore_macro::test_pub]
-trait Disconnects {
-    /// Whether the call failed because its connection dropped.
-    fn disconnected(&self) -> bool;
+trait Reconnects: From<ProtocolError> {
+    /// Whether another attempt may clear the failure: a dropped connection or, for a lock call, the
+    /// remote's unavailable lock store.
+    fn reconnects(&self) -> bool;
+
+    /// Whether the remote itself answered with the failure, rather than its connection dropping.
+    fn answered(&self) -> bool {
+        false
+    }
 }
 
-impl Disconnects for ProtocolError {
-    fn disconnected(&self) -> bool {
+impl Reconnects for ProtocolError {
+    fn reconnects(&self) -> bool {
         self.is_disconnected()
     }
 }
 
-impl Disconnects for causal_lock_client::AcquireFailure {
-    fn disconnected(&self) -> bool {
-        matches!(self, Self::Failed(err) if err.is_disconnected())
+impl Reconnects for causal_lock_client::AcquireFailure {
+    fn reconnects(&self) -> bool {
+        matches!(self, Self::Failed(err) if err.reconnects())
+    }
+
+    fn answered(&self) -> bool {
+        matches!(self, Self::Failed(err) if err.answered())
     }
 }
 
-impl Disconnects for ScopeRequestError {
-    fn disconnected(&self) -> bool {
+impl Reconnects for ScopeRequestError {
+    fn reconnects(&self) -> bool {
         self.is_disconnected()
     }
 }
 
-impl Disconnects for BranchCreateError {
-    fn disconnected(&self) -> bool {
+impl Reconnects for BranchCreateError {
+    fn reconnects(&self) -> bool {
         self.is_disconnected()
     }
 }
 
-impl Disconnects for CausalLockError {
-    fn disconnected(&self) -> bool {
+impl Reconnects for CausalLockError {
+    fn reconnects(&self) -> bool {
+        self.is_disconnected() || self.is_unavailable()
+    }
+
+    fn answered(&self) -> bool {
+        self.is_unavailable()
+    }
+}
+
+impl Reconnects for OriginalLockError {
+    fn reconnects(&self) -> bool {
+        self.is_disconnected() || self.is_unavailable()
+    }
+
+    fn answered(&self) -> bool {
+        self.is_unavailable()
+    }
+}
+
+impl Reconnects for BranchPushError {
+    fn reconnects(&self) -> bool {
         self.is_disconnected()
     }
 }
 
-impl Disconnects for BranchPushError {
-    fn disconnected(&self) -> bool {
-        self.is_disconnected()
-    }
-}
-
-impl Disconnects for RepositoryRenameError {
-    fn disconnected(&self) -> bool {
+impl Reconnects for RepositoryRenameError {
+    fn reconnects(&self) -> bool {
         self.is_disconnected()
     }
 }
@@ -2323,7 +2365,7 @@ impl Lock for GRPCLock {
         &self,
         resources: &[LockResource],
         owner: Option<&str>,
-    ) -> Result<Vec<LockData>, ProtocolError> {
+    ) -> Result<Vec<LockData>, OriginalLockError> {
         with_reconnect(
             &self.connection,
             || async { self.client.read().await.lock(resources, owner).await },
@@ -2337,7 +2379,7 @@ impl Lock for GRPCLock {
         branch: Option<BranchId>,
         owner: Option<&str>,
         description: Option<&str>,
-    ) -> Result<Vec<LockData>, ProtocolError> {
+    ) -> Result<Vec<LockData>, OriginalLockError> {
         with_reconnect(
             &self.connection,
             || async {
@@ -2352,7 +2394,7 @@ impl Lock for GRPCLock {
         .await
     }
 
-    async fn status(&self, resources: &[LockResource]) -> Result<Vec<LockData>, ProtocolError> {
+    async fn status(&self, resources: &[LockResource]) -> Result<Vec<LockData>, OriginalLockError> {
         with_reconnect(
             &self.connection,
             || async { self.client.read().await.status(resources).await },
@@ -2361,7 +2403,10 @@ impl Lock for GRPCLock {
         .await
     }
 
-    async fn unlock(&self, resources: &[LockResource]) -> Result<Vec<LockResource>, ProtocolError> {
+    async fn unlock(
+        &self,
+        resources: &[LockResource],
+    ) -> Result<Vec<LockResource>, OriginalLockError> {
         with_reconnect(
             &self.connection,
             || async { self.client.read().await.unlock(resources).await },

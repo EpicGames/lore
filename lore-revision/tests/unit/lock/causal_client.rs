@@ -29,6 +29,7 @@ use lore_transport::ProtocolError;
 use lore_transport::test_util::lock_server::ConfirmReply;
 use lore_transport::test_util::lock_server::ScriptedLockServer;
 use lore_transport::test_util::lock_server::entry_cap_refusal;
+use lore_transport::test_util::lock_server::lock_store_unavailable;
 
 use super::causal_client_route::file_id;
 use super::causal_client_route::repository;
@@ -684,6 +685,29 @@ async fn a_failed_part_keeps_the_payload_of_its_denials() {
     assert_eq!(denial.reason, Reason::Contention as u8);
     assert_eq!(denial.holder_branch, holder);
     assert_eq!(denial.holder.as_str(), "someone");
+}
+
+/// An acquisition whose lock store becomes unavailable once the server has opened it, part way
+/// through its results, fails as unavailable in one attempt, with each of its files.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_acquisition_whose_store_becomes_unavailable_mid_stream_is_unavailable() {
+    let server = ScriptedLockServer::new();
+    server.fail_acquisition_after(0, 1, lock_store_unavailable());
+    let repository = LORE_CONTEXT
+        .scope(setup_test_execution(), repository())
+        .await;
+    let files = files(2);
+    let (acquired, events) = acquire_on(&server, &one_route(&repository, &files), &partial()).await;
+    assert!(acquired.is_err_and(|err| err.is_unavailable()));
+    assert_eq!(server.acquisitions().len(), 1);
+    let codes: Vec<LoreErrorCode> = events
+        .iter()
+        .filter_map(|event| match event {
+            LoreEvent::LockFileNotAcquired(data) => Some(data.error_code),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(codes, [LoreErrorCode::Unavailable; 2]);
 }
 
 /// Under `partial`, a path the client found no entry for is denied, and the routes are still

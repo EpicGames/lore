@@ -42,6 +42,8 @@ pub use grpc_internal_server::GrpcInternalServerBuilder;
 use lore_base::error::Cancelled;
 use lore_base::types::Context;
 use lore_base::types::Hash;
+use lore_proto::lore::error::v1::ErrorReason;
+use lore_proto::lore::error::v1::LORE_ERROR_DOMAIN;
 use lore_revision::branch::BranchError;
 use lore_revision::commit::CommitError;
 use lore_revision::diff::DiffError;
@@ -81,6 +83,8 @@ use tonic::Code;
 use tonic::Extensions;
 use tonic::Status;
 use tonic::metadata::MetadataMap;
+use tonic_types::ErrorDetails;
+use tonic_types::StatusExt;
 use tracing::debug;
 use tracing::info;
 use tracing::warn;
@@ -1003,6 +1007,30 @@ where
             }
         }
     }
+}
+
+/// `code` carrying an `ErrorInfo` of `reason` with the metadata entry `metadata` where one is
+/// given, as the rich error model encodes it. An `ErrorInfo`'s type URL alone is 40 bytes, before
+/// its domain and reason, so the details are never 32 or 48 bytes long, the lengths of a branch
+/// latest and an address a client reads from the details of other refusals.
+pub(crate) fn refusal(
+    code: Code,
+    reason: ErrorReason,
+    metadata: Option<(&str, String)>,
+    message: &str,
+) -> Status {
+    Status::with_error_details(
+        code,
+        message,
+        ErrorDetails::with_error_info(
+            reason.as_str_name(),
+            LORE_ERROR_DOMAIN,
+            metadata
+                .map(|(key, value)| (key.to_string(), value))
+                .into_iter()
+                .collect::<std::collections::HashMap<_, _>>(),
+        ),
+    )
 }
 
 pub fn warn_error_to_status<E, Callback>(error: &E, map: Callback) -> Status

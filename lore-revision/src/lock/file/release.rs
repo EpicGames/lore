@@ -49,6 +49,7 @@ pub enum ReleaseError {
     Disconnected,
     InvalidArguments,
     SlowDown,
+    Unavailable,
     NotAuthorized,
     NotAuthenticated,
     Maintenance,

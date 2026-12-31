@@ -23,6 +23,7 @@ use lore_proto::lock::StatusRequest;
 use lore_proto::lock::StatusResponse;
 use lore_proto::lock::UnlockRequest;
 use lore_proto::lock::UnlockResponse;
+use lore_proto::lore::error::v1::ErrorReason;
 use lore_revision::lock::LockError;
 use lore_revision::lock::LockQuery;
 use lore_revision::lock::LockStore;
@@ -31,6 +32,7 @@ use lore_revision::lore::RepositoryId;
 use lore_revision::notification::NotificationSender;
 use lore_telemetry::InstrumentProvider;
 use opentelemetry::metrics::Histogram;
+use tonic::Code;
 use tonic::Request;
 use tonic::Response;
 use tonic::Status;
@@ -50,6 +52,7 @@ use crate::grpc::forwarded_requests::ForwardedRequests;
 use crate::grpc::hook_user_agent;
 use crate::grpc::is_elevated;
 use crate::grpc::no_repository_access_status;
+use crate::grpc::refusal;
 use crate::grpc::require_action;
 use crate::grpc::warn_error_to_status;
 use crate::hooks::HookContext;
@@ -462,16 +465,23 @@ async fn lock_as_user(
     Ok(locks.into_iter().map(Into::into).collect())
 }
 
-/// The status a failed lock store call answers.
+/// The status a failed lock store call answers. A store that is unavailable answers `UNAVAILABLE`
+/// with a reason of `ERROR_REASON_LOCK_STORE_UNAVAILABLE`, which tells a client the outage from a
+/// connection that dropped.
 pub(crate) fn handle_lock_error(error: &LockError) -> Status {
     match error {
         LockError::Cancelled(_) => Status::cancelled(error.to_string()),
         LockError::LockNotFound(_) => Status::not_found(error.to_string()),
         LockError::LockNotOwned(_) => Status::failed_precondition(error.to_string()),
         LockError::SlowDown(_) => Status::resource_exhausted(error.to_string()),
-        LockError::Unavailable(_) => {
-            warn_error_to_status(error, |error| Status::unavailable(error.to_string()))
-        }
+        LockError::Unavailable(_) => warn_error_to_status(error, |error| {
+            refusal(
+                Code::Unavailable,
+                ErrorReason::LockStoreUnavailable,
+                None,
+                &error.to_string(),
+            )
+        }),
         LockError::InvalidArguments(_) => Status::invalid_argument(error.to_string()),
         LockError::Internal(_) => {
             warn!(error = ?error, "LockData operation failed");

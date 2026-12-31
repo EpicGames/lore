@@ -339,11 +339,119 @@ async fn attempts_are_bounded_when_the_channel_never_recovers() {
         result.is_err_and(|err| err.is_disconnected()),
         "giving up must report a disconnect",
     );
-    assert_eq!(attempts.load(Ordering::Relaxed), MAX_RECONNECTS_PER_OP);
-    assert_eq!(rebuilds.load(Ordering::Relaxed), MAX_RECONNECTS_PER_OP);
+    assert_eq!(
+        attempts.load(Ordering::Relaxed),
+        usize::from(MAX_RECONNECTS_PER_OP)
+    );
+    assert_eq!(
+        rebuilds.load(Ordering::Relaxed),
+        usize::from(MAX_RECONNECTS_PER_OP)
+    );
 }
 
-/// A failed rebuild ends the call with its error, without another attempt.
+/// A lock call whose attempts run out fails as its last one did, as an unavailable lock store or as
+/// a dropped connection, whatever the earlier ones met.
+#[tokio::test]
+async fn a_lock_call_whose_attempts_run_out_fails_as_the_last_one_did() {
+    use lore_transport::error::OriginalLockError;
+
+    for last_unavailable in [true, false] {
+        let connection = test_connection();
+        let attempts = AtomicUsize::new(0);
+
+        let result: Result<(), OriginalLockError> = with_reconnect(
+            &connection,
+            || async {
+                let last = attempts.fetch_add(1, Ordering::Relaxed) + 1
+                    == usize::from(MAX_RECONNECTS_PER_OP);
+                Err(if last == last_unavailable {
+                    lore_base::error::Unavailable.into()
+                } else {
+                    lore_base::error::Disconnected.into()
+                })
+            },
+            |_| async { Ok(()) },
+        )
+        .await;
+
+        let failure = result.expect_err("no attempt succeeds");
+        assert_eq!(failure.is_unavailable(), last_unavailable, "{failure:?}");
+        assert_eq!(failure.is_disconnected(), !last_unavailable, "{failure:?}");
+        assert_eq!(
+            attempts.load(Ordering::Relaxed),
+            usize::from(MAX_RECONNECTS_PER_OP)
+        );
+    }
+}
+
+/// A lock call whose attempts run out and whose last rebuild then fails, as when the server stops
+/// accepting connections, fails with the last attempt's error where that is the unavailable lock
+/// store the server answered, and with the rebuild's where the attempt's connection dropped or a
+/// cancel ended the rebuild.
+#[tokio::test]
+async fn a_failed_last_rebuild_does_not_hide_the_last_attempt_s_error() {
+    use lore_base::error::Cancelled;
+    use lore_base::error::Disconnected;
+    use lore_base::error::NotAuthenticated;
+    use lore_base::error::Unavailable;
+    use lore_transport::error::OriginalLockError;
+
+    type Case = (
+        fn() -> OriginalLockError,
+        fn() -> ProtocolError,
+        fn(&OriginalLockError) -> bool,
+    );
+    let cases: [Case; 3] = [
+        (
+            || Unavailable.into(),
+            || Disconnected.into(),
+            OriginalLockError::is_unavailable,
+        ),
+        (
+            || Unavailable.into(),
+            || Cancelled.into(),
+            OriginalLockError::is_cancelled,
+        ),
+        (
+            || Disconnected.into(),
+            || NotAuthenticated.into(),
+            OriginalLockError::is_not_authenticated,
+        ),
+    ];
+    for (attempt, rebuild, expected) in cases {
+        let connection = test_connection();
+        let attempts = AtomicUsize::new(0);
+        let rebuilds = AtomicUsize::new(0);
+
+        let result: Result<(), OriginalLockError> = with_reconnect(
+            &connection,
+            || async {
+                attempts.fetch_add(1, Ordering::Relaxed);
+                Err(attempt())
+            },
+            |_| async {
+                if rebuilds.fetch_add(1, Ordering::Relaxed) + 1 < usize::from(MAX_RECONNECTS_PER_OP)
+                {
+                    Ok(())
+                } else {
+                    Err(rebuild())
+                }
+            },
+        )
+        .await;
+
+        let failure = result.expect_err("no attempt succeeds");
+        assert!(expected(&failure), "{failure:?}");
+        for made in [&attempts, &rebuilds] {
+            assert_eq!(
+                made.load(Ordering::Relaxed),
+                usize::from(MAX_RECONNECTS_PER_OP)
+            );
+        }
+    }
+}
+
+/// A rebuild that fails while attempts are left ends the call with its error, without another attempt.
 #[tokio::test]
 async fn a_failed_rebuild_returns_its_error() {
     let connection = test_connection();
@@ -399,7 +507,7 @@ async fn the_epoch_is_read_afresh_for_every_attempt() {
     let seen = seen.lock().clone();
     assert_eq!(
         seen,
-        (1..=MAX_RECONNECTS_PER_OP as u32).collect::<Vec<_>>(),
+        (1..=u32::from(MAX_RECONNECTS_PER_OP)).collect::<Vec<_>>(),
         "each attempt must observe the epoch left by the previous rebuild",
     );
 }

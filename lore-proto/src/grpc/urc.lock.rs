@@ -241,6 +241,11 @@ pub mod lock_service_client {
     )]
     use tonic::codegen::*;
     use tonic::codegen::http::Uri;
+    /// Every RPC fails with `UNAVAILABLE`, which a client retries, when the server's
+    /// lock store can't be reached, doesn't answer in time or fails on its side. The
+    /// status details then carry a `google.rpc.ErrorInfo` with `domain`
+    /// `lore.error.v1` and `reason` `ERROR_REASON_LOCK_STORE_UNAVAILABLE`, as
+    /// `lore/error/v1/error.proto` defines it.
     #[derive(Debug, Clone)]
     pub struct LockServiceClient<T> {
         inner: tonic::client::Grpc<T>,
@@ -477,6 +482,11 @@ pub mod lock_service_server {
             tonic::Status,
         >;
     }
+    /// Every RPC fails with `UNAVAILABLE`, which a client retries, when the server's
+    /// lock store can't be reached, doesn't answer in time or fails on its side. The
+    /// status details then carry a `google.rpc.ErrorInfo` with `domain`
+    /// `lore.error.v1` and `reason` `ERROR_REASON_LOCK_STORE_UNAVAILABLE`, as
+    /// `lore/error/v1/error.proto` defines it.
     #[derive(Debug)]
     pub struct LockServiceServer<T> {
         inner: Arc<T>,

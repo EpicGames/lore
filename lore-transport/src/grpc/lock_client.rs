@@ -23,8 +23,9 @@ use super::Channel;
 use super::GRPCAuthRef;
 use super::RequestScopedCounter;
 use super::grpc_retry;
-use super::handle_error;
-use crate::error::ProtocolError;
+use super::handle_error_as;
+use crate::error::OriginalLockError;
+use crate::error::original_lock_error;
 
 /// The clients of the original lock service, `urc.lock`, and of the causal lock service,
 /// `lore.lock.v1`, for one repository, over one channel.
@@ -53,7 +54,7 @@ impl LockService {
         &self,
         resources: &[LockResource],
         owner: Option<&str>,
-    ) -> Result<Vec<LockData>, ProtocolError> {
+    ) -> Result<Vec<LockData>, OriginalLockError> {
         lore_debug!("Locking resources");
 
         let _ = RequestScopedCounter::new(self.request_inflight.clone());
@@ -73,7 +74,7 @@ impl LockService {
                     Ok(response) => {
                         break response.into_inner().locks;
                     }
-                    Err(status) => handle_error(&mut retry, status).await?,
+                    Err(status) => handle_error_as(&mut retry, status, original_lock_error).await?,
                 }
             } else {
                 let request = LockRequest { resources };
@@ -83,7 +84,7 @@ impl LockService {
                     Ok(response) => {
                         break response.into_inner().locks;
                     }
-                    Err(status) => handle_error(&mut retry, status).await?,
+                    Err(status) => handle_error_as(&mut retry, status, original_lock_error).await?,
                 }
             }
         };
@@ -96,7 +97,7 @@ impl LockService {
         branch: Option<Context>,
         owner: Option<&str>,
         description: Option<&str>,
-    ) -> Result<Vec<LockData>, ProtocolError> {
+    ) -> Result<Vec<LockData>, OriginalLockError> {
         lore_debug!("Querying resources");
 
         let _ = RequestScopedCounter::new(self.request_inflight.clone());
@@ -114,14 +115,17 @@ impl LockService {
                 Ok(response) => {
                     break response.into_inner().result;
                 }
-                Err(status) => handle_error(&mut retry, status).await?,
+                Err(status) => handle_error_as(&mut retry, status, original_lock_error).await?,
             }
         };
 
         Ok(locks.into_iter().map(Into::into).collect())
     }
 
-    pub async fn status(&self, resources: &[LockResource]) -> Result<Vec<LockData>, ProtocolError> {
+    pub async fn status(
+        &self,
+        resources: &[LockResource],
+    ) -> Result<Vec<LockData>, OriginalLockError> {
         lore_debug!("Fetching resource lock status");
 
         let _ = RequestScopedCounter::new(self.request_inflight.clone());
@@ -138,7 +142,7 @@ impl LockService {
                 Ok(response) => {
                     break response.into_inner().locks;
                 }
-                Err(status) => handle_error(&mut retry, status).await?,
+                Err(status) => handle_error_as(&mut retry, status, original_lock_error).await?,
             }
         };
 
@@ -148,7 +152,7 @@ impl LockService {
     pub async fn unlock(
         &self,
         resources: &[LockResource],
-    ) -> Result<Vec<LockResource>, ProtocolError> {
+    ) -> Result<Vec<LockResource>, OriginalLockError> {
         lore_debug!("Releasing resources");
 
         let _ = RequestScopedCounter::new(self.request_inflight.clone());
@@ -169,7 +173,7 @@ impl LockService {
                     if status.code() == Code::NotFound {
                         return Ok(vec![]);
                     }
-                    handle_error(&mut retry, status).await?;
+                    handle_error_as(&mut retry, status, original_lock_error).await?;
                 }
             }
         };

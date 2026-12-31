@@ -16,9 +16,11 @@ package lore.lock.v1;
 //
 // Every RPC fails with `UNAVAILABLE`, which a client retries, when the server
 // can't reach a store the request needs, or a read from one fails in a way a
-// retry can clear. Every RPC fails with `INVALID_ARGUMENT`, a reason of
-// `ERROR_REASON_INVALID_FORMAT` and an `ErrorInfo` field naming the field, when
-// a set field that this file documents as a 16-byte id holds another length.
+// retry can clear. Where that store is the lock store, the failure carries a
+// reason of `ERROR_REASON_LOCK_STORE_UNAVAILABLE`. Every RPC fails with
+// `INVALID_ARGUMENT`, a reason of `ERROR_REASON_INVALID_FORMAT` and an
+// `ErrorInfo` field naming the field, when a set field that this file
+// documents as a 16-byte id holds another length.
 //
 // A client uses this service only when `lore.environment.v1.Config.causal_locks`
 // is true.

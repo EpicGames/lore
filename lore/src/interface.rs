@@ -4425,6 +4425,9 @@ pub type LoreLockFileAcquireArgs = crate::lock::LoreLockFileAcquireArgs;
 /// deny is logged as a warning. Where the server doesn't serve causal locks, the call uses the
 /// original lock service and logs a warning that the locks it takes have no causal protection.
 ///
+/// A call that fails because the server answers that its lock store is unavailable completes with
+/// `LORE_ERROR_CODE_UNAVAILABLE`.
+///
 /// A cancel stops the call, as `lore_cancel` describes, and the call completes with
 /// `LORE_ERROR_CODE_CANCELLED`. The call stops while it waits for the connection to the remote to
 /// be established, and, through the causal lock service, while it resolves the paths, while it
@@ -4434,10 +4437,13 @@ pub type LoreLockFileAcquireArgs = crate::lock::LoreLockFileAcquireArgs;
 /// earlier parts took. Once it confirms a part, it runs until that part's outcome is known, reading
 /// what the confirm took from the server's lock status where the confirm fails or its answer
 /// doesn't arrive; where that part was the last, no work is left to stop, and the call completes
-/// with its own status. Through the original lock service, it stops while a request waits to be sent
-/// again after the remote asked it to slow down, or to reconnect after its connection dropped, and,
-/// where a request fails, asks the remote to release the locks its other requests took, keeping
-/// those held before the call, and a lock whose request's answer didn't arrive, to the end of that
+/// with its own status. Through the original lock service, it stops while a request waits to be
+/// sent again after the remote asked it to slow down, and, after its connection dropped or the
+/// server's lock store was unavailable, while it waits for another call's reconnect or between two
+/// attempts to connect. Where the first attempt connects, a request with attempts left is sent
+/// again without a check for the cancel. Where a request fails, the call asks the remote to release
+/// the locks its other requests took, keeping those held before the call, and a lock whose
+/// request's answer didn't arrive or said the lock store was unavailable, to the end of that
 /// release, up to the reconnects and the retries of a throttled request the client makes. Where
 /// that release fails in part or whole, the call still fails with the failure that stopped it,
 /// `LORE_ERROR_CODE_CANCELLED` after a cancel, and reports each lock that release didn't release
@@ -4494,10 +4500,13 @@ pub extern "C" fn lore_lock_file_acquire(
 /// earlier parts took. Once it confirms a part, it runs until that part's outcome is known, reading
 /// what the confirm took from the server's lock status where the confirm fails or its answer
 /// doesn't arrive; where that part was the last, no work is left to stop, and the call completes
-/// with its own status. Through the original lock service, it stops while a request waits to be sent
-/// again after the remote asked it to slow down, or to reconnect after its connection dropped, and,
-/// where a request fails, asks the remote to release the locks its other requests took, keeping
-/// those held before the call, and a lock whose request's answer didn't arrive, to the end of that
+/// with its own status. Through the original lock service, it stops while a request waits to be
+/// sent again after the remote asked it to slow down, and, after its connection dropped or the
+/// server's lock store was unavailable, while it waits for another call's reconnect or between two
+/// attempts to connect. Where the first attempt connects, a request with attempts left is sent
+/// again without a check for the cancel. Where a request fails, the call asks the remote to release
+/// the locks its other requests took, keeping those held before the call, and a lock whose
+/// request's answer didn't arrive or said the lock store was unavailable, to the end of that
 /// release, up to the reconnects and the retries of a throttled request the client makes. Where
 /// that release fails in part or whole, the call still fails with the failure that stopped it,
 /// `LORE_ERROR_CODE_CANCELLED` after a cancel, and reports each lock that release didn't release
@@ -4552,6 +4561,9 @@ pub type LoreLockFileStatusArgs = crate::lock::LoreLockFileStatusArgs;
 /// holds it. A path that names a directory fails the call with `LORE_ERROR_CODE_INVALID_PATH`, and
 /// a path the instance's revision doesn't hold, or one behind a link that doesn't follow the
 /// branch, is reported as ignored.
+///
+/// A call that fails because the server answers that its lock store is unavailable completes with
+/// `LORE_ERROR_CODE_UNAVAILABLE`.
 ///
 /// This call does not take a cancel yet.
 ///
@@ -4630,6 +4642,9 @@ pub type LoreLockFileQueryArgs = crate::lock::LoreLockFileQueryArgs;
 /// reports the lock on the path's file whichever branch of the file's scope holds it, a lock on a
 /// file the current revision doesn't hold is named by its file ID, and a `path` that names a
 /// directory fails the call with `LORE_ERROR_CODE_INVALID_PATH`.
+///
+/// A call that fails because the server answers that its lock store is unavailable completes with
+/// `LORE_ERROR_CODE_UNAVAILABLE`.
 ///
 /// # Events
 ///
@@ -4710,6 +4725,9 @@ pub type LoreLockFileReleaseArgs = crate::lock::LoreLockFileReleaseArgs;
 /// `LORE_ERROR_CODE_INVALID_PATH`, and one the instance's revision doesn't hold, or one behind a
 /// link that doesn't follow the branch, with `LORE_ERROR_CODE_FILE_NOT_FOUND`. Where the server
 /// doesn't serve causal locks, `holder` fails the call with `LORE_ERROR_CODE_INVALID_ARGUMENTS`.
+///
+/// A call that fails because the server answers that its lock store is unavailable completes with
+/// `LORE_ERROR_CODE_UNAVAILABLE`.
 ///
 /// This call does not take a cancel yet.
 ///

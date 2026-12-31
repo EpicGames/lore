@@ -20,6 +20,7 @@ use lore_revision::lore::RepositoryId;
 use lore_transport::EnvironmentConfig;
 use lore_transport::test_util::held_protocol::HeldProtocol;
 use lore_transport::test_util::lock_server::ScriptedLockServer;
+use lore_transport::test_util::lock_server::lock_store_unavailable;
 use lore_transport::types::EnvironmentServerConfig;
 use tonic::Status;
 
@@ -1055,6 +1056,85 @@ async fn a_forced_release_whose_status_read_fails_releases_nothing() {
     assert!(released.is_empty());
     assert!(server.releases().is_empty());
     assert_eq!(server.force_releases(), 0);
+}
+
+/// Each lock call through either lock service that fails because the server's lock store is
+/// unavailable completes with `LORE_ERROR_CODE_UNAVAILABLE`, which the command line exits with, and
+/// one the server fails with a bare `UNAVAILABLE` with `LORE_ERROR_CODE_DISCONNECTED`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lock_call_whose_store_is_unavailable_completes_as_unavailable() {
+    for causal_locks in [true, false] {
+        let root = TempDir::new("lore-lock-store-unavailable-");
+        let server = ScriptedLockServer::new();
+        instance_locking(
+            root.path(),
+            EnvironmentServerConfig {
+                causal_locks,
+                ..EnvironmentServerConfig::default()
+            },
+            &server,
+            false,
+        )
+        .await;
+        for (failure, code) in [
+            (lock_store_unavailable(), LoreErrorCode::Unavailable),
+            (
+                Status::unavailable("going away"),
+                LoreErrorCode::Disconnected,
+            ),
+        ] {
+            server.fail_requests(failure);
+
+            let (acquired, events) = acquire(root.path()).await;
+            let (_events, callback) = recording_callback();
+            let status = lore::lock::file_status(
+                online(root.path()),
+                lore::lock::LoreLockFileStatusArgs {
+                    paths: named_paths(root.path()),
+                    branch: LoreString::default(),
+                },
+                callback,
+            )
+            .await;
+            let (_events, callback) = recording_callback();
+            let query = lore::lock::file_query(
+                online(root.path()),
+                lore::lock::LoreLockFileQueryArgs {
+                    branch: LoreString::default(),
+                    owner: LoreString::default(),
+                    path: LoreString::default(),
+                },
+                callback,
+            )
+            .await;
+            let (_events, callback) = recording_callback();
+            let release = lore::lock::file_release(
+                online(root.path()),
+                lore::lock::LoreLockFileReleaseArgs {
+                    paths: named_paths(root.path()),
+                    branch: LoreString::default(),
+                    owner: LoreString::default(),
+                    owner_id: LoreString::default(),
+                    holder: LoreString::default(),
+                },
+                callback,
+            )
+            .await;
+            let forced = force_release(root.path(), LoreArray::default(), "", false)
+                .await
+                .0;
+
+            assert_eq!(
+                [acquired, status, query, release, forced],
+                [code as i32; 5],
+                "causal locks: {causal_locks}"
+            );
+            assert!(events.iter().all(|event| match event {
+                LoreEvent::LockFileNotAcquired(data) => data.error_code == code,
+                _ => true,
+            }));
+        }
+    }
 }
 
 /// A dry run of a forced release of every lock a user holds reports the locks it would release,

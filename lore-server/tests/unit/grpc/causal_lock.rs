@@ -3320,7 +3320,9 @@ async fn an_idle_stream_ends_at_the_server_s_shutdown_and_cancels_its_reservatio
         assert!(fixture.holder(0).await.is_some());
 
         shutdown.cancel();
-        assert_eq!(client.failure().await.code(), Code::Unavailable);
+        let ended = client.failure().await;
+        assert_eq!(ended.code(), Code::Unavailable);
+        assert!(ended.get_error_details().error_info().is_none());
         until(|| async { fixture.holder(0).await.is_none() }).await;
     })
     .await;
@@ -4134,12 +4136,17 @@ async fn a_file_the_branch_deleted_is_granted_only_where_it_carries_the_conclude
 async fn a_store_failure_mid_stream_ends_it_as_a_throttle_or_unavailable() {
     run(|| async {
         let fixture = Fixture::new(1).await;
-        for (error, code) in [
+        for (error, code, reason) in [
             (
                 (|| lore_base::error::SlowDown.into()) as fn() -> lore_revision::lock::LockError,
                 Code::ResourceExhausted,
+                None,
             ),
-            (|| lore_base::error::Unavailable.into(), Code::Unavailable),
+            (
+                || lore_base::error::Unavailable.into(),
+                Code::Unavailable,
+                Some(ErrorReason::LockStoreUnavailable),
+            ),
         ] {
             let store = Arc::new(FaultyCausalStore {
                 inner: fixture.store.clone(),
@@ -4153,9 +4160,9 @@ async fn a_store_failure_mid_stream_ends_it_as_a_throttle_or_unavailable() {
             fixture.entry(&client, 0).await;
             let status = client.failure().await;
             assert_eq!(status.code(), code);
-            assert!(
-                status.get_error_details().error_info().is_none(),
-                "the failure carries no reason"
+            assert_eq!(
+                lore_proto::lore::error::v1::lore_error_info(&status).map(|(reason, _)| reason),
+                reason
             );
         }
     })

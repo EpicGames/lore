@@ -249,7 +249,8 @@ pub struct Cancelled;
 
 /// A store the server needs couldn't be reached, didn't answer in time, or failed on its side,
 /// so the operation didn't complete. Unlike [`SlowDown`], which reports a store declining work
-/// under load, this reports a store that isn't serving. Retrying later is the right response.
+/// under load, this reports a store that isn't serving, and unlike [`Disconnected`], the server
+/// itself answered. Retrying later is the right response.
 #[derive(Debug, Clone, Error, FfiError)]
 #[error("A store the operation needs is unavailable")]
 #[ffi_code(34)]

@@ -298,15 +298,21 @@ mod lock {
     }
 
     /// A lock the store fails is answered with the code of the store's error: the retryable
-    /// `UNAVAILABLE` for a store that is unavailable, and `CANCELLED` for a store that stops at the
-    /// request's cancellation.
+    /// `UNAVAILABLE`, with the reason that names the lock store, for a store that is unavailable, and
+    /// `CANCELLED` for a store that stops at the request's cancellation.
     #[tokio::test]
     async fn a_lock_the_store_fails_is_answered_with_the_code_of_its_error() {
-        let cases: [(fn() -> lore_revision::lock::LockError, Code); 2] = [
-            (|| lore_base::error::Unavailable.into(), Code::Unavailable),
-            (|| lore_base::error::Cancelled.into(), Code::Cancelled),
+        use lore_proto::lore::error::v1::ErrorReason;
+
+        let cases = [
+            (
+                (|| lore_base::error::Unavailable.into()) as fn() -> lore_revision::lock::LockError,
+                Code::Unavailable,
+                Some(ErrorReason::LockStoreUnavailable),
+            ),
+            (|| lore_base::error::Cancelled.into(), Code::Cancelled, None),
         ];
-        for (error, code) in cases {
+        for (error, code, reason) in cases {
             let mut lock_store = store::with_limit(None);
             lock_store
                 .expect_lock_resources()
@@ -332,6 +338,10 @@ mod lock {
                 .expect_err("a failed store fails the lock");
 
             assert_eq!(refused.code(), code, "{refused:?}");
+            assert_eq!(
+                lore_proto::lore::error::v1::lore_error_info(&refused).map(|(reason, _)| reason),
+                reason
+            );
         }
     }
 }
