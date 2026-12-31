@@ -78,7 +78,7 @@ pub async fn lock_handler(
     request: Request<LockRequest>,
     lock_store: &dyn LockStore,
     notification: &dyn NotificationSender,
-    hook_dispatcher: &HookDispatcher,
+    hook_dispatcher: &Arc<HookDispatcher>,
 ) -> Result<Response<LockResponse>, Status> {
     let caller_context = CallerContext::from_forwarded_request(&request)?;
 

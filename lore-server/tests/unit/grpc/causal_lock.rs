@@ -71,6 +71,7 @@ use lore_server::grpc::causal_lock::acquire::NOTIFIED_LOCKS;
 use lore_server::grpc::causal_lock::acquire::NotificationPart;
 use lore_server::grpc::causal_lock::acquire::WALK_PATH_BYTES;
 use lore_server::grpc::get_write_token;
+use lore_server::hooks::HookDispatcher;
 use lore_server::lock::causal::CausalStore;
 use lore_server::lock::causal::LocalCausalLockStore;
 use lore_server::lock::store::LocalLockStore;
@@ -92,6 +93,7 @@ use crate::store::test_support::store_repository_metadata;
 use crate::store::test_support::test_store_create;
 use crate::util::shared_read::Recorder;
 
+mod lock_hook;
 mod moves;
 mod service;
 mod unlocked;
@@ -141,16 +143,40 @@ impl Fixture {
     /// outermost first, so that each file's path is `directories` joined by `/`, then its name.
     async fn below(count: usize, directories: &[String]) -> Self {
         let (immutable, mutable, _) = test_store_create().await.expect("the stores open");
+        let store = Arc::new(LocalCausalLockStore::new(
+            Lease::default(),
+            Clock::system(),
+            CausalLockMetrics::new(&CausalLockInstrumentProvider),
+        ));
+        Self::over(immutable, mutable, store, count, directories).await
+    }
+
+    /// Another repository of `count` files in this fixture's stores.
+    async fn beside(&self, count: usize) -> Self {
+        Self::over(
+            self.immutable.clone(),
+            self.mutable.clone(),
+            self.store.clone(),
+            count,
+            &[],
+        )
+        .await
+    }
+
+    /// [`Self::below`], in stores that may hold other repositories.
+    async fn over(
+        immutable: Arc<dyn lore_storage::ImmutableStore>,
+        mutable: Arc<dyn lore_storage::MutableStore>,
+        store: Arc<LocalCausalLockStore>,
+        count: usize,
+        directories: &[String],
+    ) -> Self {
         let repository = RepositoryId::from(uuid::Uuid::now_v7());
         let fixture = Self {
             immutable,
             mutable,
             repository,
-            store: Arc::new(LocalCausalLockStore::new(
-                Lease::default(),
-                Clock::system(),
-                CausalLockMetrics::new(&CausalLockInstrumentProvider),
-            )),
+            store,
             branch: BranchId::default(),
             revision: Hash::default(),
             files: Vec::new(),
@@ -440,6 +466,7 @@ impl Fixture {
             causal,
             legacy: None,
             notification: Arc::new(lore_server::notification::local::NotificationSender::default()),
+            hook_dispatcher: Arc::new(HookDispatcher::empty()),
             authorizer: crate::util::test_support::allow_all_authorizer(),
             shutdown: CancellationToken::new(),
         }
@@ -587,6 +614,47 @@ async fn add_directory(state: &State, writer: &Arc<RepositoryContext>, name: &st
         name,
     )
     .await
+}
+
+/// Adds a link named `linked` under the root of `state`, to `revision` of the repository `linked` on
+/// its branch `branch`, answering its node.
+async fn add_link(
+    state: &State,
+    writer: &Arc<RepositoryContext>,
+    linked: RepositoryId,
+    branch: BranchId,
+    revision: Hash,
+) -> NodeID {
+    let link = state
+        .node_add(
+            writer.clone(),
+            ROOT_NODE,
+            lore_revision::node::Node {
+                flags: NodeFlags::Link.bits(),
+                child: ROOT_NODE,
+                address: lore_base::types::Address {
+                    hash: revision,
+                    context: linked.into(),
+                },
+                name_hash: lore_storage::hash::hash_string("linked"),
+                ..Default::default()
+            },
+            "linked",
+        )
+        .await
+        .expect("the link is added");
+    state
+        .link_add(
+            writer.clone(),
+            linked,
+            branch,
+            revision,
+            link,
+            LinkFlags::NoFlags,
+        )
+        .await
+        .expect("the link registers");
+    link
 }
 
 /// Moves the node `node` of `state` under `parent` as `name`, staged as a move.
@@ -2419,35 +2487,14 @@ async fn confirm_reads_nothing_below_a_link_whose_pin_moved() {
         let mut link = NodeID::default();
         fixture
             .edit_branch(async |state, writer| {
-                link = state
-                    .node_add(
-                        writer.clone(),
-                        ROOT_NODE,
-                        lore_revision::node::Node {
-                            flags: NodeFlags::Link.bits(),
-                            child: ROOT_NODE,
-                            address: lore_base::types::Address {
-                                hash: Hash::from_u64(0x11),
-                                context: linked.into(),
-                            },
-                            name_hash: lore_storage::hash::hash_string("linked"),
-                            ..Default::default()
-                        },
-                        "linked",
-                    )
-                    .await
-                    .expect("the link is added");
-                state
-                    .link_add(
-                        writer.clone(),
-                        linked,
-                        BranchId::default(),
-                        Hash::from_u64(0x11),
-                        link,
-                        LinkFlags::NoFlags,
-                    )
-                    .await
-                    .expect("the link registers");
+                link = add_link(
+                    state,
+                    writer,
+                    linked,
+                    BranchId::default(),
+                    Hash::from_u64(0x11),
+                )
+                .await;
             })
             .await;
 

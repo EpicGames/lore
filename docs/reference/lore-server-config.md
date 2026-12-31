@@ -906,10 +906,10 @@ Hooks fire at these points:
 - **`BranchDelete`** — the deletion of a branch.
 - **`RepositoryCreate`** — the creation of a repository.
 - **`Obliterate`** — the obliteration of content.
-- **`Lock`** — an acquisition that grants a branch locks it didn't hold. Post-handlers only. See [Lock hook point](#lock-hook-point).
+- **`Lock`** — an acquisition that grants a branch new locks, through either lock service. Post-handlers only. See [Lock hook point](#lock-hook-point).
 - **`StorageUsage`** — a report of one user's storage traffic in one repository. Post-handlers only. See [StorageUsage hook point](#storageusage-hook-point).
 
-A hook's pre-handler runs before the operation, and the operation waits for it. A pre-handler still running after 1 second, or after the timeout the hook sets for itself, is cancelled and the operation fails with `UNAVAILABLE`, so the client can retry. A hook's post-handler runs after the operation succeeds, in its own task: the client doesn't wait for it, and its result doesn't reach the client. On the v1 `BranchPush`, `BranchCreate`, and `BranchDelete` RPCs, a hook sees the branch name and whether the caller is a service account.
+A hook's pre-handler runs before the operation, and the operation waits for it. A pre-handler still running after 1 second, or after the timeout the hook sets for itself, is cancelled and the operation fails with `UNAVAILABLE`, so the client can retry. A hook's post-handler runs after the operation succeeds, in its own task: the client doesn't wait for it, and its result doesn't reach the client. At `Lock`, it also runs for an acquisition that fails after it took new locks (see [Lock hook point](#lock-hook-point)). On the v1 `BranchPush`, `BranchCreate`, and `BranchDelete` RPCs, a hook sees the branch name and whether the caller is a service account.
 
 Every hook context carries the client's user agent, the name and version the client sends, exactly as the client sent it, when it is 1 to 256 bytes of printable ASCII. Any other value is treated as absent and never fails a request. On a `lore-storage/0.4` connection, over QUIC or a [container socket](#container-sockets), the user agent comes from the client's `ClientIdentify` message, and a later one replaces it. On gRPC it comes from the request's `user-agent` header, which the server reads only when a hook is registered for the request's hook point, or when it forwards a `BranchCreate`, `BranchDelete`, `RepositoryCreate` or `Lock` request to a peer. A forwarded request carries the client's user agent to the peer in its `on-behalf-of-user-agent` header, so the peer's hooks see the user agent the client sent, never the forwarding server's own. A request forwarded by a peer running an earlier release reaches the hooks without a user agent. The client chooses the value, so a hook can read it as the client's claim but not as an identity. Metric labels keep their normalized user agent.
 
@@ -917,12 +917,21 @@ The post-handler of a `BranchPush` also sees what the push changed: the `previou
 
 #### Lock hook point
 
-`Lock` post-handlers run once per successful `Lock` or `AdminLock` call for each branch granted locks it didn't hold. They run on the server whose lock store acquired the locks. Locks the branch already held don't count. An acquisition that grants no new locks or fails runs no hook. The context's user is the user the locks are held for. The context carries the repository, the holder branch, the user agent, the correlation ID, and these metadata keys:
+`Lock` post-handlers run once per acquisition for each branch it newly granted locks. They run on the server whose lock store acquired the locks. An acquisition is one of:
+
+- A successful `Lock` or `AdminLock` call on the original lock service.
+- A lock transaction on the [causal lock service](#causal-lock-service): an `Acquire` stream that confirms. `lore lock acquire` runs one for each repository that owns a file it locks, and several for a repository where it locks more than `max_acquire_entries` files.
+
+Locks the branch already held don't count, and neither do locks a transaction moved from another branch (`lore lock acquire --from`). An acquisition that grants no new locks runs no hook, and neither does a stream that ends without confirming. Renewing or releasing a lock runs none, by force included, nor does a lock whose lease runs out.
+
+A transaction's confirm can fail part way, when the lock store fails after it took some of the locks. The call fails, and the branch keeps those locks, so the hook runs for the new ones among them. When the server can't read which new locks the transaction took, it runs no hook.
+
+The context's user is the user the locks are held for. The context carries the repository, the holder branch, the user agent, the correlation ID, and the metadata keys below. The repository is the one the request names. Through the causal lock service, a client asks the repository that owns a file for its lock, also where it reaches the file through a link, so the context names that repository and its branch.
 
 | Key | Value |
 | --- | --- |
 | `lock_count` | The number of locks newly granted, in decimal. |
-| `caller` | The user ID of the caller who made the request, as `{user}` renders a caller. It differs from the user when an administrator locks on behalf of another user with `AdminLock`. |
+| `caller` | The user ID of the caller who made the request, as `{user}` renders a caller. It differs from the user when an administrator locks on behalf of another user, with `AdminLock` or with `lore lock acquire --owner`. |
 
 The context carries no lock keys or paths, and no revision.
 

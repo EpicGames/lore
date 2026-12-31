@@ -5,7 +5,7 @@ authors:
   - Peter Lockhart
 status: Accepted
 created: 2026-12-10
-updated: 2026-12-18
+updated: 2026-12-31
 ---
 
 # Usage Accounting Hooks in Lore Server
@@ -74,7 +74,7 @@ The `BranchPush` post-handler's context gains two revisions, as metadata entries
 
 ### A `Lock` hook point (G3, G5)
 
-`HookPoint` gains `Lock`. Its post-handlers run once per successful acquisition for each branch granted new locks. They run on the server whose lock store acquired the locks. A request may name resources on several branches. The hook is tied to the acquisition outcome rather than a specific RPC. In today's lock service, this means a successful `Lock` or `AdminLock` call. An administrator uses `AdminLock` to lock on behalf of another user. The count includes only locks newly granted to the holder branch. Locks the branch already held and locks moved to it from another branch don't count. An acquisition that grants no new locks or fails fires nothing. `Lock` dispatches no pre-handler or response handler.
+`HookPoint` gains `Lock`. Its post-handlers run once per acquisition for each branch granted new locks. They run on the server whose lock store acquired the locks. A request may name resources on several branches. The hook is tied to the acquisition outcome rather than a specific RPC. In today's lock service, this means a successful `Lock` or `AdminLock` call. An administrator uses `AdminLock` to lock on behalf of another user. The count includes only locks newly granted to the holder branch. Locks the branch already held and locks moved to it from another branch don't count. An acquisition that grants no new locks fires nothing. `Lock` dispatches no pre-handler or response handler.
 
 The context carries the repository, the holder branch, the user the lock is held for as its user, the user agent, the correlation ID, and two metadata entries: the number of locks newly granted, and the user ID of the caller who made the request. The caller is the user for a `Lock` call, and the administrator for an `AdminLock` call on behalf of another user, so a hook can credit the lock to the holder and the request to whoever made it. The context carries the count, not lock keys or paths, so a lock of many files doesn't copy every path into each hook's context.
 

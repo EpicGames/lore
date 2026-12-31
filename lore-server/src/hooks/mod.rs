@@ -53,7 +53,8 @@
 //! - [`HookPoint::BranchDelete`] - When a branch is deleted
 //! - [`HookPoint::RepositoryCreate`] - When a new repository is created
 //! - [`HookPoint::Obliterate`] - When data is obliterated
-//! - [`HookPoint::Lock`] - When an acquisition grants a branch new locks (post-handlers only)
+//! - [`HookPoint::Lock`] - When an acquisition on either lock service grants a branch new locks
+//!   (post-handlers only)
 //! - [`HookPoint::StorageUsage`] - When a usage window reports its storage totals
 //!   (post-handlers only)
 //!

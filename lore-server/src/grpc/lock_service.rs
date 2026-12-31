@@ -49,8 +49,8 @@ use crate::authnz::repository_authorizer::RepositoryAuthorizer;
 use crate::grpc::check_request_cancelled;
 use crate::grpc::forwarded_requests::CallerContext;
 use crate::grpc::forwarded_requests::ForwardedRequests;
-use crate::grpc::hook_user_agent;
 use crate::grpc::is_elevated;
+use crate::grpc::metadata_user_agent;
 use crate::grpc::no_repository_access_status;
 use crate::grpc::refusal;
 use crate::grpc::require_action;
@@ -192,7 +192,7 @@ pub async fn lock_implementation(
     caller_context: CallerContext,
     lock_store: &dyn LockStore,
     notification: &dyn NotificationSender,
-    hook_dispatcher: &HookDispatcher,
+    hook_dispatcher: &Arc<HookDispatcher>,
 ) -> Result<Response<LockResponse>, Status> {
     if request.resources.is_empty() {
         return Ok(Response::new(LockResponse { locks: vec![] }));
@@ -376,52 +376,82 @@ async fn forward_unlock(
 }
 
 /// Where a lock acquisition reports to the `Lock` post-handlers, and who asked for it.
-struct LockHook<'a> {
-    dispatcher: &'a HookDispatcher,
+#[derive(Clone)]
+pub(crate) struct LockHook {
+    dispatcher: Arc<HookDispatcher>,
     correlation_id: String,
     /// The user ID of the caller who made the request, [`METADATA_CALLER`].
     caller: String,
     user_agent: Option<String>,
 }
 
-impl<'a> LockHook<'a> {
+impl LockHook {
     /// The hook for an acquisition, or `None` when no `Lock` post-handler is registered.
     /// Acquisitions that no hook observes require no copying.
     fn new(
-        dispatcher: &'a HookDispatcher,
+        dispatcher: &Arc<HookDispatcher>,
         correlation_id: &str,
         caller: &str,
         user_agent: Option<String>,
     ) -> Option<Self> {
         dispatcher.has_hooks(HookPoint::Lock).then(|| Self {
-            dispatcher,
+            dispatcher: dispatcher.clone(),
             correlation_id: correlation_id.to_owned(),
             caller: caller.to_owned(),
             user_agent,
         })
     }
 
-    /// Dispatches the `Lock` post-handlers for the locks an acquisition newly granted
-    /// `owner_id`, once for each branch they are on. An acquisition that granted none dispatches
-    /// nothing.
-    fn granted(self, repository: RepositoryId, owner_id: &str, locks: &[LockData]) {
+    /// [`Self::new`] for an acquisition `request` asks this server for, reading the request's
+    /// caller, correlation ID and user agent only where a `Lock` post-handler is registered.
+    pub(crate) fn of_request<T>(
+        dispatcher: &Arc<HookDispatcher>,
+        request: &Request<T>,
+    ) -> Option<Self> {
+        dispatcher.has_hooks(HookPoint::Lock).then(|| Self {
+            dispatcher: dispatcher.clone(),
+            correlation_id: extract_correlation_id(request).unwrap_or_default(),
+            caller: get_user_id(request.extensions()),
+            user_agent: metadata_user_agent(request.metadata(), "user-agent"),
+        })
+    }
+
+    /// [`Self::granted_on`] for each branch that `locks`, the locks an acquisition newly granted
+    /// `owner_id`, are on.
+    fn granted(&self, repository: RepositoryId, owner_id: &str, locks: &[LockData]) {
         let mut counts = BTreeMap::<BranchId, usize>::new();
         for lock in locks {
             *counts.entry(lock.resource.branch).or_default() += 1;
         }
         for (branch, count) in counts {
-            let ctx = HookContext::builder()
-                .correlation_id(self.correlation_id.as_str())
-                .hook_point(HookPoint::Lock)
-                .repository(repository)
-                .user(owner_id)
-                .user_agent(self.user_agent.as_deref())
-                .branch(branch)
-                .metadata(METADATA_LOCK_COUNT, count.to_string())
-                .metadata(METADATA_CALLER, self.caller.as_str())
-                .build();
-            self.dispatcher.spawn_post(HookPoint::Lock, ctx);
+            self.granted_on(repository, branch, owner_id, count);
         }
+    }
+
+    /// Dispatches the `Lock` post-handlers for the `count` locks an acquisition newly granted
+    /// `branch` for `owner_id`, and nothing where it granted none. Spawns the handlers and awaits
+    /// none of them.
+    pub(crate) fn granted_on(
+        &self,
+        repository: RepositoryId,
+        branch: BranchId,
+        owner_id: &str,
+        count: usize,
+    ) {
+        if count == 0 {
+            return;
+        }
+        let ctx = HookContext::builder()
+            .correlation_id(self.correlation_id.as_str())
+            .hook_point(HookPoint::Lock)
+            .repository(repository)
+            .user(owner_id)
+            .user_agent(self.user_agent.as_deref())
+            .branch(branch)
+            .metadata(METADATA_LOCK_COUNT, count.to_string())
+            .metadata(METADATA_CALLER, self.caller.as_str())
+            .build();
+        self.dispatcher.spawn_post(HookPoint::Lock, ctx);
     }
 }
 
@@ -433,7 +463,7 @@ impl<'a> LockHook<'a> {
 async fn lock_as_user(
     lock_store: &dyn LockStore,
     notification: &dyn NotificationSender,
-    hook: Option<LockHook<'_>>,
+    hook: Option<LockHook>,
     repository: RepositoryId,
     resources: Vec<lore_proto::lock::Resource>,
     owner_id: &str,
@@ -712,7 +742,7 @@ impl LoreLockService {
         }
 
         let user_id = get_user_id(request.extensions());
-        let user_agent = hook_user_agent(&request, &self.hook_dispatcher, HookPoint::Lock);
+        let hook = LockHook::of_request(&self.hook_dispatcher, &request);
         let lock_request = request.into_inner();
 
         self.locking_histogram.record(
@@ -731,7 +761,6 @@ impl LoreLockService {
         let resources = lock_request.resources;
         let owner = lock_request.owner;
 
-        let hook = LockHook::new(&self.hook_dispatcher, &correlation_id, &user_id, user_agent);
         let execution = setup_execution(module_path!(), correlation_id, user_id.clone());
 
         lore_base::task_local::scope(&LORE_CONTEXT, execution, async move {

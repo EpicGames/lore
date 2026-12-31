@@ -7,10 +7,10 @@
 use super::*;
 
 /// The user every caller is without authentication.
-const ANYONE: &str = lore_revision::lock::UNAUTHENTICATED_USER;
+pub(super) const ANYONE: &str = lore_revision::lock::UNAUTHENTICATED_USER;
 
 /// `Open` on the fixture's branch, moving locks from `from`.
-fn open_from(fixture: &Fixture, from: BranchId) -> lock_v1::Open {
+pub(super) fn open_from(fixture: &Fixture, from: BranchId) -> lock_v1::Open {
     lock_v1::Open {
         branch_from: Bytes::copy_from_slice(from.data()),
         ..fixture.open_message(fixture.branch)
@@ -18,7 +18,7 @@ fn open_from(fixture: &Fixture, from: BranchId) -> lock_v1::Open {
 }
 
 /// [`open_from`], taking no new lock.
-fn open_moving_only(fixture: &Fixture, from: BranchId) -> lock_v1::Open {
+pub(super) fn open_moving_only(fixture: &Fixture, from: BranchId) -> lock_v1::Open {
     lock_v1::Open {
         moves_only: true,
         ..open_from(fixture, from)
@@ -34,7 +34,7 @@ fn bounds_retrying(limit: usize) -> Bounds {
 }
 
 /// Takes the locks of the files at `indices` for `branch` through `service`.
-async fn hold(
+pub(super) async fn hold(
     fixture: &Fixture,
     service: &LoreCausalLockService,
     branch: BranchId,
@@ -72,7 +72,7 @@ async fn moving(
 
 /// A stream opened with `open`, with the results of the entries of the files at `indices`, in entry
 /// order.
-async fn decided(
+pub(super) async fn decided(
     fixture: &Fixture,
     service: &LoreCausalLockService,
     open: lock_v1::Open,

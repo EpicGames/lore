@@ -129,12 +129,16 @@ pub enum HookPoint {
     /// Context includes: repository
     Obliterate,
 
-    /// Triggered after an acquisition grants a branch locks it didn't hold,
-    /// once per acquisition and branch, on the server whose lock store took them.
-    /// Post-handlers only. Context includes: repository, branch (the holder
-    /// branch), user (the user the locks are held for), and the `lock_count`
-    /// and `caller` metadata entries. It carries no revision and no lock keys
-    /// or paths.
+    /// Triggered after an acquisition newly grants a branch locks, once per
+    /// acquisition and branch, on the server whose lock store took them. An
+    /// acquisition is a `Lock` or `AdminLock` call on the original lock
+    /// service, or an `Acquire` transaction on the causal lock service. Locks
+    /// the branch already held and locks moved to it from another branch don't
+    /// count. A transaction whose confirm fails part way reports the new locks
+    /// it took. Post-handlers only. Context includes: repository (the one the
+    /// request named), branch (the holder branch), user (the user the locks
+    /// are held for), and the `lock_count` and `caller` metadata entries. It
+    /// carries no revision and no lock keys or paths.
     Lock,
 
     /// Triggered with a usage window's storage totals since its previous

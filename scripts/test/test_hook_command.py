@@ -63,11 +63,12 @@ def _runs(log: Path) -> list[list[str]]:
 @pytest.fixture
 def hook_server(request, tmp_path_factory, lore_server_executable_path, scratch_dir):
     """Returns a function that starts a server with the hook's table enabled or
-    disabled, as its argument says, and returns its `HookServer`. The server
-    stops before its root is removed: finalizers run in reverse order of
+    disabled, as its argument says, and returns its `HookServer`. With
+    `causal_locks`, clients take their locks on its causal lock service. The
+    server stops before its root is removed: finalizers run in reverse order of
     registration."""
 
-    def _hook_server(enabled: bool) -> HookServer:
+    def _hook_server(enabled: bool, causal_locks: bool = False) -> HookServer:
         directory = scratch_dir("hook-command", create=True)
         program = directory / "record_and_refuse.py"
         program.write_text(PROGRAM, encoding="utf-8")
@@ -105,6 +106,9 @@ def hook_server(request, tmp_path_factory, lore_server_executable_path, scratch_
         server_root, server_env = generate_server_config(
             request, tmp_path_factory, ports
         )
+        server_env["LORE__ENVIRONMENT__CONFIG__CAUSAL_LOCKS"] = str(
+            causal_locks
+        ).lower()
         with open(
             server_root / "lore-server" / "config" / "local.toml", "a", encoding="utf-8"
         ) as f:
@@ -239,6 +243,28 @@ def test_post_entry_runs_after_a_lock_with_the_count(new_lore_repo, hook_server)
         assert time.monotonic() < deadline, _runs(server.lock_log)
         time.sleep(0.05)
     assert len(granted(_runs(server.lock_log))) == 2, _runs(server.lock_log)
+
+
+@pytest.mark.smoke
+def test_post_entry_runs_after_a_causal_lock_transaction_with_the_count(
+    new_lore_repo, hook_server
+):
+    server = hook_server(enabled=True, causal_locks=True)
+    repo_id = uuid.uuid4().hex
+    repo: Lore = new_lore_repo(repo_id=repo_id, remote_url=server.remote_url)
+    repo.repository_metadata_set(["unmergeable", "psd"])
+    repo.write_commit_push("Art", {name: name for name in ("a.psd", "b.psd", "c.psd")})
+
+    repo.lock_acquire(["a.psd", "b.psd"])
+    # The second transaction holds a lock already, so only c.psd's counts.
+    repo.lock_acquire(["a.psd", "c.psd"])
+
+    def granted(count: str) -> list[str]:
+        return ["Lock", repo_id, count, "<unknown>"]
+
+    _wait_for(server.lock_log, lambda run: run == granted("1"))
+    runs = _wait_for(server.lock_log, lambda run: run == granted("2"))
+    assert sorted(runs) == [granted("1"), granted("2")]
 
 
 @pytest.mark.smoke

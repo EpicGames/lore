@@ -1651,6 +1651,7 @@ mod lock_hook {
     use tonic::metadata::MetadataValue;
 
     use super::*;
+    use crate::grpc::stalled_notification::StalledNotification;
     use crate::util::hook_recorder::context_recording_dispatcher;
     use crate::util::hook_recorder::next_context;
 
@@ -1821,65 +1822,6 @@ mod lock_hook {
         );
     }
 
-    /// Announces nothing: its lock announcement never finishes, and nothing else is asked of it.
-    struct StalledNotification;
-
-    #[async_trait::async_trait]
-    impl lore_revision::notification::NotificationSender for StalledNotification {
-        async fn branch_created(&self, _: RepositoryId, _: BranchId) {
-            unreachable!("only locks are announced")
-        }
-
-        async fn branch_pushed(&self, _: RepositoryId, _: BranchId, _: &str, _: Hash, _: u64) {
-            unreachable!("only locks are announced")
-        }
-
-        async fn branch_deleted(&self, _: RepositoryId, _: BranchId) {
-            unreachable!("only locks are announced")
-        }
-
-        async fn resource_locked(
-            &self,
-            _: RepositoryId,
-            _: BranchId,
-            _: &str,
-            _: &[lore_base::types::LockResource],
-        ) {
-            std::future::pending::<()>().await;
-        }
-
-        async fn resource_unlocked(
-            &self,
-            _: RepositoryId,
-            _: BranchId,
-            _: &str,
-            _: &[lore_base::types::LockResource],
-        ) {
-            unreachable!("only locks are announced")
-        }
-
-        async fn obliterate(
-            &self,
-            _: RepositoryId,
-            _: lore_base::types::Address,
-        ) -> Result<(), lore_revision::notification::NotificationError> {
-            unreachable!("only locks are announced")
-        }
-
-        async fn compliance_check(
-            &self,
-            _: &str,
-            _: RepositoryId,
-            _: BranchId,
-            _: &str,
-            _: Hash,
-            _: u64,
-            _: Option<String>,
-        ) {
-            unreachable!("only locks are announced")
-        }
-    }
-
     /// The hook reports granted locks before the lock announcement, so a request dropped while
     /// that announcement is under way still reports the locks it took.
     #[tokio::test]
@@ -1887,7 +1829,7 @@ mod lock_hook {
         let (hook_dispatcher, mut contexts) = context_recording_dispatcher(&[HookPoint::Lock]);
         let service = LoreLockService::new(
             Arc::new(LocalLockStore::default()),
-            Arc::new(StalledNotification),
+            Arc::new(StalledNotification::default()),
             Arc::new(AllowAllRepositoryAuthorizer),
             None,
             Duration::from_secs(60),

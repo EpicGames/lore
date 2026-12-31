@@ -122,12 +122,14 @@ use crate::grpc::handlers::branch_push::check_push_access;
 use crate::grpc::handlers::branch_push::ensure_name_maps_to_branch;
 use crate::grpc::interpret_streaming_error;
 use crate::grpc::is_elevated;
+use crate::grpc::lock_service::LockHook;
 use crate::grpc::lock_service::handle_lock_error;
 use crate::grpc::log_server_error;
 use crate::grpc::may_act_on_behalf;
 use crate::grpc::refusal;
 use crate::grpc::repository_metadata::lock_policy;
 use crate::grpc::until_request_cancelled;
+use crate::hooks::HookDispatcher;
 use crate::util::core_hop::outliving_request;
 use crate::util::setup_execution;
 
@@ -873,6 +875,18 @@ fn walk_boxed<'a>(
     Box::pin(walk.walk(entries, results))
 }
 
+/// `request`, with its [`LockHook`] in its extensions where a `Lock` hook is registered. The
+/// transaction it opens reports to that hook as it ends ([`Acquisition::notify`]).
+pub(super) fn with_lock_hook<S>(
+    mut request: tonic::Request<S>,
+    dispatcher: &Arc<HookDispatcher>,
+) -> tonic::Request<S> {
+    if let Some(hook) = LockHook::of_request(dispatcher, &request) {
+        request.extensions_mut().insert(hook);
+    }
+    request
+}
+
 /// Opens an `Acquire` stream: reads `Open`, and refuses the stream, before anything else, where
 /// the service runs as many as it takes, with `RESOURCE_EXHAUSTED` and no reason, a throttle;
 /// otherwise authorizes `Open`, pins the branch's latest revision, and runs the rest of the stream
@@ -1087,7 +1101,8 @@ fn open_moves<'a>(
 struct Acquisition {
     shared: Arc<Shared>,
     repository: Arc<RepositoryContext>,
-    /// The request's extensions, which answer the caller's permissions.
+    /// The request's extensions, which answer the caller's permissions and hold the [`LockHook`]
+    /// the transaction reports to, where a `Lock` hook is registered.
     extensions: Extensions,
     branch: BranchId,
     scope: ScopeId,
@@ -2764,24 +2779,32 @@ impl Acquisition {
         Ok(())
     }
 
-    /// Announces the locks the entries at `confirmed` took: `resource_unlocked` for the source
-    /// branch of those that moved, then `resource_locked` for the branch, one for the user each is
-    /// held for: a lock that moved stays the caller's, where the acquisition may be for another
-    /// user.
+    /// Announces the locks the entries at `confirmed` took: to the `Lock` hook, where one is
+    /// registered, how many the transaction newly granted, those that moved left out; then
+    /// `resource_unlocked` for the source branch of those that moved, and `resource_locked` for the
+    /// branch, one for the user each is held for: a lock that moved stays the caller's, where the
+    /// acquisition may be for another user.
     async fn notify(&self, mut confirmed: Vec<usize>) {
         let owner = &self.transaction.owner;
-        if let Some(moves) = &self.moves {
-            let moved: Vec<usize> = confirmed
+        let moved: Vec<usize> = match &self.moves {
+            Some(_) => confirmed
                 .iter()
                 .copied()
                 .filter(|index| self.moved(*index))
-                .collect();
-            if !moved.is_empty() {
-                Box::pin(self.notify_left(moves, &moved)).await;
-                if *moves.caller != **owner {
-                    self.notify_locked(&moved, &moves.caller).await;
-                    confirmed.retain(|index| !self.moved(*index));
-                }
+                .collect(),
+            None => Vec::new(),
+        };
+        if let Some(hook) = self.extensions.get::<LockHook>() {
+            let granted = confirmed.len() - moved.len();
+            hook.granted_on(self.transaction.repository, self.branch, owner, granted);
+        }
+        if let Some(moves) = &self.moves
+            && !moved.is_empty()
+        {
+            Box::pin(self.notify_left(moves, &moved)).await;
+            if *moves.caller != **owner {
+                self.notify_locked(&moved, &moves.caller).await;
+                confirmed.retain(|index| !self.moved(*index));
             }
         }
         self.notify_locked(&confirmed, owner).await;

@@ -116,6 +116,10 @@ pub(crate) enum Fault {
     /// [`CausalLockStore::confirm`] confirms the first key it is given, then fails with
     /// `Unavailable`, as a store that confirms each key on its own and fails part way does.
     ConfirmFailsAfterOne,
+    /// [`CausalLockStore::confirm`] confirms every key it is given, then it and
+    /// [`CausalLockStore::holders`] fail with `Unavailable`, as an outage that starts as the store
+    /// answers the confirm makes them.
+    OutageAtConfirm,
     /// [`CausalLockStore::confirm_moves`] moves the first lock it is given, then fails with
     /// `Unavailable`.
     MovesFailAfterOne,
@@ -264,6 +268,10 @@ impl CausalLockStore for FaultyCausalStore {
             self.inner.confirm(transaction, &entries[..1]).await?;
             return Err(lore_base::error::Unavailable.into());
         }
+        if let Fault::OutageAtConfirm = &self.fault {
+            self.inner.confirm(transaction, entries).await?;
+            return Err(lore_base::error::Unavailable.into());
+        }
         self.inner.confirm(transaction, entries).await
     }
 
@@ -363,7 +371,7 @@ impl CausalLockStore for FaultyCausalStore {
     }
 
     async fn holders(&self, keys: &[Hash]) -> Result<Vec<Option<LockHolder>>, LockError> {
-        if let Fault::OutageAtMoves = &self.fault {
+        if let Fault::OutageAtConfirm | Fault::OutageAtMoves = &self.fault {
             return Err(lore_base::error::Unavailable.into());
         }
         self.inner.holders(keys).await
@@ -421,6 +429,7 @@ impl CausalLockStore for FaultyCausalStore {
             | Fault::ReleaseReports(_)
             | Fault::CancelFailsSecond(_)
             | Fault::ConfirmFailsAfterOne
+            | Fault::OutageAtConfirm
             | Fault::MovesFailAfterOne
             | Fault::OutageAtMoves => {}
         }
@@ -496,6 +505,7 @@ impl CausalLockStore for FaultyCausalStore {
             | Fault::ReleaseReports(_)
             | Fault::CancelFailsSecond(_)
             | Fault::ConfirmFailsAfterOne
+            | Fault::OutageAtConfirm
             | Fault::MovesFailAfterOne
             | Fault::OutageAtMoves => {
                 return self.inner.scope_entries(repository, scope).await;

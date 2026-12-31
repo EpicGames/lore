@@ -122,7 +122,6 @@ mod lock_handler {
     use lore_base::types::LockData;
     use lore_proto::lock::LockRequest;
     use lore_server::grpc::forwarded_lock_service::lock_handler;
-    use lore_server::hooks::HookDispatcher;
     use rand::random;
     use tonic::Code;
 
@@ -166,7 +165,7 @@ mod lock_handler {
             ),
             &lock_store,
             &notification,
-            &HookDispatcher::empty(),
+            &Default::default(),
         )
         .await
         .expect("forwarded lock should succeed");
@@ -272,7 +271,7 @@ mod lock_handler {
             forwarded(random::<RepositoryId>(), LockRequest { resources }),
             &with_limit(Some(2)),
             &MockNotificationSender::new(),
-            &HookDispatcher::empty(),
+            &Default::default(),
         )
         .await
         .expect_err("a lock past the store's limit should fail");

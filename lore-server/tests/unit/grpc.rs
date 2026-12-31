@@ -15,6 +15,7 @@ mod repository;
 mod repository_metadata;
 mod revision;
 mod server;
+mod stalled_notification;
 mod storage;
 mod storage_service;
 mod thinclient;

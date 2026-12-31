@@ -958,6 +958,7 @@ impl GrpcServerBuilder<MaybeJwtVerifier> {
                     causal,
                     legacy: self.0.lock_stores.legacy.clone(),
                     notification: self.0.notification_sender.clone(),
+                    hook_dispatcher: self.0.hook_dispatcher.clone(),
                     authorizer: repository_authorizer.clone(),
                     shutdown: shutdown.clone(),
                 },

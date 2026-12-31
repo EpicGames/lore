@@ -25,6 +25,7 @@ use tonic::Status;
 use tonic::Streaming;
 
 use crate::authnz::repository_authorizer::RepositoryAuthorizer;
+use crate::hooks::HookDispatcher;
 use crate::lock::causal::CausalStore;
 
 pub mod acquire;
@@ -103,6 +104,8 @@ pub(crate) struct Shared {
     /// The original lock service's store, whose locks deny an acquisition for contention.
     pub(crate) legacy: Option<Arc<dyn LockStore>>,
     pub(crate) notification: Arc<dyn NotificationSender>,
+    /// Dispatches the `Lock` hooks of the locks that acquisitions newly grant.
+    pub(crate) hook_dispatcher: Arc<HookDispatcher>,
     pub(crate) authorizer: Arc<dyn RepositoryAuthorizer>,
     /// One permit per `Acquire` stream that runs.
     pub(crate) streams: Arc<Semaphore>,
@@ -132,6 +135,8 @@ pub struct CausalLockServiceParts {
     pub causal: CausalStore,
     pub legacy: Option<Arc<dyn LockStore>>,
     pub notification: Arc<dyn NotificationSender>,
+    /// Dispatches the `Lock` hooks of the locks that acquisitions newly grant.
+    pub hook_dispatcher: Arc<HookDispatcher>,
     pub authorizer: Arc<dyn RepositoryAuthorizer>,
     /// The server's shutdown signal: once it is cancelled, an `Acquire` stream ends with
     /// `UNAVAILABLE` where it waits for its client, next does or next confirms, and cancels the
@@ -172,6 +177,7 @@ impl LoreCausalLockService {
                 causal: parts.causal,
                 legacy: parts.legacy,
                 notification: parts.notification,
+                hook_dispatcher: parts.hook_dispatcher,
                 authorizer: parts.authorizer,
                 streams: Arc::new(Semaphore::new(max_streams.get())),
                 limits,
@@ -194,6 +200,7 @@ impl LoreCausalLockService {
     where
         S: Stream<Item = Result<lock_v1::AcquireRequest, Status>> + Send + Unpin + 'static,
     {
+        let request = acquire::with_lock_hook(request, &self.shared.hook_dispatcher);
         acquire::handler(self.shared.clone(), request).await
     }
 

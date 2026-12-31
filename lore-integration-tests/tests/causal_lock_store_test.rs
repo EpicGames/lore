@@ -1094,6 +1094,7 @@ mod causal_lock_store_tests {
                         notification: Arc::new(
                             lore_server::notification::local::NotificationSender::default(),
                         ),
+                        hook_dispatcher: Default::default(),
                         authorizer: Arc::new(
                             lore_server::authnz::repository_authorizer::AllowAllRepositoryAuthorizer,
                         ),
@@ -1275,6 +1276,7 @@ mod causal_lock_store_tests {
                 notification: Arc::new(
                     lore_server::notification::local::NotificationSender::default(),
                 ),
+                hook_dispatcher: Default::default(),
                 authorizer,
                 shutdown: Default::default(),
             },
