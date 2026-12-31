@@ -13,8 +13,6 @@ use lore_proto::revision_list_request::Start;
 use lore_revision::lore::BranchId;
 use lore_revision::metadata::Metadata;
 use lore_revision::repository::RepositoryContext;
-use lore_revision::revision::ResolveSearchLocation;
-use lore_revision::revision::{self};
 use lore_revision::state::State;
 use lore_revision::state::no_link_traversal;
 use lore_revision::state::{self};
@@ -36,6 +34,7 @@ use tracing::warn;
 use crate::grpc::FilterCancelledExt;
 use crate::grpc::FilterSlowDownExt;
 use crate::grpc::extract_correlation_id;
+use crate::grpc::found_or_status;
 use crate::grpc::get_repository;
 use crate::grpc::get_user_id;
 use crate::grpc::revision_service::RevisionListInstruments;
@@ -169,16 +168,15 @@ async fn resolve_start(
             if let Some(hash) = step_key_hit {
                 (hash, RevisionListStrategy::HistoryStep)
             } else {
-                let signature = format!("{}@{}", branch, identifier.number);
-                let hash = revision::resolve_boxed(
-                    repository.clone(),
-                    &signature,
-                    ResolveSearchLocation::Local,
-                )
-                .await
-                .filter_slow_down()?
-                .filter_cancelled()?
-                .map_err(|err| Status::invalid_argument(format!("invalid identifier {err}")))?;
+                let hash = found_or_status(
+                    Box::pin(crate::cache::revision::walk_to_revision_number(
+                        repository,
+                        branch,
+                        identifier.number,
+                    ))
+                    .await,
+                    |err| Status::invalid_argument(format!("invalid identifier {err}")),
+                )?;
 
                 (hash, RevisionListStrategy::FullIteration)
             }

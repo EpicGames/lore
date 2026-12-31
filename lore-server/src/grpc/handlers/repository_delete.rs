@@ -28,6 +28,7 @@ use crate::grpc::ServerResultExt;
 use crate::grpc::check_request_cancelled;
 use crate::grpc::extract_authorization_header;
 use crate::grpc::extract_correlation_id;
+use crate::grpc::found_or_status;
 use crate::grpc::get_user_id;
 use crate::grpc::repository_administration;
 use crate::grpc::requested_repository_id;
@@ -84,22 +85,21 @@ async fn repository_delete(
         return Err(Status::not_found("Repository does not exist"));
     }
 
-    let Ok(data) = repository_query_id(
-        repository.clone(),
-        repository.id,
-        None, /* skip authz */
-        None, /* token */
-    )
-    .await
-    .filter_slow_down()?
-    else {
-        return Err(Status::not_found("Repository does not exist"));
-    };
+    let data = found_or_status(
+        repository_query_id(
+            repository.clone(),
+            repository.id,
+            None, /* skip authz */
+            None, /* token */
+        )
+        .await,
+        |_err| Status::not_found("Repository does not exist"),
+    )?;
 
-    let metadata = repository::metadata(repository.clone(), data.metadata)
-        .await
-        .filter_slow_down()?
-        .map_err(|_err| Status::not_found("Repository metadata not found"))?;
+    let metadata = found_or_status(
+        repository::metadata(repository.clone(), data.metadata).await,
+        |_err| Status::not_found("Repository metadata not found"),
+    )?;
 
     let user_id = execution_context().user_id().await;
 

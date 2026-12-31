@@ -39,6 +39,8 @@ use tokio::sync::mpsc::channel;
 use tokio_stream::wrappers::ReceiverStream;
 use tracing::info;
 
+use crate::http::failed_read_response;
+use crate::http::internal_error_response;
 use crate::http::log_http_error;
 use crate::http::presign_token::PresignTokenError;
 use crate::http::presign_token::token_hash;
@@ -82,17 +84,12 @@ impl IntoResponse for RedeemError {
                 StatusCode::UNAUTHORIZED,
                 "invalid or expired token".to_string(),
             ),
-            RedeemError::ReadStream(e) if e.is_address_not_found() || e.is_payload_not_found() => {
-                (StatusCode::NOT_FOUND, "address not found".to_string())
-            }
+            RedeemError::ReadStream(err) => failed_read_response(err),
             RedeemError::NotConfigured => (
                 StatusCode::NOT_FOUND,
                 "presigned URL feature is not enabled".to_string(),
             ),
-            RedeemError::ReadStream(_) | RedeemError::HeaderGeneration(_) => (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Something went wrong. See server log for more info.".to_string(),
-            ),
+            RedeemError::HeaderGeneration(_) => internal_error_response(),
         };
 
         log_http_error(&self, status);

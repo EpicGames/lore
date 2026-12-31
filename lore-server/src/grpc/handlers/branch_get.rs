@@ -14,10 +14,9 @@ use tonic::Request;
 use tonic::Response;
 use tonic::Status;
 use tracing::debug;
-use tracing::warn;
 
-use crate::grpc::FilterSlowDownExt;
 use crate::grpc::extract_correlation_id;
+use crate::grpc::found_or_status;
 use crate::grpc::get_repository;
 use crate::grpc::get_user_id;
 use crate::util::setup_execution;
@@ -54,21 +53,15 @@ async fn branch_get_handler(
     repository: Arc<RepositoryContext>,
     branch: BranchId,
 ) -> Result<Response<BranchGetResponse>, Status> {
-    let metadata = branch::metadata_stacked_in_debug(repository.clone(), branch)
-        .await
-        .filter_slow_down()?
-        .map_err(|err| {
-            warn!("Failed to get branch metadata: {err}");
-            Status::not_found(err.to_string())
-        })?;
+    let metadata = found_or_status(
+        branch::metadata_stacked_in_debug(repository.clone(), branch).await,
+        |err| Status::not_found(err.to_string()),
+    )?;
 
-    let branch = branch::branch_metadata(repository.clone(), branch, &metadata)
-        .await
-        .filter_slow_down()?
-        .map_err(|err| {
-            warn!("Failed to resolve branch metadata: {err}");
-            Status::not_found(err.to_string())
-        })?;
+    let branch = found_or_status(
+        branch::branch_metadata(repository.clone(), branch, &metadata).await,
+        |err| Status::not_found(err.to_string()),
+    )?;
 
     Ok(Response::new(BranchGetResponse {
         branch: Some(branch.into()),

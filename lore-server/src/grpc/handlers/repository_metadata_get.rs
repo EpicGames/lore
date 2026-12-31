@@ -12,13 +12,12 @@ use lore_revision::state::no_link_traversal;
 use tonic::Request;
 use tonic::Response;
 use tonic::Status;
-use tracing::warn;
 
 use crate::authnz::repository_authorizer::Action;
 use crate::authnz::repository_authorizer::RepositoryAuthorizer;
 use crate::authnz::repository_authorizer::flatten_denial;
-use crate::grpc::FilterSlowDownExt;
 use crate::grpc::extract_correlation_id;
+use crate::grpc::found_or_status;
 use crate::grpc::get_user_id;
 use crate::grpc::get_verified_token;
 use crate::util::setup_execution;
@@ -57,13 +56,9 @@ pub async fn handler(
             .await
             .map_err(flatten_denial)?;
 
-        let metadata_hash = repository::metadata_hash(repository)
-            .await
-            .filter_slow_down()?
-            .map_err(|err| {
-                warn!(%err, "Failed to load repository metadata hash");
-                Status::not_found(err.to_string())
-            })?;
+        let metadata_hash = found_or_status(repository::metadata_hash(repository).await, |err| {
+            Status::not_found(err.to_string())
+        })?;
 
         Ok(Response::new(RepositoryMetadataGetResponse {
             metadata_hash: metadata_hash.into(),

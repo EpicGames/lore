@@ -94,7 +94,8 @@ async fn denied_query_answers_not_found_for_an_existing_repository() {
 }
 
 /// A check that could not be made answers its failure, by ID and by name,
-/// rather than `NOT_FOUND`.
+/// rather than `NOT_FOUND`, and an `INTERNAL` answer doesn't repeat what the
+/// authorizer said of the repository.
 #[tokio::test]
 async fn failed_authorization_check_answers_its_failure() {
     let id = random::<RepositoryId>();
@@ -108,7 +109,7 @@ async fn failed_authorization_check_answers_its_failure() {
                     Status::resource_exhausted("rate limited"),
                     Code::ResourceExhausted,
                 ),
-                (Status::internal("failed"), Code::Internal),
+                (Status::internal("said of the repository"), Code::Internal),
             ] {
                 for request in [query_by_id(id), query_by_name("repo")] {
                     let err = handler(
@@ -120,6 +121,7 @@ async fn failed_authorization_check_answers_its_failure() {
                     .await
                     .expect_err("a failed check must fail the query");
                     assert_eq!(err.code(), code, "{err:?}");
+                    assert!(!err.message().contains("said of the repository"));
                 }
             }
         })

@@ -34,6 +34,8 @@ use tokio_stream::wrappers::ReceiverStream;
 use tracing::debug;
 
 use crate::auth::jwt::AuthorizationToken;
+use crate::http::failed_read_response;
+use crate::http::internal_error_response;
 use crate::http::log_http_error;
 use crate::http::range::Selection;
 use crate::http::range::range_headers;
@@ -65,15 +67,8 @@ impl IntoResponse for GetContentError {
             GetContentError::ParseContext(_) | GetContentError::ParseAddress(_) => {
                 (StatusCode::BAD_REQUEST, self.to_string())
             }
-            GetContentError::ReadStream(e)
-                if e.is_address_not_found() || e.is_payload_not_found() =>
-            {
-                (StatusCode::NOT_FOUND, "address not found".to_string())
-            }
-            GetContentError::ReadStream(_) | GetContentError::HeaderGeneration(_) => (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Something went wrong. See server log for more info.".to_string(),
-            ),
+            GetContentError::ReadStream(err) => failed_read_response(err),
+            GetContentError::HeaderGeneration(_) => internal_error_response(),
         };
 
         log_http_error(&self, status);

@@ -481,7 +481,7 @@ async fn unknown_identifier_with_nonzero_number_returns_not_found() {
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    // Exercises the revision::resolve path (number != 0). Distinct
+    // Exercises the walk to a number (number != 0). Distinct
     // from `unknown_identifier_returns_not_found` which goes through
     // branch::load_latest (number == 0).
     Box::pin(LORE_CONTEXT.scope(execution, async move {

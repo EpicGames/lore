@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 use std::sync::Arc;
 
+use lore_base::error::is_absent;
 use lore_base::runtime::LORE_CONTEXT;
 use lore_proto::lore::revision::v1::BranchGetRequest;
 use lore_proto::lore::revision::v1::BranchGetResponse;
@@ -18,10 +19,13 @@ use tonic::Status;
 use tracing::debug;
 
 use super::branch_record::build_branch;
+use crate::grpc::FilterCancelledExt;
 use crate::grpc::FilterSlowDownExt;
 use crate::grpc::ServerResultExt;
 use crate::grpc::forwarded_requests::CallerContext;
 use crate::grpc::forwarded_requests::ForwardedRequests;
+use crate::grpc::found_or_status;
+use crate::grpc::none_or_status;
 use crate::util::setup_execution;
 
 /// `lore.revision.v1.RevisionService.BranchGet` handler.
@@ -29,6 +33,9 @@ use crate::util::setup_execution;
 /// Lookup by id resolves live or deleted branches; lookup by name
 /// resolves live branches only — deleted-branch names are erased
 /// and may have been recycled.
+///
+/// A branch whose metadata pointer names content the store doesn't hold
+/// exists with a broken record, and answers `INTERNAL`, not `NOT_FOUND`.
 ///
 /// Depending on server configuration, this request may get completely delegated to another server
 /// via `ForwardedRevisionService`
@@ -115,27 +122,28 @@ async fn get_by_id(
     repository: Arc<RepositoryContext>,
     branch_id: BranchId,
 ) -> Result<Response<BranchGetResponse>, Status> {
-    let metadata_hash = branch::metadata_hash(repository.clone(), branch_id)
-        .await
-        .filter_slow_down()?
-        .map_err(|_err| Status::not_found(format!("Branch {branch_id} not found")))?;
+    let metadata_hash = found_or_status(
+        branch::metadata_hash(repository.clone(), branch_id).await,
+        |_err| Status::not_found(format!("Branch {branch_id} not found")),
+    )?;
     let metadata = branch::load_metadata(repository.clone(), metadata_hash)
         .await
         .filter_slow_down()?
+        .filter_cancelled()?
         .warn_map_err(|err| Status::internal(err.to_string()))?;
 
     // Delete leaves metadata intact but clears the name → id mapping.
     let deleted = match branch::name(&metadata) {
-        Ok(name) if !name.is_empty() => !branch::load_name_to_id_local(repository.clone(), name)
-            .await
-            .filter_slow_down()?
-            .is_ok_and(|id| id == branch_id),
+        Ok(name) if !name.is_empty() => {
+            none_or_status(
+                branch::load_name_to_id_local(repository.clone(), name).await,
+                is_absent,
+            )? != Some(branch_id)
+        }
         _ => false,
     };
 
-    let latest = branch::load_latest(repository, branch_id)
-        .await
-        .filter_slow_down()?
+    let latest = none_or_status(branch::load_latest(repository, branch_id).await, is_absent)?
         .unwrap_or_default();
     let response_branch = build_branch(branch_id, &metadata, metadata_hash, deleted, latest);
     debug!({BRANCH_ID} = %branch_id, {METADATA} = %metadata_hash, deleted, "Branch get by id response");
@@ -148,24 +156,23 @@ async fn get_by_name(
     repository: Arc<RepositoryContext>,
     name: &str,
 ) -> Result<Response<BranchGetResponse>, Status> {
-    let branch_id_ctx = branch::load_name_to_id_local(repository.clone(), name)
-        .await
-        .filter_slow_down()?
-        .map_err(|_err| Status::not_found(format!("Branch named '{name}' not found")))?;
+    let branch_id_ctx = found_or_status(
+        branch::load_name_to_id_local(repository.clone(), name).await,
+        |_err| Status::not_found(format!("Branch named '{name}' not found")),
+    )?;
     let branch_id = BranchId::from(branch_id_ctx);
 
-    let metadata_hash = branch::metadata_hash(repository.clone(), branch_id)
-        .await
-        .filter_slow_down()?
-        .map_err(|_err| Status::not_found(format!("Branch named '{name}' not found")))?;
+    let metadata_hash = found_or_status(
+        branch::metadata_hash(repository.clone(), branch_id).await,
+        |_err| Status::not_found(format!("Branch named '{name}' not found")),
+    )?;
     let metadata = branch::load_metadata(repository.clone(), metadata_hash)
         .await
         .filter_slow_down()?
+        .filter_cancelled()?
         .warn_map_err(|err| Status::internal(err.to_string()))?;
 
-    let latest = branch::load_latest(repository, branch_id)
-        .await
-        .filter_slow_down()?
+    let latest = none_or_status(branch::load_latest(repository, branch_id).await, is_absent)?
         .unwrap_or_default();
     let response_branch = build_branch(branch_id, &metadata, metadata_hash, false, latest);
     debug!({BRANCH_ID} = %branch_id, {METADATA} = %metadata_hash, "Branch get by name response");

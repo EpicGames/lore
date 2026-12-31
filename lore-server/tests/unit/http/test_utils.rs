@@ -4,6 +4,7 @@
 
 use std::sync::Arc;
 
+use axum::http::StatusCode;
 use axum_test::TestServer;
 use bytes::Bytes;
 use lore_base::types::Address;
@@ -28,6 +29,7 @@ use lore_storage::WriteOptions;
 use lore_storage::compress::CompressionMode;
 use lore_storage::compress::compress;
 use lore_storage::hash_slice;
+use lore_storage::test_util::ReadFault;
 use rand::random;
 
 /// An address no test stores.
@@ -116,6 +118,15 @@ pub(crate) async fn put_compressed_content(
         .expect("Failed to put content");
     address
 }
+
+/// Each way a store fails to answer the read of a content address, and the HTTP status a download
+/// of the content answers.
+pub(crate) const UNANSWERED_READS: [(ReadFault, StatusCode); 4] = [
+    (ReadFault::Failed, StatusCode::INTERNAL_SERVER_ERROR),
+    (ReadFault::Damaged, StatusCode::INTERNAL_SERVER_ERROR),
+    (ReadFault::Throttled, StatusCode::SERVICE_UNAVAILABLE),
+    (ReadFault::Absent, StatusCode::NOT_FOUND),
+];
 
 pub(crate) fn content_type_policy(extra: &[&str], denied: &[&str]) -> ContentTypePolicy {
     ContentTypePolicy {

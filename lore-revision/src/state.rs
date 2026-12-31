@@ -1521,7 +1521,7 @@ impl StateData {
 
     /// Whether the header carries the state magic, which every revision state's does, whatever its
     /// format version.
-    pub(crate) fn has_state_magic(&self) -> bool {
+    pub fn has_state_magic(&self) -> bool {
         self.magic == STATE_MAGIC
     }
 

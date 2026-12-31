@@ -31,6 +31,7 @@ use lore_base::runtime::LORE_CONTEXT;
 use lore_base::types::Address;
 use lore_base::types::Context;
 use lore_revision::fragment;
+use lore_revision::lore::RepositoryId;
 use lore_server::auth::jwt::AuthorizationToken;
 use lore_server::http::repositories::repository::contents::content::get_repository_content::handler;
 use lore_server::http::server::ServerState;
@@ -38,6 +39,7 @@ use rand::random;
 
 use crate::http::test_utils::MISSING_ADDRESS;
 use crate::http::test_utils::RANGED_CONTENT_SIZE;
+use crate::http::test_utils::UNANSWERED_READS;
 use crate::http::test_utils::build_test_server;
 use crate::http::test_utils::put_compressed_content;
 use crate::http::test_utils::test_state;
@@ -95,6 +97,40 @@ async fn test_address_not_found() {
             assert!(response.headers().get(CONTENT_RANGE).is_none());
         })
         .await;
+}
+
+/// Only content the store doesn't hold answers `404`: a read that fails, and damaged content,
+/// answer `500`, and an overloaded store `503`, for a `GET` and a `HEAD` alike.
+///
+/// The clock is paused, so a throttled read's back-off passes at once in the handler, which runs on
+/// the test's runtime.
+#[tokio::test(start_paused = true)]
+async fn an_unanswered_read_is_not_found_only_where_the_content_is_absent() {
+    for (fault, status) in UNANSWERED_READS {
+        for method in [Method::GET, Method::HEAD] {
+            let (immutable_store, mutable_store, execution) =
+                test_store_create().await.expect("Failed to create stores");
+            LORE_CONTEXT
+                .scope(execution, async {
+                    let repository = random::<RepositoryId>();
+                    let address = put_compressed_content(immutable_store.clone(), repository).await;
+                    let faulty = fault.apply(immutable_store, repository, address).await;
+                    let state = Arc::new(test_state(faulty, mutable_store, None));
+
+                    let response = call_handler(
+                        state,
+                        method.clone(),
+                        repository.into(),
+                        address,
+                        HeaderMap::new(),
+                    )
+                    .await;
+
+                    assert_eq!(response.status(), status, "{fault:?} {method}");
+                })
+                .await;
+        }
+    }
 }
 
 #[tokio::test]

@@ -1361,8 +1361,8 @@ async fn both_disabled_falls_through_to_full_iteration() {
     .await;
 }
 
-/// The full-iteration path resolves `branch@number` through
-/// `revision::resolve`, which reads the branch latest first. Throttling that
+/// The full-iteration path finds a number by a walk down from the branch's
+/// latest revision, which it reads first. Throttling that
 /// read must reach the client as `RESOURCE_EXHAUSTED`: reporting it as
 /// `NOT_FOUND` claims a revision does not exist and gives the client no
 /// reason to retry.
@@ -1389,8 +1389,8 @@ async fn throttled_branch_latest_resolves_to_resource_exhausted_not_not_found() 
             lore_storage::StoreError::from(lore_base::error::SlowDown),
         );
 
-        // Acceleration off, so the request takes the full-iteration path
-        // through revision::resolve rather than a step key or the cache.
+        // Acceleration off, so the request takes the full-iteration path rather than a step key
+        // or the cache.
         let status = handler(
             make_request_identifier(repository, branch_id, 100),
             immutable_store,

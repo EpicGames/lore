@@ -17,10 +17,11 @@ use tonic::Response;
 use tonic::Status;
 use tracing::debug;
 
-use crate::grpc::FilterSlowDownExt;
 use crate::grpc::extract_correlation_id;
+use crate::grpc::found_or_status;
 use crate::grpc::get_repository;
 use crate::grpc::get_user_id;
+use crate::grpc::read_named_state;
 use crate::util::setup_execution;
 
 #[tracing::instrument(name = "RevisionDescribe::handle", skip_all)]
@@ -46,31 +47,28 @@ pub async fn handler(
         no_link_traversal(),
     ));
     lore_base::task_local::scope(&LORE_CONTEXT, execution, async move {
-        let state = State::deserialize(repository.clone(), revision_id)
-            .await
-            .filter_slow_down()?
-            .map_err(|_err| Status::invalid_argument("Invalid revision state"))?;
+        let state = read_named_state(&repository, revision_id, "Invalid revision state").await?;
 
-        let metadata = Metadata::deserialize(repository.clone(), state.metadata_hash())
-            .await
-            .filter_slow_down()?
-            .map_err(|_err| Status::invalid_argument("Invalid revision metadata"))?;
+        let metadata = found_or_status(
+            Metadata::deserialize(repository.clone(), state.metadata_hash()).await,
+            |_err| Status::invalid_argument("Invalid revision metadata"),
+        )?;
 
         let parent_self_revision_number = if !state.parent_self().is_zero() {
-            let parent_state = State::deserialize(repository.clone(), state.parent_self())
-                .await
-                .filter_slow_down()?
-                .map_err(|_err| Status::invalid_argument("Invalid parent revision state"))?;
+            let parent_state = found_or_status(
+                State::deserialize(repository.clone(), state.parent_self()).await,
+                |_err| Status::invalid_argument("Invalid parent revision state"),
+            )?;
             Some(parent_state.revision_number())
         } else {
             None
         };
 
         let parent_other_revision_number = if !state.parent_other().is_zero() {
-            let parent_state = State::deserialize(repository.clone(), state.parent_other())
-                .await
-                .filter_slow_down()?
-                .map_err(|_err| Status::invalid_argument("Invalid parent other revision state"))?;
+            let parent_state = found_or_status(
+                State::deserialize(repository.clone(), state.parent_other()).await,
+                |_err| Status::invalid_argument("Invalid parent other revision state"),
+            )?;
             Some(parent_state.revision_number())
         } else {
             None

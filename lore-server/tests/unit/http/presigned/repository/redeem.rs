@@ -33,6 +33,7 @@ use rand::random;
 
 use crate::http::test_utils::MISSING_ADDRESS;
 use crate::http::test_utils::RANGED_CONTENT_SIZE;
+use crate::http::test_utils::UNANSWERED_READS;
 use crate::http::test_utils::build_test_server;
 use crate::http::test_utils::content_type_policy;
 use crate::http::test_utils::presign_config;
@@ -147,6 +148,42 @@ async fn returns_404_when_address_not_found() {
             assert!(response.headers().get(CONTENT_RANGE).is_none());
         })
         .await;
+}
+
+/// Only content the store doesn't hold answers `404`: a read that fails, and damaged content,
+/// answer `500`, and an overloaded store `503`.
+///
+/// The clock is paused, so a throttled read's back-off passes at once in the handler, which runs on
+/// the test's runtime.
+#[tokio::test(start_paused = true)]
+async fn an_unanswered_read_is_not_found_only_where_the_content_is_absent() {
+    for (fault, status) in UNANSWERED_READS {
+        let (immutable_store, mutable_store, execution) =
+            test_store_create().await.expect("Failed to create stores");
+        LORE_CONTEXT
+            .scope(execution, async {
+                let repository = random::<RepositoryId>();
+                let address = put_compressed_content(immutable_store.clone(), repository).await;
+                let faulty = fault.apply(immutable_store, repository, address).await;
+                let config = presign_config();
+                let (repository, address) = (repository.to_string(), address.to_string());
+                let token = valid_token(&repository, &address, &config);
+                let state = Arc::new(test_state(faulty, mutable_store, Some(config)));
+
+                let response = handler(
+                    State(state),
+                    Path((repository, address)),
+                    Query(RedeemQuery { token }),
+                    None,
+                    HeaderMap::new(),
+                )
+                .await
+                .into_response();
+
+                assert_eq!(response.status(), status, "{fault:?}");
+            })
+            .await;
+    }
 }
 
 #[tokio::test]

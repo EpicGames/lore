@@ -697,8 +697,8 @@ async fn identifier_query_with_concrete_number_returns_that_revision() {
         .await;
 
         // Querying (branch, 1) MUST resolve to revision 1 — the
-        // earlier signature, not the latest. Exercises the
-        // revision::resolve(`branch@N`) path.
+        // earlier signature, not the latest. Exercises the walk to
+        // a number.
         let response = handler(
             make_request(
                 repository,

@@ -320,7 +320,11 @@ Don't use them for expected, user-caused errors (for example, `NotFound`, `Inval
 
 A server's repository contexts tell a failed read from content the store doesn't hold. Never answer or act on a failed read as if the record didn't exist ([ADR-00079](../decisions/00079-a-server-answers-a-failed-read-as-a-failure.md)).
 
-- Read a record through `none_or_status(read, is_absent)`: `None` where the record doesn't exist, `RESOURCE_EXHAUSTED` where the store is overloaded, `CANCELLED` where the request was cancelled, and `INTERNAL`, with the cause logged, for any other failure.
+- Look a record up through `found_or_status(read, absent)`: the status `absent` gives where the record doesn't exist, `RESOURCE_EXHAUSTED` where the store is overloaded, `CANCELLED` where the request was cancelled, and `INTERNAL`, with the cause logged, for any other failure.
+- Where a call answers `INVALID_ARGUMENT` for a revision or metadata that a request names by its hash and the store doesn't hold, read the revision through `read_named_state`, and the metadata of a write through `read_current_metadata` and `read_proposed_metadata`. They answer the same for content of another kind. Such content reads as damaged, so on that failure they check it against its hashes, and answer `INTERNAL` where it is damaged.
+- Answer a repository lookup that asks the authorizer through `repository_or_status`, which answers the same, but gives the caller no cause with `INTERNAL`: it can be the authorization service's answer about a repository the caller may not know of.
+- Where the call goes on without the record, read it through `none_or_status(read, is_absent)`, which answers `None` where it doesn't exist and the same failures.
+- In an HTTP handler, answer content that failed to read with `failed_read_response`: `404` where it doesn't exist, `503` where the store is overloaded, and `500` for any other failure.
 - Read each record of a listing through `listed_record`, which also leaves out a damaged record, with a warning. It names the record that failed in the status and logs no failure, so that the listing logs one, not one for each record.
 - After a write that can't be repeated, map every failure to `INTERNAL`, or answer OK without a value the write doesn't depend on: don't call `filter_slow_down()`, whose `RESOURCE_EXHAUSTED` a client retries.
 

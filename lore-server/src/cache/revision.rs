@@ -23,19 +23,21 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use bytes::BytesMut;
+use lore_base::error::RevisionNotFound;
+use lore_base::error::is_absent;
 use lore_base::types::Address;
 use lore_base::types::Context;
 use lore_base::types::Hash;
 use lore_base::types::typed_bytes::TypedBytes;
 use lore_error_set::prelude::*;
 use lore_revision::branch;
+use lore_revision::find::NumberWalk;
 use lore_revision::find::find_revision_by_number_stacked_in_debug;
+use lore_revision::find::revision_by_number_local_stacked_in_debug;
 use lore_revision::immutable;
 use lore_revision::lore::BranchId;
 use lore_revision::repository;
 use lore_revision::repository::RepositoryContext;
-use lore_revision::revision;
-use lore_revision::revision::ResolveSearchLocation;
 use lore_revision::runtime::check_cancelled;
 use lore_revision::state::State;
 use lore_revision::state::StateError;
@@ -590,8 +592,8 @@ pub async fn store_history_step(
 ///
 /// A cached segment covering the number answers it outright. Otherwise the
 /// sealed boundary at or above the number anchors a bounded walk. Anything not
-/// served from acceleration data falls through to [`revision::resolve`], so an
-/// absent or unusable entry costs time rather than correctness. The one
+/// served from acceleration data falls through to [`walk_to_revision_number`],
+/// so an absent or unusable entry costs time rather than correctness. The one
 /// exception is a store asking the caller to back off: the fallback is more
 /// work against that store, so it is reported instead of walked.
 pub async fn resolve_revision_number(
@@ -613,12 +615,42 @@ pub async fn resolve_revision_number(
         return Ok(signature);
     }
 
-    revision::resolve_boxed(
-        repository.clone(),
-        &format!("{branch}@{revision_number}"),
-        ResolveSearchLocation::Local,
-    )
-    .await
+    Box::pin(walk_to_revision_number(repository, branch, revision_number)).await
+}
+
+/// The signature of `branch` revision `revision_number`, found by walking the
+/// branch's line down from its latest revision: the cold path of a lookup,
+/// which a caller boxes to keep its own future small.
+///
+/// Fails with [`RevisionNotFound`] where the line holds no such number: the
+/// branch doesn't exist, the number is zero, which names no revision and is
+/// refused before any read, or the store lacks a state the walk reaches. A
+/// read that fails fails the walk.
+pub(crate) async fn walk_to_revision_number(
+    repository: &Arc<RepositoryContext>,
+    branch: BranchId,
+    revision_number: u64,
+) -> Result<Hash, StateError> {
+    let not_found = || {
+        StateError::from(RevisionNotFound {
+            revision: format!("{branch}@{revision_number}"),
+        })
+    };
+    if revision_number == 0 {
+        return Err(not_found());
+    }
+    let latest = match branch::load_latest(repository.clone(), branch).await {
+        Ok(latest) => latest,
+        Err(err) if is_absent(&err) => return Err(not_found()),
+        Err(err) => return Err(err).forward_any::<StateError>("loading the branch latest"),
+    };
+    let walk = revision_by_number_local_stacked_in_debug(repository, latest, revision_number)
+        .await
+        .forward::<StateError>("finding the revision by number")?;
+    match walk {
+        NumberWalk::Found { revision, .. } => Ok(revision),
+        NumberWalk::Absent | NumberWalk::Missing(_) => Err(not_found()),
+    }
 }
 
 /// Signature for `revision_number` if the acceleration structures can supply

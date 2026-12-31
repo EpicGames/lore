@@ -330,7 +330,8 @@ mod forwarded_request {
     /// A check that could not be made answers its failure rather than telling
     /// the client the repository does not exist: `RESOURCE_EXHAUSTED`, which
     /// the client retries, for an auth service that is down or rate limiting,
-    /// and `INTERNAL` otherwise.
+    /// and `INTERNAL` otherwise, which doesn't repeat what the auth service
+    /// said of the repository.
     #[tokio::test]
     async fn failed_authorization_check_answers_its_failure() {
         for (failure, code) in [
@@ -339,12 +340,13 @@ mod forwarded_request {
                 tonic::Code::ResourceExhausted,
             ),
             (
-                Status::internal("auth service failed"),
+                Status::internal("said of the repository"),
                 tonic::Code::Internal,
             ),
         ] {
             let err = get_existing_refused_with(failure).await;
             assert_eq!(err.code(), code, "{err:?}");
+            assert!(!err.message().contains("said of the repository"));
         }
     }
 }

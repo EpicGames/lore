@@ -8,7 +8,6 @@ use lore_proto::lore::revision::v1::BranchMetadataSetRequest;
 use lore_proto::lore::revision::v1::BranchMetadataSetResponse;
 use lore_revision::branch;
 use lore_revision::lore::BranchId;
-use lore_revision::metadata::Metadata;
 use lore_revision::repository;
 use lore_revision::repository::RepositoryContext;
 use lore_revision::state::no_link_traversal;
@@ -25,11 +24,13 @@ use crate::authnz::repository_authorizer::Action;
 use crate::authnz::repository_authorizer::RepositoryAuthorizer;
 use crate::grpc::FilterSlowDownExt;
 use crate::grpc::extract_correlation_id;
+use crate::grpc::found_or_status;
 use crate::grpc::get_repository;
 use crate::grpc::get_user_id;
 use crate::grpc::get_write_token;
 use crate::grpc::handlers::branch_metadata_set::changes_protection;
 use crate::grpc::handlers::branch_metadata_set::validate_read_only_fields;
+use crate::grpc::read_current_metadata;
 use crate::grpc::read_proposed_metadata;
 use crate::grpc::require_action;
 use crate::grpc::require_branch_protection_administration;
@@ -92,33 +93,20 @@ pub async fn handler(
         // Reject writes to branches that have no metadata pointer
         // at all (never created). Deleted branches keep their
         // metadata blob and pass this check.
-        branch::metadata_hash(repository.clone(), branch_id)
-            .await
-            .filter_slow_down()?
-            .map_err(|err| {
+        found_or_status(
+            branch::metadata_hash(repository.clone(), branch_id).await,
+            |err| {
                 info!({BRANCH_ID} = %branch_id, ?err, "Branch metadata not found");
                 Status::not_found(format!("Branch {branch_id} not found"))
-            })?;
+            },
+        )?;
 
         // Caller-supplied `expected` is treated as authoritative for
         // the validation pass: it lets the server check that the
         // proposed transformation is well-formed even if the
         // underlying state has moved. The CAS itself ensures
         // atomicity against the actual current pointer.
-        let current_metadata = if expected.is_zero() {
-            Metadata::new()
-        } else {
-            Metadata::deserialize(repository.clone(), expected)
-                .await
-                .filter_slow_down()?
-                .map_err(|err| {
-                    warn_error_to_status(&err, |err| {
-                        Status::invalid_argument(format!(
-                            "failed to deserialize expected metadata: {err}"
-                        ))
-                    })
-                })?
-        };
+        let current_metadata = read_current_metadata(repository.clone(), expected).await?;
 
         let proposed_metadata = read_proposed_metadata(repository.clone(), updated).await?;
 

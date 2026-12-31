@@ -577,7 +577,7 @@ pub struct CheckedList {
 
 impl CheckedList {
     /// The entries of the list.
-    fn references(&self) -> &[FragmentReference] {
+    pub fn references(&self) -> &[FragmentReference] {
         self.list.as_type_slice::<FragmentReference>()
     }
 

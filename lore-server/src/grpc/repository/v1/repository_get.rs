@@ -26,7 +26,6 @@ use tracing::warn;
 use super::record::build_repository;
 use crate::authnz::repository_authorizer::RepositoryAuthorizer;
 use crate::authnz::repository_authorizer::VerifiedToken;
-use crate::grpc::FilterSlowDownExt;
 use crate::grpc::ServerResultExt;
 use crate::grpc::extract_authorization_header;
 use crate::grpc::extract_correlation_id;
@@ -37,9 +36,9 @@ use crate::grpc::get_user_id;
 use crate::grpc::get_verified_token;
 use crate::grpc::handlers::repository_query::check_name_binds_id;
 use crate::grpc::handlers::repository_query::check_repository_query_authorization;
-use crate::grpc::handlers::repository_query::lookup_error_status;
 use crate::grpc::handlers::repository_query::metadata_hash_or_remove_name;
 use crate::grpc::handlers::repository_query::remove_stale_name;
+use crate::grpc::handlers::repository_query::repository_or_status;
 use crate::util::setup_execution;
 
 /// `lore.repository.v1.RepositoryService.RepositoryGet` handler.
@@ -140,35 +139,29 @@ pub async fn repository_get_implementation(
             Query::Id(id) => {
                 let id: RepositoryId = Context::from(id).into();
                 debug!(%id, "Get repository by id");
-                let (metadata, metadata_hash) = repository_load_id(
+                let looked_up = repository_load_id(
                     repository.clone(),
                     id,
                     Some(authorizer.as_ref()),
                     token.as_ref(),
                 )
-                .await
-                .filter_slow_down()?
-                .map_err(|err| {
-                    lookup_error_status(&err, || {
-                        Status::not_found(format!("Repository {id} not found"))
-                    })
+                .await;
+                let (metadata, metadata_hash) = repository_or_status(looked_up, |_err| {
+                    Status::not_found(format!("Repository {id} not found"))
                 })?;
                 (id, metadata, metadata_hash)
             }
             Query::Name(name) => {
                 debug!(name, "Get repository by name");
-                let (id, metadata, metadata_hash) = repository_load_name(
+                let looked_up = repository_load_name(
                     repository.clone(),
                     name.as_str(),
                     Some(authorizer.as_ref()),
                     token.as_ref(),
                 )
-                .await
-                .filter_slow_down()?
-                .map_err(|err| {
-                    lookup_error_status(&err, || {
-                        Status::not_found(format!("Repository {name} not found"))
-                    })
+                .await;
+                let (id, metadata, metadata_hash) = repository_or_status(looked_up, |_err| {
+                    Status::not_found(format!("Repository {name} not found"))
                 })?;
                 (id, metadata, metadata_hash)
             }

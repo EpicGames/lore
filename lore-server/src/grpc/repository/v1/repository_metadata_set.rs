@@ -8,7 +8,6 @@ use lore_base::types::Hash;
 use lore_base::types::KeyType;
 use lore_proto::lore::repository::v1::RepositoryMetadataSetRequest;
 use lore_proto::lore::repository::v1::RepositoryMetadataSetResponse;
-use lore_revision::metadata::Metadata;
 use lore_revision::repository;
 use lore_revision::repository::RepositoryContext;
 use lore_revision::state::no_link_traversal;
@@ -25,6 +24,7 @@ use crate::grpc::extract_correlation_id;
 use crate::grpc::get_user_id;
 use crate::grpc::get_verified_token;
 use crate::grpc::get_write_token;
+use crate::grpc::read_current_metadata;
 use crate::grpc::read_proposed_metadata;
 use crate::grpc::repository_metadata::authorize_administered_keys;
 use crate::grpc::repository_metadata::validate_read_only_fields;
@@ -85,20 +85,7 @@ pub async fn handler(
             .await
             .map_err(flatten_denial)?;
 
-        let current_metadata = if !expected.is_zero() {
-            Metadata::deserialize(repository.clone(), expected)
-                .await
-                .filter_slow_down()?
-                .map_err(|err| {
-                    warn_error_to_status(&err, |err| {
-                        Status::invalid_argument(format!(
-                            "failed to deserialize current metadata: {err}"
-                        ))
-                    })
-                })?
-        } else {
-            Metadata::new()
-        };
+        let current_metadata = read_current_metadata(repository.clone(), expected).await?;
 
         let proposed_metadata = read_proposed_metadata(repository.clone(), updated).await?;
 

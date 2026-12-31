@@ -3,6 +3,7 @@
 mod branch_scope;
 mod causal_lock;
 mod environment;
+mod failed_reads;
 mod forwarded_lock_service;
 mod forwarded_repository;
 mod forwarded_requests;
@@ -1018,6 +1019,7 @@ mod filter_slow_down_tests {
         let answers = [
             none_or_status(cancelled(), StoreError::is_address_not_found),
             listed_record(cancelled(), "record", 1),
+            found_or_status(cancelled(), |_err| Status::not_found("absent")).map(Some),
         ];
         for answer in answers {
             let status = answer.expect_err("a cancelled read must not become None");

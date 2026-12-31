@@ -703,6 +703,16 @@ pub fn revision_by_number_local(
     }
 }
 
+/// [`revision_by_number_local`], for cross-crate use on a per-request path.
+#[lore_macro::stacked_in_debug]
+pub extern "C" fn revision_by_number_local_stacked_in_debug(
+    repository: &Arc<RepositoryContext>,
+    revision: Hash,
+    number: u64,
+) -> impl Future<Output = Result<NumberWalk, FindError>> + Send + '_ {
+    revision_by_number_local(repository, revision, number)
+}
+
 /// The failures of a walk of a line for a test of each revision's metadata: a cancel of the call,
 /// and the refusals of the remote and the oversized metadata blob a read reports.
 #[error_set]

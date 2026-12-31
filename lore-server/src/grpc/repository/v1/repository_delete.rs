@@ -27,6 +27,7 @@ use crate::grpc::ServerResultExt;
 use crate::grpc::check_request_cancelled;
 use crate::grpc::extract_authorization_header;
 use crate::grpc::extract_correlation_id;
+use crate::grpc::found_or_status;
 use crate::grpc::get_user_id;
 use crate::grpc::repository_administration;
 use crate::grpc::requested_repository_id;
@@ -69,10 +70,10 @@ pub async fn handler(
             return Err(Status::not_found(format!("Repository {id} not found")));
         }
 
-        let (metadata, metadata_hash) = repository_load_id(repository.clone(), id, None, None)
-            .await
-            .filter_slow_down()?
-            .map_err(|_err| Status::not_found(format!("Repository {id} not found")))?;
+        let (metadata, metadata_hash) = found_or_status(
+            repository_load_id(repository.clone(), id, None, None).await,
+            |_err| Status::not_found(format!("Repository {id} not found")),
+        )?;
 
         let user_id = execution_context().user_id().await;
         if !administration.permits(&metadata.creator, &user_id) {

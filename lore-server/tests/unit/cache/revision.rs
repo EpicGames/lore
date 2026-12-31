@@ -25,6 +25,7 @@ use lore_storage::StoreError;
 use rand::random;
 
 use crate::store::test_support::FailingLoadStore;
+use crate::store::test_support::RecordingReadStore;
 use crate::store::test_support::test_store_create;
 
 const STEP_ONE_HUNDRED: u64 = 100;
@@ -976,6 +977,27 @@ mod resolve_revision_number {
                          with acceleration {acceleration:?}",
                 );
             }
+        }))
+        .await;
+    }
+
+    /// Numbering starts at one, so zero is refused without a read of the branch.
+    #[tokio::test]
+    async fn number_zero_does_not_resolve_and_reads_nothing() {
+        let (immutable_store, mutable_store, execution) =
+            test_store_create().await.expect("create stores");
+
+        Box::pin(LORE_CONTEXT.scope(execution, async move {
+            let recording = RecordingReadStore::new(mutable_store);
+            let repository = test_repository(immutable_store, recording.clone());
+            let branch = BranchId::from(uuid::Uuid::now_v7());
+
+            let err = resolve_revision_number(&repository, branch, 0, STEP_ONE_HUNDRED, NEITHER)
+                .await
+                .expect_err("zero names no revision");
+
+            assert!(err.is_revision_not_found(), "{err:?}");
+            assert!(recording.take_loaded().is_empty());
         }))
         .await;
     }

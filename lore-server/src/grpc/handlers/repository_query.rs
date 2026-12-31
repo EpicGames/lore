@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use lore_base::error::RepositoryNotFound;
 use lore_base::error::SlowDown;
+use lore_base::error::is_absent;
 use lore_base::runtime::LORE_CONTEXT;
 use lore_base::types::Context;
 use lore_base::types::Hash;
@@ -29,11 +30,10 @@ use tracing::warn;
 use crate::authnz::repository_authorizer::AuthorizationOutcome;
 use crate::authnz::repository_authorizer::RepositoryAuthorizer;
 use crate::authnz::repository_authorizer::VerifiedToken;
-use crate::grpc::FilterSlowDownExt;
 use crate::grpc::extract_correlation_id;
+use crate::grpc::found_or;
 use crate::grpc::get_user_id;
 use crate::grpc::get_verified_token;
-use crate::grpc::warn_error_to_status;
 use crate::util::setup_execution;
 
 #[tracing::instrument(name = "RepositoryQuery::handle", skip_all)]
@@ -65,35 +65,31 @@ pub async fn handler(
         let repository = match query {
             lore_proto::repository_query_request::Query::Id(id) => {
                 let id: RepositoryId = Context::from(id).into();
-                repository_query_id(
+                let looked_up = repository_query_id(
                     repository.clone(),
                     id,
                     Some(authorizer.as_ref()),
                     token.as_ref(),
                 )
-                .await
-                .filter_slow_down()?
-                .map_err(|err| {
-                    lookup_error_status(&err, || {
-                        warn!("Repository ID {id} not known: {err}");
-                        Status::not_found(format!("Repository {id} not found"))
-                    })
+                .await;
+                repository_or_status(looked_up, |err| {
+                    warn!("Repository ID {id} not known: {err}");
+                    Status::not_found(format!("Repository {id} not found"))
                 })?
             }
-            lore_proto::repository_query_request::Query::Name(name) => repository_query_name(
-                repository.clone(),
-                name.as_str(),
-                Some(authorizer.as_ref()),
-                token.as_ref(),
-            )
-            .await
-            .filter_slow_down()?
-            .map_err(|err| {
-                lookup_error_status(&err, || {
+            lore_proto::repository_query_request::Query::Name(name) => {
+                let looked_up = repository_query_name(
+                    repository.clone(),
+                    name.as_str(),
+                    Some(authorizer.as_ref()),
+                    token.as_ref(),
+                )
+                .await;
+                repository_or_status(looked_up, |err| {
                     warn!("Repository name {name} not known: {err}");
                     Status::not_found(format!("Repository {name} not found"))
-                })
-            })?,
+                })?
+            }
         };
         Ok(Response::new(RepositoryQueryResponse {
             repository: Some(lore_proto::Repository {
@@ -185,16 +181,23 @@ pub async fn repository_query_name(
 }
 
 /// Fails with [`RepositoryNotFound`] where `name`, the name in the metadata of `id`, maps to
-/// another repository. A missing mapping is bound to `id` first ([`repair_missing_name`]).
+/// another repository, and with the read's error where the mapping can't be read. A missing mapping
+/// is bound to `id` first ([`repair_missing_name`]).
 pub(crate) async fn check_name_binds_id(
     repository: Arc<RepositoryContext>,
     name: &str,
     id: RepositoryId,
 ) -> Result<(), RepositoryError> {
     let name_repository = Arc::new(repository.to_server_context(RepositoryId::default()));
-    let holder = match repository::id_from_name(name_repository, name).await {
-        Ok(resolved_id) => (resolved_id != id).then_some(resolved_id),
-        Err(_) => repair_missing_name(repository, name, id).await,
+    let resolved_id = match repository::id_from_name(name_repository, name).await {
+        Ok(resolved_id) => Some(resolved_id),
+        Err(err) if is_absent(&err) => None,
+        Err(err) => return Err(err),
+    };
+    // Not an arm of the match above, which would hold the read's error across the repair's await.
+    let holder = match resolved_id {
+        Some(resolved_id) => (resolved_id != id).then_some(resolved_id),
+        None => repair_missing_name(repository, name, id).await,
     };
     match holder {
         Some(holder) => {
@@ -270,9 +273,9 @@ pub(crate) async fn remove_stale_name(
 /// A denial is `RepositoryNotFound` rather than `permission_denied`,
 /// deliberately: answering the two cases apart would let an unauthorized
 /// caller distinguish a partition that exists from one that does not. A check
-/// that failed with `RESOURCE_EXHAUSTED` is `SlowDown`, which `filter_slow_down`
-/// answers so the client retries. Any other failed check is `Internal`, which
-/// [`lookup_error_status`] answers as `INTERNAL`. A lookup by name reaches this
+/// that failed with `RESOURCE_EXHAUSTED` is `SlowDown`, which
+/// [`repository_or_status`] answers so the client retries. Any other failed
+/// check is `Internal`, which it answers as `INTERNAL`. A lookup by name reaches this
 /// check only for a name that exists, so while checks fail, a caller can tell
 /// an existing name from a missing one.
 pub(crate) async fn check_repository_query_authorization(
@@ -303,16 +306,19 @@ pub(crate) async fn check_repository_query_authorization(
     }
 }
 
-/// The status a repository lookup that failed with `err` answers: `INTERNAL`
-/// for an internal failure, such as an authorization check that could not be
-/// made or a store fault, and `not_found` for every other failure.
-pub(crate) fn lookup_error_status(
-    err: &RepositoryError,
-    not_found: impl FnOnce() -> Status,
-) -> Status {
-    if err.is_internal() {
-        warn_error_to_status(err, |_| Status::internal("Repository lookup failed"))
-    } else {
-        not_found()
-    }
+/// What a repository lookup that asks the authorizer found, or the status it
+/// answers: `not_found` where the repository doesn't exist or the caller may
+/// not know of it, `RESOURCE_EXHAUSTED` for a throttled read or check,
+/// `CANCELLED` for a cancelled read, and `INTERNAL` for every other failure, such
+/// as an authorization check that could not be made or a store fault. Unlike
+/// [`crate::grpc::found_or_status`], it gives the caller no cause with
+/// `INTERNAL`, which can be the authorization service's answer about a
+/// repository the caller may not know of; the log names it.
+pub(crate) fn repository_or_status<T>(
+    looked_up: Result<T, RepositoryError>,
+    not_found: impl FnOnce(&RepositoryError) -> Status,
+) -> Result<T, Status> {
+    found_or(looked_up, not_found, |_err| {
+        Status::internal("Repository lookup failed")
+    })
 }

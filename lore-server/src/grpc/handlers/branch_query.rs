@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 use std::sync::Arc;
 
+use lore_base::error::is_absent;
 use lore_base::runtime::LORE_CONTEXT;
 use lore_base::types::Context;
 use lore_proto::BranchQueryRequest;
@@ -18,10 +19,11 @@ use tonic::Status;
 use tracing::debug;
 use tracing::info;
 
-use crate::grpc::FilterSlowDownExt;
 use crate::grpc::extract_correlation_id;
+use crate::grpc::found_or_status;
 use crate::grpc::get_repository;
 use crate::grpc::get_user_id;
+use crate::grpc::none_or_status;
 use crate::util::setup_execution;
 
 // Branch existence model (consistent with branch::create in urc-core/src/branch.rs):
@@ -81,31 +83,31 @@ async fn query_by_name(
     name: &str,
 ) -> Result<Response<BranchQueryResponse>, Status> {
     // Step 1: name→ID mapping
-    let branch = branch::load_name_to_id_local(repository.clone(), name)
-        .await
-        .filter_slow_down()?
-        .map_err(|err| {
+    let branch = found_or_status(
+        branch::load_name_to_id_local(repository.clone(), name).await,
+        |err| {
             debug!(name, error = ?err, "Branch name not found");
             Status::not_found("Branch does not exist")
-        })?;
+        },
+    )?;
 
     // Step 2: ID→metadata
-    let metadata_hash = branch::metadata_hash(repository.clone(), branch)
-        .await
-        .filter_slow_down()?
-        .map_err(|err| {
+    let metadata_hash = found_or_status(
+        branch::metadata_hash(repository.clone(), branch).await,
+        |err| {
             info!({BRANCH_ID} = %branch, error = ?err, "Stale name mapping, metadata missing");
             Status::not_found("Branch does not exist")
-        })?;
+        },
+    )?;
 
     // Step 3: Load metadata and verify name matches
-    let branch_metadata = branch::load_metadata(repository.clone(), metadata_hash)
-        .await
-        .filter_slow_down()?
-        .map_err(|err| {
-            info!({BRANCH_ID} = %branch, error = ?err, "Failed to load branch metadata");
+    let branch_metadata = found_or_status(
+        branch::load_metadata(repository.clone(), metadata_hash).await,
+        |err| {
+            info!({BRANCH_ID} = %branch, error = ?err, "Branch metadata content not found");
             Status::not_found("Branch does not exist")
-        })?;
+        },
+    )?;
 
     let metadata_name = branch::name(&branch_metadata).unwrap_or_default();
     if metadata_name != name {
@@ -113,10 +115,11 @@ async fn query_by_name(
         return Err(Status::not_found("Branch does not exist"));
     }
 
-    let revision = branch::load_latest(repository.clone(), branch)
-        .await
-        .filter_slow_down()?
-        .unwrap_or_default();
+    let revision = none_or_status(
+        branch::load_latest(repository.clone(), branch).await,
+        is_absent,
+    )?
+    .unwrap_or_default();
 
     debug!({BRANCH_ID} = %branch, {REVISION} = %revision, {METADATA} = %metadata_hash, "Branch query by name response");
     Ok(Response::new(BranchQueryResponse {
@@ -132,36 +135,37 @@ async fn query_by_id(
     branch: Context,
 ) -> Result<Response<BranchQueryResponse>, Status> {
     // Step 1: ID→metadata
-    let metadata_hash = branch::metadata_hash(repository.clone(), branch)
-        .await
-        .filter_slow_down()?
-        .map_err(|err| {
+    let metadata_hash = found_or_status(
+        branch::metadata_hash(repository.clone(), branch).await,
+        |err| {
             info!({BRANCH_ID} = %branch, error = ?err, "Branch metadata not found");
             Status::not_found("Branch does not exist")
-        })?;
+        },
+    )?;
 
     // Step 2: Load metadata
-    let branch_metadata = branch::load_metadata(repository.clone(), metadata_hash)
-        .await
-        .filter_slow_down()?
-        .map_err(|err| {
-            info!({BRANCH_ID} = %branch, error = ?err, "Failed to load branch metadata");
+    let branch_metadata = found_or_status(
+        branch::load_metadata(repository.clone(), metadata_hash).await,
+        |err| {
+            info!({BRANCH_ID} = %branch, error = ?err, "Branch metadata content not found");
             Status::not_found("Branch does not exist")
-        })?;
+        },
+    )?;
 
-    let revision = branch::load_latest(repository.clone(), branch)
-        .await
-        .filter_slow_down()?
-        .unwrap_or_default();
+    let revision = none_or_status(
+        branch::load_latest(repository.clone(), branch).await,
+        is_absent,
+    )?
+    .unwrap_or_default();
 
     // Step 3: Check name→ID(metadata.name) to determine deleted status
     let deleted = if let Ok(metadata_name) = branch::name(&branch_metadata)
         && !metadata_name.is_empty()
     {
-        let name_maps_to_us = branch::load_name_to_id_local(repository.clone(), metadata_name)
-            .await
-            .filter_slow_down()?
-            .is_ok_and(|id| id == branch);
+        let name_maps_to_us = none_or_status(
+            branch::load_name_to_id_local(repository.clone(), metadata_name).await,
+            is_absent,
+        )? == Some(branch);
         if !name_maps_to_us {
             info!({BRANCH_ID} = %branch, metadata_name, "Branch deleted (name mapping missing or points elsewhere)");
         }

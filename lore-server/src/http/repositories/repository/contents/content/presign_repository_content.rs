@@ -31,6 +31,7 @@ use crate::auth::jwt::AuthorizationToken;
 use crate::auth::jwt_axum_middleware::http_permits;
 use crate::authnz::repository_authorizer::Action;
 use crate::http::failed_authorization_status;
+use crate::http::internal_error_response;
 use crate::http::log_http_error;
 use crate::http::presign_token::CURRENT_TOKEN_VERSION;
 use crate::http::presign_token::PresignTokenPayload;
@@ -83,10 +84,7 @@ impl IntoResponse for PresignError {
                 failed_authorization_status(status),
                 "authorization check failed".to_string(),
             ),
-            PresignError::StoreError | PresignError::SystemTime(_) => (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Something went wrong. See server log for more info.".to_string(),
-            ),
+            PresignError::StoreError | PresignError::SystemTime(_) => internal_error_response(),
             PresignError::NotFound => (StatusCode::NOT_FOUND, "address not found".to_string()),
         };
 

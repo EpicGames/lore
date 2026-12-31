@@ -26,6 +26,7 @@ use crate::authnz::repository_authorizer::RepositoryAuthorizer;
 use crate::grpc::FilterCancelledExt;
 use crate::grpc::FilterSlowDownExt;
 use crate::grpc::extract_correlation_id;
+use crate::grpc::found_or_status;
 use crate::grpc::get_repository;
 use crate::grpc::get_user_id;
 use crate::grpc::handlers::path_diff::link_pin_path_diffs;
@@ -114,35 +115,23 @@ async fn branch_diff_handler(
     revision_target: Option<Hash>,
     auto_resolve: bool,
 ) -> Result<Response<BranchDiffResponse>, Status> {
-    let metadata = branch::metadata_stacked_in_debug(repository.clone(), branch_source)
-        .await
-        .filter_slow_down()?
-        .map_err(|err| {
-            warn!("Failed to get source branch metadata: {branch_source}");
-            Status::not_found(err.to_string())
-        })?;
-    let source = branch::branch_metadata(repository.clone(), branch_source, &metadata)
-        .await
-        .filter_slow_down()?
-        .map_err(|e| {
-            warn!("Failed to resolve source branch: {branch_source}");
-            Status::not_found(e.to_string())
-        })?;
+    let metadata = found_or_status(
+        branch::metadata_stacked_in_debug(repository.clone(), branch_source).await,
+        |err| Status::not_found(err.to_string()),
+    )?;
+    let source = found_or_status(
+        branch::branch_metadata(repository.clone(), branch_source, &metadata).await,
+        |err| Status::not_found(err.to_string()),
+    )?;
 
-    let metadata = branch::metadata_stacked_in_debug(repository.clone(), branch_target)
-        .await
-        .filter_slow_down()?
-        .map_err(|err| {
-            warn!("Failed to get target branch metadata: {branch_target}");
-            Status::not_found(err.to_string())
-        })?;
-    let target = branch::branch_metadata(repository.clone(), branch_target, &metadata)
-        .await
-        .filter_slow_down()?
-        .map_err(|e| {
-            warn!("Failed to resolve target branch: {branch_target}");
-            Status::not_found(e.to_string())
-        })?;
+    let metadata = found_or_status(
+        branch::metadata_stacked_in_debug(repository.clone(), branch_target).await,
+        |err| Status::not_found(err.to_string()),
+    )?;
+    let target = found_or_status(
+        branch::branch_metadata(repository.clone(), branch_target, &metadata).await,
+        |err| Status::not_found(err.to_string()),
+    )?;
 
     let repository_id = repository.id;
     let link_repository = repository.clone();

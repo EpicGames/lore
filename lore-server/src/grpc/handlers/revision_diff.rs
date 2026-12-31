@@ -9,7 +9,6 @@ use lore_proto::RevisionDiffResponse;
 use lore_revision::change;
 use lore_revision::diff;
 use lore_revision::repository::RepositoryContext;
-use lore_revision::state::State;
 use lore_revision::util::collect_stream::collect_stream_with_summary;
 use tonic::Request;
 use tonic::Response;
@@ -26,6 +25,7 @@ use crate::grpc::extract_correlation_id;
 use crate::grpc::get_repository;
 use crate::grpc::get_user_id;
 use crate::grpc::link_read_authorizer;
+use crate::grpc::read_named_state;
 use crate::util::setup_execution;
 
 #[tracing::instrument(name = "RevisionDiff::handle", skip_all)]
@@ -57,14 +57,9 @@ pub async fn handler(
     ));
 
     lore_base::task_local::scope(&LORE_CONTEXT, execution, async move {
-        let state_source = State::deserialize(repository.clone(), revision_from)
-            .await
-            .filter_slow_down()?
-            .map_err(|_err| Status::invalid_argument("Invalid from state"))?;
-        let state_target = State::deserialize(repository.clone(), revision_to)
-            .await
-            .filter_slow_down()?
-            .map_err(|_err| Status::invalid_argument("Invalid to state"))?;
+        let state_source =
+            read_named_state(&repository, revision_from, "Invalid from state").await?;
+        let state_target = read_named_state(&repository, revision_to, "Invalid to state").await?;
 
         let pin_diffs =
             link_pin_path_diffs(&repository, &state_source, &state_target, repository_id).await?;

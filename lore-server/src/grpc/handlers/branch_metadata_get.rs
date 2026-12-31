@@ -12,10 +12,9 @@ use lore_revision::state::no_link_traversal;
 use tonic::Request;
 use tonic::Response;
 use tonic::Status;
-use tracing::warn;
 
-use crate::grpc::FilterSlowDownExt;
 use crate::grpc::extract_correlation_id;
+use crate::grpc::found_or_status;
 use crate::grpc::get_repository;
 use crate::grpc::get_user_id;
 use crate::util::setup_execution;
@@ -45,11 +44,8 @@ pub async fn handler(
     ));
 
     lore_base::task_local::scope(&LORE_CONTEXT, execution, async move {
-        let metadata_hash = branch::metadata_hash(repository, branch)
-            .await
-            .filter_slow_down()?
-            .map_err(|err| {
-                warn!(%err, "Failed to load branch metadata hash");
+        let metadata_hash =
+            found_or_status(branch::metadata_hash(repository, branch).await, |err| {
                 Status::not_found(err.to_string())
             })?;
 

@@ -1355,6 +1355,7 @@ pub async fn bound_id(
         .expect("the name is bound")
 }
 
+#[derive(Clone)]
 pub struct TestInstrumentProvider;
 
 impl lore_telemetry::InstrumentProvider for TestInstrumentProvider {

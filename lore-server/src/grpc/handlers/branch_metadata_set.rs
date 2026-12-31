@@ -25,6 +25,7 @@ use crate::grpc::extract_correlation_id;
 use crate::grpc::get_repository;
 use crate::grpc::get_user_id;
 use crate::grpc::get_write_token;
+use crate::grpc::read_current_metadata;
 use crate::grpc::read_proposed_metadata;
 use crate::grpc::require_action;
 use crate::grpc::require_branch_protection_administration;
@@ -106,20 +107,7 @@ pub async fn handler(
 
     lore_base::task_local::scope(&LORE_CONTEXT, execution, async move {
         // Deserialize current and proposed blobs for validation
-        let current_metadata = if !expected_hash.is_zero() {
-            Metadata::deserialize(repository.clone(), expected_hash)
-                .await
-                .filter_slow_down()?
-                .map_err(|err| {
-                    warn_error_to_status(&err, |err| {
-                        Status::invalid_argument(format!(
-                            "failed to deserialize current metadata: {err}"
-                        ))
-                    })
-                })?
-        } else {
-            Metadata::new()
-        };
+        let current_metadata = read_current_metadata(repository.clone(), expected_hash).await?;
 
         let proposed_metadata = read_proposed_metadata(repository.clone(), new_hash).await?;
 
