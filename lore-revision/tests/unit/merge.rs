@@ -222,6 +222,42 @@ async fn a_merge_of_sides_that_cannot_be_named_reports_the_error() {
         .await;
 }
 
+/// A side with a byte that is not UTF-8 is a conflict, and nothing is written over the result.
+#[tokio::test]
+async fn a_merge_of_a_side_that_is_not_utf8_conflicts_and_writes_nothing() {
+    let dir = lore_base::test_util::TempDir::new("lore-merge-test-");
+    let mut base = b"line 0\n".to_vec();
+    for i in 1..600 {
+        base.extend_from_slice(format!("line {i}\n").as_bytes());
+    }
+    base.extend_from_slice(b"bad byte \xff\nend\n");
+    let mine = [b"LINE 0".as_slice(), &base[6..]].concat();
+    let theirs = [&base[..base.len() - 4], b"END\n"].concat();
+    std::fs::write(dir.path().join("base"), &base).expect("write base");
+    std::fs::write(dir.path().join("mine"), &mine).expect("write mine");
+    std::fs::write(dir.path().join("theirs"), &theirs).expect("write theirs");
+    std::fs::write(dir.path().join("result"), &mine).expect("write result");
+    let operation = os_operation(dir.path()).await;
+    let token = RepositoryWriteToken::acquire(dir.path()).await;
+
+    let conflicted = merge3_text_in_operation(
+        &operation,
+        &relative("base"),
+        &relative("mine"),
+        &relative("theirs"),
+        &relative("result"),
+        MergeTextMode::Write(&token),
+    )
+    .await
+    .expect("the merge must run");
+
+    assert!(conflicted);
+    assert_eq!(
+        mine,
+        std::fs::read(dir.path().join("result")).expect("read the result")
+    );
+}
+
 /// A dry run reports the conflict and leaves the result path alone.
 #[tokio::test]
 async fn a_dry_run_writes_nothing() {
