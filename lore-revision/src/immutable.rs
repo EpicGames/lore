@@ -1618,6 +1618,49 @@ pub async fn is_stored_local(repository: Arc<RepositoryContext>, address: Addres
     }
 }
 
+/// Whether the local store records that the remote holds `address`, as an upload or a fetch of it
+/// does. It asks no remote, so `false` leaves open whether the remote holds it.
+#[lore_macro::test_pub]
+pub(crate) async fn is_recorded_durable(
+    repository: &Arc<RepositoryContext>,
+    address: Address,
+) -> bool {
+    query_one(&repository.immutable_store(), repository.id, address)
+        .await
+        .is_ok_and(|resolved| {
+            resolved.match_made == StoreMatch::MatchFull && resolved.stored_durable
+        })
+}
+
+/// Stores `payload`, the state of `revision` the remote sent, in the local store as it came,
+/// uncompressed: a revision state cached with local priority, recorded as held by the remote. The
+/// put writes nothing where the store holds and records it so already.
+///
+/// The caller has checked that `payload` hashes to `revision`: it is stored at that address without
+/// hashing it again.
+pub(crate) fn store_sent_state(
+    repository: &Arc<RepositoryContext>,
+    revision: Hash,
+    payload: &Bytes,
+) -> impl Future<Output = Result<(), ImmutableError>> + use<> {
+    debug_assert_eq!(Hash::hash_buffer(payload), revision);
+    let flags = FragmentFlags::PayloadRevisionState
+        | FragmentFlags::PayloadLocalCachePriority
+        | FragmentFlags::PayloadStoredDurable;
+    let fragment = Fragment {
+        flags: flags.bits(),
+        size_payload: payload.len() as u32,
+        size_content: payload.len() as u64,
+    };
+    store_raw_store_retry(
+        repository.immutable_store(),
+        repository.id,
+        Address::zero_context_hash(revision),
+        fragment,
+        Some(payload.clone()),
+    )
+}
+
 // ---------------------------------------------------------------------------
 // Traits
 // ---------------------------------------------------------------------------

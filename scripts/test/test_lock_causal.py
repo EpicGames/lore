@@ -197,6 +197,28 @@ def test_acquire_status_query_and_release_take_causal_locks(causal_repo):
 
 
 @pytest.mark.smoke
+@pytest.mark.own_vfs("links a repository, which a virtual clone does not hold")
+def test_acquire_through_a_link_edited_before_its_branch_was_created(
+    causal_server, causal_repo, new_lore_repo
+):
+    """On a branch created over an uncommitted edit inside a link, `lore lock acquire` through the
+    link takes the edited file's lock on the linked branch."""
+    linked = causal_repo()
+    parent: Lore = new_lore_repo(remote_url=causal_server.remote_url)
+    parent.write_commit_push("Parent", {"parent.txt": "parent\n"})
+    parent.link_add("vendor", linked.get_id(), "/")
+    parent.commit("Link the art")
+    parent.push()
+    parent.write_files({"vendor/art/a.psd": "edited\n"})
+    parent.stage("vendor/art/a.psd")
+
+    parent.branch_create("feature")
+
+    assert acquired(parent.lock_acquire("vendor/art/a.psd", json=True)) == ["vendor/art/a.psd"]
+    assert held(parent, ["vendor/art/a.psd"]) == ["vendor/art/a.psd"]
+
+
+@pytest.mark.smoke
 def test_a_forced_release_ends_with_how_many_locks_it_released(new_lore_repo):
     """A forced release ends its text output with the line `Released N lock(s)`, the count of the
     locks it released, which scripts read. The smoke server leaves `causal_locks` unset, so the

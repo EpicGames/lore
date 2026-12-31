@@ -1361,6 +1361,7 @@ impl ExecutionContext {
         self.remote_branches.load_full()
     }
 
+    #[lore_macro::test_pub]
     pub(crate) fn record_repository_access(&self, id: crate::lore::RepositoryId, granted: bool) {
         self.repository_access.lock().insert(id, granted);
     }

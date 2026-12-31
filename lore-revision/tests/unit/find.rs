@@ -9,6 +9,7 @@ mod batch_load_history {
     use lore_base::types::BranchId;
     use lore_base::types::Hash;
     use lore_revision::find::batch_load_history;
+    use lore_revision::immutable::is_recorded_durable;
     use lore_revision::immutable::is_stored_local;
 
     use crate::branch::write_line;
@@ -28,9 +29,9 @@ mod batch_load_history {
     use crate::paged_remote::remote_revision;
     use crate::paged_remote::stored_locally;
 
-    /// A batch caches the states the remote's page carries in the local immutable store, in a
-    /// context that cannot write the mutable store: those of the revisions on the line, and those
-    /// the page lists above the revision asked for.
+    /// A batch caches the states the remote's page carries in the local immutable store, recorded
+    /// as held by the remote, in a context that cannot write the mutable store: those of the
+    /// revisions on the line, and those the page lists above the revision asked for.
     #[tokio::test]
     async fn a_batch_without_a_write_token_caches_the_listed_states_locally() {
         LORE_CONTEXT
@@ -55,6 +56,10 @@ mod batch_load_history {
                 );
                 assert_eq!(before, [false; 6]);
                 assert_eq!(stored_locally(&branched.client, line).await, [true; 6]);
+                for &listed in line {
+                    let address = Address::zero_context_hash(listed);
+                    assert!(is_recorded_durable(&branched.client, address).await);
+                }
             })
             .await;
     }

@@ -7430,14 +7430,11 @@ async fn link_based_on(
     if !link_state.is_merge() {
         return Ok(BasedOn::FirstParent);
     }
-    let pinned = state
-        .deserialize_link_merge_state(repository.clone())
+    let pins = link::pins_before_merges(repository, state)
         .await
-        .forward::<CommitError>("Failed reading link merge state")?
-        .into_iter()
-        .find(|entry| !entry.is_conflict() && entry.local_node == link_reference.local_node)
-        .map(|entry| entry.base.signature);
-    Ok(if pinned == Some(link_state.parent_other()) {
+        .forward::<CommitError>("Failed reading link merge state")?;
+    let pinned = pins.get(&link_reference.local_node);
+    Ok(if pinned == Some(&link_state.parent_other()) {
         BasedOn::Other
     } else {
         BasedOn::FirstParent

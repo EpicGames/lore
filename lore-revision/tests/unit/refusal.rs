@@ -24,6 +24,7 @@ use lore_base::types::Address;
 use lore_base::types::BranchId;
 use lore_base::types::Context;
 use lore_base::types::Fragment;
+use lore_base::types::FragmentFlags;
 use lore_base::types::Hash;
 use lore_base::types::Partition;
 use lore_base::types::TypedBytes;
@@ -1132,45 +1133,73 @@ async fn creating_a_branch_the_remote_refuses_writes_nothing() {
     .await;
 }
 
+/// Records in the local store of `repository` that the remote holds `revision`, which `repository`
+/// holds, as a revision of [`linked_repository`], as a fetch of it does.
+async fn record_held_by_the_remote(repository: &RepositoryContext, revision: Hash) {
+    let address = Address::zero_context_hash(revision);
+    let store = repository.immutable_store();
+    let held = store
+        .clone()
+        .get(repository.id, address)
+        .await
+        .expect("the instance holds the revision");
+    let mut fragment = held.fragment;
+    fragment.flags |= FragmentFlags::PayloadStoredDurable.bits();
+    store
+        .put(linked_repository(), address, fragment, held.payload, false)
+        .await
+        .expect("recording the revision");
+}
+
 /// A create makes the new branch in each linked repository, once the instance's own lookups are
 /// answered. A linked repository the remote refuses the caller is skipped, and its link keeps its
-/// pin, following the new branch.
+/// pin, following the new branch. Where the local store doesn't record that the remote holds the
+/// pin, the create asks for it first, and that refusal skips the repository before its revision
+/// service is connected.
 #[tokio::test]
 async fn creating_a_branch_skips_a_linked_repository_that_refuses_it() {
     Box::pin(with_execution(async {
-        let (instance, _linked, _tempdir, protocol, _remote) = served_committed_instance().await;
-        // The create reads the pinned revision for nested links before it asks the linked
-        // repository for the branch, so the link pins a revision the instance holds.
-        let (revision, _branch) = lore_revision::instance::load_current_anchor_boxed(&instance)
-            .await
-            .expect("loading the current anchor");
-        let linked = state_linking(&instance, revision).await;
-        lore_revision::instance::store_staged_anchor(&instance, linked)
-            .await
-            .expect("staging the link");
+        for recorded in [true, false] {
+            let (instance, _linked, _tempdir, protocol, _remote) =
+                served_committed_instance().await;
+            // The create reads the pinned revision for nested links before it asks the linked
+            // repository for the branch, so the link pins a revision the instance holds.
+            let (revision, _branch) = lore_revision::instance::load_current_anchor_boxed(&instance)
+                .await
+                .expect("loading the current anchor");
+            let mut connected = vec![instance.id];
+            if recorded {
+                record_held_by_the_remote(&instance, revision).await;
+                connected.push(linked_repository());
+            }
+            let linked = state_linking(&instance, revision).await;
+            lore_revision::instance::store_staged_anchor(&instance, linked)
+                .await
+                .expect("staging the link");
 
-        create_feature_branch(instance.clone())
-            .await
-            .expect("the create skips the refusing linked repository");
-        assert_eq!(
-            *protocol.revision_connects.lock(),
-            [instance.id, linked_repository()],
-            "the revision services connected"
-        );
-        let staged = lore_revision::instance::load_staged_revision(&instance)
-            .await
-            .expect("loading the staged revision")
-            .expect("the link is still staged");
-        let pins: Vec<_> = State::deserialize(instance.clone(), staged)
-            .await
-            .expect("reading the staged state")
-            .link_list(instance.clone())
-            .await
-            .expect("listing the links")
-            .into_iter()
-            .map(|link| (link.repository, link.signature, link.is_tracking()))
-            .collect();
-        assert_eq!(pins, [(linked_repository(), revision, true)]);
+            create_feature_branch(instance.clone())
+                .await
+                .expect("the create skips the refusing linked repository");
+            assert_eq!(
+                *protocol.revision_connects.lock(),
+                connected,
+                "the revision services connected, the pin recorded: {recorded}"
+            );
+            let staged = lore_revision::instance::load_staged_revision(&instance)
+                .await
+                .expect("loading the staged revision")
+                .expect("the link is still staged");
+            let pins: Vec<_> = State::deserialize(instance.clone(), staged)
+                .await
+                .expect("reading the staged state")
+                .link_list(instance.clone())
+                .await
+                .expect("listing the links")
+                .into_iter()
+                .map(|link| (link.repository, link.signature, link.is_tracking()))
+                .collect();
+            assert_eq!(pins, [(linked_repository(), revision, true)]);
+        }
     }))
     .await;
 }

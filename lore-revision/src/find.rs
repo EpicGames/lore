@@ -39,7 +39,6 @@ use crate::interface::LoreString;
 use crate::interface::WorkContext;
 use crate::lore::Address;
 use crate::lore::BranchId;
-use crate::lore::Context;
 use crate::lore::Hash;
 use crate::lore::execution_context;
 use crate::lore_debug;
@@ -2160,7 +2159,7 @@ fn page_by_number<C: PageCache>(
                 if ahead.retired(bottom) {
                     return None;
                 }
-                let _ = cache_page_state(&repository, item).await;
+                let _ = immutable::store_sent_state(&repository, item.signature, &item.state).await;
             }
             listed_any = true;
             if above <= bottom.max(floor)
@@ -2316,7 +2315,8 @@ pub fn cache_revision_list_states_boxed(
 /// where its state is its revision's own, as [`holds_its_state`] checks, so bytes that don't hash
 /// to the item's signature are not stored. Each item after them is one the caller has checked the
 /// same way, as [`line_state`] does, so it is written without hashing it again. Each is written
-/// as [`cache_page_state`] writes it.
+/// as [`immutable::store_sent_state`] writes it, and one whose write fails is read from the remote
+/// when it is next needed.
 ///
 /// Not an `async fn`, which would hold a second copy of its arguments.
 #[allow(clippy::manual_async_fn)]
@@ -2333,27 +2333,9 @@ pub(crate) fn cache_page_states(
                     continue;
                 }
             }
-            let _ = cache_page_state(&repository, item).await;
+            let _ = immutable::store_sent_state(&repository, item.signature, &item.state).await;
         }
     }
-}
-
-/// Writes the state `item` carries to the local immutable store as a revision state, cached with
-/// local priority and not written to the remote. A caller that ignores a failed write leaves the
-/// state to be read from the remote when it is next needed.
-fn cache_page_state(
-    repository: &Arc<RepositoryContext>,
-    item: &lore_transport::RevisionItem,
-) -> impl Future<Output = Result<Address, ImmutableError>> + use<> {
-    immutable::write(
-        repository.clone(),
-        Context::default(),
-        item.state.clone(),
-        immutable::write_options_from_repository(repository.clone())
-            .with_revision_state()
-            .with_local_cache_priority()
-            .no_remote_write(),
-    )
 }
 
 /// Whether `item` carries its revision's state: the bytes its signature is the hash of.

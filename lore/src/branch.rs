@@ -65,16 +65,24 @@ pub struct LoreBranchCreateArgs {
 /// keeps its scope. The branch's local metadata records a named scope, and the push that creates or
 /// restores the branch on the remote names it.
 ///
+/// The call also creates the branch in each linked repository, except those linked with
+/// `disable_branching` set and those that refuse the caller. Where the pins to start it at there
+/// diverged, the remote lacks the revision it would start at or, as far as the local store knows,
+/// one below it, or the branch couldn't hold an uncommitted change below a link, it fails with
+/// `InvalidArguments` and creates no branch. The branch is created in the layers last: where that
+/// fails, the repository already has the branch, and a forced call has replaced the old one.
+///
 /// Where the call finds a branch with the name, it fails with `BranchAlreadyExists`, unless the
-/// global `force` argument is set. It then archives that branch, in the local store and, where it
-/// can, on the remote, and creates the new one. Where the archive fails and the name is still
-/// taken, the call creates no branch and fails with the archive's failure, the local store's where
-/// both failed: `DeleteProtected`, `DeleteDefault` or `DeleteCurrent` for a branch no archive
-/// takes, or the error of the local store or the remote. Where the remote's archive fails and the
-/// name is free, as where the remote can't be reached, the call creates the branch, and the remote
-/// may keep the old one. A forced call can still fail with `BranchAlreadyExists`, as where `id`
-/// names a live branch of another name, or where no archive failed and another branch took the name
-/// meanwhile.
+/// global `force` argument is set. It then checks the linked repositories as above, but not those
+/// of layers, before it archives anything. It archives the branch with the name, in the local store
+/// and, where it can, on the remote, and creates the new one. Where the archive fails and the name
+/// is still taken, the call creates no branch and fails with the archive's failure, the local
+/// store's where both failed: `DeleteProtected`, `DeleteDefault` or `DeleteCurrent` for a branch no
+/// archive takes, or the error of the local store or the remote. Where the remote's archive fails
+/// and the name is free, as where the remote can't be reached, the call creates the branch, and the
+/// remote may keep the old one. A forced call can still fail with `BranchAlreadyExists`, as where
+/// `id` names a live branch of another name, or where no archive failed and another branch took the
+/// name meanwhile.
 ///
 /// Warns, in a log event, of each edited file whose lock the branch it leaves holds for the caller.
 ///

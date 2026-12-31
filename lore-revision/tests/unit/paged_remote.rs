@@ -70,24 +70,26 @@ struct Page {
 }
 
 /// A remote holding one branch at `latest`, with its metadata at `metadata`, which answers a query
-/// by any name with that branch. It answers a revision list with the page registered for its anchor
-/// and counts the revision lists it is asked for. An anchor with no page is not found, a list for
-/// an anchor registered as failing fails, a list for an anchor registered as cancelling cancels its
-/// call and fails as cancelled, and a list for an anchor registered as stalling is answered only
-/// once [`Self::release_stalls`] is called, or once a list for an anchor registered with
-/// [`Self::releasing_stalls_at`] is asked for. A page item carries the state of a revision the
-/// remote holds, and no state otherwise. A remote with a `refusal` answers every branch query with
-/// it, one with a `first_refusal` answers its first branch query with it, one with a
-/// `cancelled_query` cancels the call at that branch query and fails it as cancelled, and one built
-/// `deleted` answers that its branch is deleted. It records each name a branch query asks for, and
-/// each anchor a revision list asks for. It answers a branch create with its branch, at `latest`
-/// with its metadata at `metadata`, in the scope it holds as `assigned`, and records the scope each
-/// create names. A remote [`Self::recording`] records each list asked of it.
+/// by any name with that branch, and one by the ID of another branch, where it is built
+/// [`Self::lacking_others`], with not found. It answers a revision list with the page registered
+/// for its anchor and counts the revision lists it is asked for. An anchor with no page is not
+/// found, a list for an anchor registered as failing fails, a list for an anchor registered as
+/// cancelling cancels its call and fails as cancelled, and a list for an anchor registered as
+/// stalling is answered only once [`Self::release_stalls`] is called, or once a list for an anchor
+/// registered with [`Self::releasing_stalls_at`] is asked for. A page item carries the state of a
+/// revision the remote holds, and no state otherwise. A remote with a `refusal` answers every
+/// branch query with it, one with a `first_refusal` answers its first branch query with it, one
+/// with a `cancelled_query` cancels the call at that branch query and fails it as cancelled, and
+/// one built `deleted` answers that its branch is deleted. It records each name a branch query asks
+/// for, and each anchor a revision list asks for. It answers a branch create with its branch, at
+/// `latest` with its metadata at `metadata`, in the scope it holds as `assigned`, and records the
+/// scope each create names. A remote [`Self::recording`] records each list asked of it.
 pub(crate) struct PagedRemote {
     branch: BranchId,
     latest: Hash,
     metadata: Hash,
     deleted: bool,
+    lacks_others: bool,
     pages: Vec<Page>,
     failures: Vec<(Anchor, ProtocolError)>,
     cancels: Vec<(Anchor, lore_revision::runtime::Cancellation)>,
@@ -674,6 +676,7 @@ impl PagedRemote {
             latest,
             metadata: Hash::default(),
             deleted: false,
+            lacks_others: false,
             pages: Vec::new(),
             failures: Vec::new(),
             cancels: Vec::new(),
@@ -722,6 +725,12 @@ impl PagedRemote {
     /// Answer that the branch is deleted, as an archived branch is.
     pub(crate) fn deleted(mut self) -> Self {
         self.deleted = true;
+        self
+    }
+
+    /// Answer a query by the ID of another branch that the remote doesn't hold it.
+    pub(crate) fn lacking_others(mut self) -> Self {
+        self.lacks_others = true;
         self
     }
 
@@ -1805,6 +1814,9 @@ impl Revision for PagedRemote {
         {
             call.cancel();
             return Err(ProtocolError::from(lore_base::error::Cancelled));
+        }
+        if self.lacks_others && branch.is_some_and(|branch| branch != self.branch) {
+            return Err(ProtocolError::from(NotFound));
         }
         assert!(
             branch.is_none_or(|branch| branch == self.branch),

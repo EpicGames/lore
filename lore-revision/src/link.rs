@@ -9,6 +9,7 @@ use std::sync::Arc;
 use bitflags::bitflags;
 use dashmap::DashMap;
 use futures::StreamExt;
+use futures::TryFutureExt;
 use lore_base::text::fold_eq;
 use lore_base::types::BranchPoint;
 use lore_error_set::prelude::*;
@@ -795,10 +796,15 @@ pub(crate) async fn create_branches_for_merged_links(
                             repository: *link_id,
                             pin: mount.link_reference.signature,
                             branch: mount.link_reference.resolve_branch(merged_branch),
+                            names_branch: !mount.link_reference.is_tracking(),
                             source: mount.source,
                             place: LinkPlace::Mounted(mount.mount_path()),
+                            holder: (merged.holder.id, Hash::default()),
                             depth: 1,
+                            merged_onto: None,
+                            kept: true,
                             leads: true,
+                            undone: false,
                         })
                     })
                     .collect();
@@ -989,7 +995,7 @@ pub async fn list_with_context(
     let rows = links
         .into_iter()
         .filter(LinkReference::auto_follows)
-        .map(|link| (state.as_ref(), link, true));
+        .map(|link| (state.as_ref(), link, true, None));
     let first_level = Box::pin(reach_links(&repository, rows, parent_branch)).await?;
     let reached = Box::pin(collect_with_context(&repository, first_level)).await?;
     Ok(reached
@@ -1009,14 +1015,48 @@ pub(crate) struct LinkReach {
     pub pin: Hash,
     /// The branch the link resolves to.
     pub branch: BranchId,
+    /// Whether the link names that branch, rather than being on its parent's.
+    pub names_branch: bool,
     /// The folder of the linked repository the link exposes.
     pub source: LinkSource,
     pub place: LinkPlace,
+    /// The repository holding the link and the revision of it that does, zero for one not written.
+    pub holder: (RepositoryId, Hash),
     /// The number of links from the root of the walk to this one, one for a link the root holds.
     pub depth: usize,
-    /// Whether the next commit keeps the link: a link the staged state replaces, or one below it,
-    /// is followed but doesn't choose where a cascade's branch starts.
+    /// The pin the link held before the merge pending in it ([`pins_before_merges`]).
+    pub merged_onto: Option<Hash>,
+    /// Whether the next commit keeps the link, or [`LinkWalk::keep_outermost_unled`] took it as kept. A
+    /// link the root's staged state replaces with another to the repository isn't kept, and one it
+    /// removes counts as kept. A link below another is kept where that one is.
+    pub kept: bool,
+    /// Whether the link helps choose where a cascade's branch starts: a kept link, or one that
+    /// [`LinkWalk::lead`] finds.
     pub leads: bool,
+    /// Whether no revision holds the link as it is: [`LinkWalk::follow_bases`] made it from one that
+    /// pins uncommitted changes to `pin`.
+    pub undone: bool,
+}
+
+impl LinkReach {
+    /// The link with the changes below it undone, so that it pins `base`, the committed revision
+    /// they build on. The next commit keeps the changes, not this link.
+    fn undone_to(&self, base: Hash) -> Self {
+        Self {
+            repository: self.repository,
+            pin: base,
+            branch: self.branch,
+            names_branch: self.names_branch,
+            source: self.source,
+            place: self.place.clone(),
+            holder: self.holder,
+            depth: self.depth,
+            merged_onto: None,
+            kept: false,
+            leads: false,
+            undone: true,
+        }
+    }
 }
 
 /// A revision of a linked repository that a walk read.
@@ -1024,8 +1064,29 @@ pub(crate) struct LinkReach {
 pub(crate) struct WalkedPin {
     pub pin: Hash,
     pub number: u64,
-    /// The repositories the revision's auto-following links reach, none past the depth limit.
+    /// The hash of the revision's metadata, which records the branch it was committed on.
+    pub metadata: Hash,
+    /// The committed revision `pin` is, or, where an uncommitted change below the link left it at a
+    /// staged revision, which only the instance holds, the one that revision builds on.
+    pub base: Hash,
+    /// Whether `pin` merges the diverged history of the link's branch, not committed yet, so that
+    /// `base`, the pin the link held before, is its second parent.
+    pub reconciles: bool,
+    /// The repositories the revision's auto-following links reach, sorted, none where the walk
+    /// didn't follow them.
     pub linked: Vec<RepositoryId>,
+    /// Whether the walk followed the revision's links: it reads one at the depth limit without them.
+    pub followed: bool,
+    /// Whether a revision the remote holds links the pin, at any depth ([`LinkWalk::mark_pushed`]),
+    /// so that the remote holds it with its history.
+    pub pushed: bool,
+}
+
+impl WalkedPin {
+    /// Whether an auto-following link of the revision reaches `repository`.
+    pub(crate) fn links(&self, repository: RepositoryId) -> bool {
+        self.linked.binary_search(&repository).is_ok()
+    }
 }
 
 /// A linked repository a walk over nested links reaches.
@@ -1033,10 +1094,41 @@ pub(crate) struct WalkedPin {
 pub(crate) struct ReachedRepository {
     pub repository: RepositoryId,
     pub context: Arc<RepositoryContext>,
-    /// Every link reaching the repository, the outermost first.
+    /// Every link reaching the repository, in the order the walk followed them: the outermost first,
+    /// and those that [`LinkWalk::follow_bases`] adds after them.
     pub reaches: Vec<LinkReach>,
     /// Every distinct pin of `reaches`.
     pub pins: Vec<WalkedPin>,
+}
+
+impl ReachedRepository {
+    /// The committed revision `pin` is or builds on ([`WalkedPin::base`]), `None` for a revision the
+    /// walk didn't read.
+    pub(crate) fn base_of(&self, pin: Hash) -> Option<Hash> {
+        self.pins
+            .iter()
+            .find(|walked| walked.pin == pin)
+            .map(|walked| walked.base)
+    }
+
+    /// Whether a link leads.
+    pub(crate) fn is_led(&self) -> bool {
+        self.reaches.iter().any(|reach| reach.leads)
+    }
+
+    /// The pins holding uncommitted changes to `revision`.
+    pub(crate) fn changes_to(&self, revision: Hash) -> impl Iterator<Item = &WalkedPin> {
+        self.pins
+            .iter()
+            .filter(move |walked| walked.base == revision && walked.pin != revision)
+    }
+
+    /// Whether the uncommitted changes to `revision` replace its link to `linked`: the walk followed
+    /// the links of some, and each of those links it still.
+    fn replaces_link(&self, revision: Hash, linked: RepositoryId) -> bool {
+        let followed = || self.changes_to(revision).filter(|walked| walked.followed);
+        followed().next().is_some() && followed().all(|walked| walked.links(linked))
+    }
 }
 
 /// The node a link exposes, in the revision of the linked repository that numbers it.
@@ -1108,22 +1200,24 @@ impl std::fmt::Display for LinkPlace {
 }
 
 /// The `rows` the root of a walk on `holder_branch` holds, as reaches. Each row names the state
-/// holding it, and whether it leads.
+/// holding it, whether it's kept, and its [`LinkReach::merged_onto`].
 #[lore_macro::test_pub]
 pub(crate) async fn reach_links<'a>(
     repository: &Arc<RepositoryContext>,
-    rows: impl IntoIterator<Item = (&'a State, LinkReference, bool)>,
+    rows: impl IntoIterator<Item = (&'a State, LinkReference, bool, Option<Hash>)>,
     holder_branch: BranchId,
 ) -> Result<Vec<LinkReach>, LinkError> {
-    futures::future::try_join_all(rows.into_iter().map(|(state, link, leads)| async move {
-        let held = HeldLink::read(repository, state, link).await?;
-        Ok(held.reach(&Holder {
-            repository: repository.id,
-            mount: Some(Mount::root()),
-            branch: holder_branch,
-            depth: 0,
-            leads,
-        }))
+    futures::future::try_join_all(rows.into_iter().map(|(state, link, kept, merged_onto)| {
+        HeldLink::read(repository, state, link).map_ok(move |held| {
+            let root = Holder {
+                repository: repository.id,
+                mount: Some(Mount::root()),
+                branch: holder_branch,
+                depth: 0,
+                kept,
+            };
+            held.reach(&root, state.revision(), merged_onto)
+        })
     }))
     .await
 }
@@ -1135,6 +1229,26 @@ struct HeldLink {
     source: LinkSource,
 }
 
+/// The pin each link of `state` with a merge pending in it held before that merge, by the link's
+/// node, as the state's link merge state records it. A merge of the diverged history of the link's
+/// branch was built on that pin and holds it as its second parent.
+///
+/// Few states have an open merge of links, so the read is boxed.
+pub(crate) async fn pins_before_merges(
+    repository: &Arc<RepositoryContext>,
+    state: &State,
+) -> Result<HashMap<NodeID, Hash>, StateError> {
+    if state.link_merge_hash().is_zero() {
+        return Ok(HashMap::new());
+    }
+    let merges = Box::pin(state.deserialize_link_merge_state(repository.clone())).await?;
+    let mut pins = HashMap::with_capacity(merges.len());
+    for merge in merges.iter().filter(|merge| !merge.is_conflict()) {
+        pins.entry(merge.local_node).or_insert(merge.base.signature);
+    }
+    Ok(pins)
+}
+
 /// A repository holding links, as a walk reaches it.
 struct Holder {
     repository: RepositoryId,
@@ -1143,7 +1257,8 @@ struct Holder {
     branch: BranchId,
     /// The number of links from the root of the walk to it.
     depth: usize,
-    leads: bool,
+    /// Whether the next commit keeps the link to it.
+    kept: bool,
 }
 
 impl HeldLink {
@@ -1168,8 +1283,9 @@ impl HeldLink {
         })
     }
 
-    /// The link reached through `holder`.
-    fn reach(&self, holder: &Holder) -> LinkReach {
+    /// The link reached through `holder`, whose `revision` holds it, and which held `merged_onto`
+    /// before the merge pending in it.
+    fn reach(&self, holder: &Holder, revision: Hash, merged_onto: Option<Hash>) -> LinkReach {
         let place = match holder
             .mount
             .as_ref()
@@ -1185,10 +1301,15 @@ impl HeldLink {
             repository: self.link.repository,
             pin: self.link.signature,
             branch: self.link.resolve_branch(holder.branch),
+            names_branch: !self.link.is_tracking(),
             source: self.source,
             place,
+            holder: (holder.repository, revision),
             depth: holder.depth + 1,
-            leads: holder.leads,
+            merged_onto,
+            kept: holder.kept,
+            leads: holder.kept,
+            undone: false,
         }
     }
 }
@@ -1198,85 +1319,23 @@ impl HeldLink {
 struct PinRead {
     state: Arc<State>,
     held: Vec<HeldLink>,
+    /// Whether the revision was read above the depth limit, with its links.
+    followed: bool,
+    /// What [`pins_before_merges`] answers for `state`.
+    merged_onto: HashMap<NodeID, Hash>,
 }
 
-/// Walks the links below `first_level`, the links the root of the walk holds, level by level, so
-/// that a repository is first reached through the outermost link reaching it. The links of each
-/// repository are followed through every place it is reached at, and each distinct pin is read
-/// once, so the links of whichever pin an operation settles on are reached, and the pins of one
-/// level are read [`MAX_CONCURRENT_LINK_TASKS`] at a time.
-///
-/// Bounded by `MAX_LINK_DEPTH`, so a link cycle terminates. The root of the walk is never listed.
-/// A repository that refuses the caller is left out, with the repositories reached only through
-/// it.
+/// The repositories the links below `first_level`, the links the root of the walk holds, reach, as
+/// [`LinkWalk::follow`] follows them.
 #[lore_macro::test_pub]
 pub(crate) async fn collect_with_context(
     root: &Arc<RepositoryContext>,
     first_level: Vec<LinkReach>,
 ) -> Result<Vec<ReachedRepository>, LinkError> {
-    let mut walk = LinkWalk {
-        root: root.id,
-        reached: Vec::new(),
-        index: HashMap::new(),
-        read: HashMap::new(),
-        followed: HashSet::new(),
-    };
-    let mut level = walk.add(root, first_level).await;
-    loop {
-        if level.is_empty() {
-            let reachable = reachable_around(&walk.reached, denied);
-
-            walk.reached
-                .retain(|linked| reachable.contains(&linked.repository));
-            return Ok(walk.reached);
-        }
-        let pins = group_by(level, |&(position, reach)| {
-            (position, walk.reached[position].reaches[reach].pin)
-        });
-        let follows = pins
-            .iter()
-            .map(|((position, pin), reaches)| {
-                let linked = &walk.reached[*position];
-                let read = walk.read.get(&(linked.repository, *pin)).cloned();
-                let reaches: Vec<&LinkReach> = reaches
-                    .iter()
-                    .map(|&(_, reach)| &linked.reaches[reach])
-                    .collect();
-                follow_pin(linked, *pin, read, reaches)
-            })
-            .collect();
-        // Boxed once a level, so a walk over no links holds none of the reads.
-        let followed = Box::pin(try_join_links(follows)).await?;
-
-        let mut next = Vec::new();
-        for (((position, pin), _), followed) in pins.iter().zip(followed) {
-            let Some((read, nested)) = followed else {
-                continue;
-            };
-            let holder = &mut walk.reached[*position];
-            if let std::collections::hash_map::Entry::Vacant(entry) =
-                walk.read.entry((holder.repository, *pin))
-            {
-                let mut linked: Vec<RepositoryId> = read
-                    .held
-                    .iter()
-                    .map(|held| held.link.repository)
-                    .filter(|repository| *repository != walk.root)
-                    .collect();
-                linked.sort_unstable();
-                linked.dedup();
-                holder.pins.push(WalkedPin {
-                    pin: *pin,
-                    number: read.state.revision_number(),
-                    linked,
-                });
-                entry.insert(read);
-            }
-            let context = holder.context.clone();
-            next.extend(walk.add(&context, nested).await);
-        }
-        level = next;
-    }
+    let mut walk = LinkWalk::new(root.id);
+    let level = walk.add(root, first_level).await;
+    walk.follow(level).await?;
+    Ok(walk.into_reached())
 }
 
 /// Reads `pin` of `linked`, reached at `place`, `depth` links below the root of the walk, or `None`
@@ -1297,7 +1356,8 @@ async fn read_pin(
     else {
         return Ok(None);
     };
-    let held = if depth < crate::state::MAX_LINK_DEPTH {
+    let followed = depth < crate::state::MAX_LINK_DEPTH;
+    let held = if followed {
         let links = state
             .link_list(context.clone())
             .await
@@ -1312,12 +1372,21 @@ async fn read_pin(
     } else {
         Vec::new()
     };
-    Ok(Some(Arc::new(PinRead { state, held })))
+    let merged_onto = pins_before_merges(context, &state)
+        .await
+        .forward::<LinkError>("Failed reading link merge state")?;
+    Ok(Some(Arc::new(PinRead {
+        state,
+        held,
+        followed,
+        merged_onto,
+    })))
 }
 
 /// The links of `pin` of `linked`, which `read` holds where it was read already, reached through
-/// each of `reaches`, the links of one level pinning it, or `None` where the repository refuses the
-/// caller. A link no mount of `reaches` holds is reached once, unmounted.
+/// each of `reaches`, the links of one level pinning it, that is above the depth limit, or `None`
+/// where the repository refuses the caller. A link no mount of `reaches` holds is reached once,
+/// unmounted, and so is one that no mount of the kept ones holds, through a kept one.
 async fn follow_pin(
     linked: &ReachedRepository,
     pin: Hash,
@@ -1325,7 +1394,11 @@ async fn follow_pin(
     reaches: Vec<&LinkReach>,
 ) -> Result<Option<(Arc<PinRead>, Vec<LinkReach>)>, LinkError> {
     let context = &linked.context;
-    let depth = reaches[0].depth;
+    let depth = reaches
+        .iter()
+        .map(|reach| reach.depth)
+        .min()
+        .unwrap_or_default();
     let read = if let Some(read) = read {
         read
     } else if let Some(read) = read_pin(linked, pin, &reaches[0].place, depth).await? {
@@ -1336,7 +1409,10 @@ async fn follow_pin(
     if read.held.is_empty() || depth >= crate::state::MAX_LINK_DEPTH {
         return Ok(Some((read, Vec::new())));
     }
-    let holders = futures::future::try_join_all(reaches.iter().map(async |reach| {
+    let above_limit = reaches
+        .iter()
+        .filter(|reach| reach.depth < crate::state::MAX_LINK_DEPTH);
+    let holders = futures::future::try_join_all(above_limit.map(async |reach| {
         let mount = match &reach.place {
             LinkPlace::Mounted(path) => Some(Mount {
                 path: path.clone(),
@@ -1348,22 +1424,26 @@ async fn follow_pin(
             repository: linked.repository,
             mount,
             branch: reach.branch,
-            depth,
-            leads: reach.leads,
+            depth: reach.depth,
+            kept: reach.kept,
         })
     }))
     .await?;
+    let revision = read.state.revision();
     let mut nested = Vec::new();
     for held in &read.held {
+        let merged_onto = read.merged_onto.get(&held.link.local_node).copied();
         let before = nested.len();
         nested.extend(
             holders
                 .iter()
-                .map(|holder| held.reach(holder))
+                .map(|holder| held.reach(holder, revision, merged_onto))
                 .filter(|reach| reach.place.mount_path().is_some()),
         );
-        if nested.len() == before {
-            nested.push(held.reach(&holders[0]));
+        if !nested[before..].iter().any(|reach| reach.kept) {
+            let kept = holders.iter().find(|holder| holder.kept);
+            let unmounted = kept.or_else(|| holders.first().filter(|_| nested.len() == before));
+            nested.extend(unmounted.map(|holder| held.reach(holder, revision, merged_onto)));
         }
     }
     Ok(Some((read, nested)))
@@ -1399,18 +1479,306 @@ pub(crate) fn reachable_around<'a>(
 
 /// The repositories a walk over nested links reached, the pins it read, and the places it followed
 /// them through.
-struct LinkWalk {
+pub(crate) struct LinkWalk {
     root: RepositoryId,
-    reached: Vec<ReachedRepository>,
+    /// The repositories, in the order the walk first reached them.
+    pub reached: Vec<ReachedRepository>,
     index: HashMap<RepositoryId, usize>,
+    /// The pins read above the depth limit, whose links are followed.
     read: HashMap<(RepositoryId, Hash), Arc<PinRead>>,
-    followed: HashSet<(RepositoryId, Hash, LinkPlace)>,
+    /// The places each pin was followed through.
+    followed: HashMap<(RepositoryId, Hash, LinkPlace), FollowedPlace>,
+}
+
+/// How a walk followed a pin through a place.
+struct FollowedPlace {
+    /// Whether through a kept link.
+    kept: bool,
+    /// The least number of links from the root of the walk to it.
+    depth: usize,
 }
 
 impl LinkWalk {
+    /// A walk from the repository `root`, which has followed no link.
+    pub(crate) fn new(root: RepositoryId) -> Self {
+        Self {
+            root,
+            reached: Vec::new(),
+            index: HashMap::new(),
+            read: HashMap::new(),
+            followed: HashMap::new(),
+        }
+    }
+
+    /// Follows `bases`, each the position of a repository and a committed revision of it, through the
+    /// place of each leading link that pins uncommitted changes to the revision, above the depth
+    /// limit, as if they were undone. A place the walk followed the revision through already is left
+    /// out. The links below don't lead.
+    pub(crate) async fn follow_bases(
+        &mut self,
+        bases: impl IntoIterator<Item = (usize, Hash)>,
+    ) -> Result<(), LinkError> {
+        let mut level = Vec::new();
+        for (position, base) in bases {
+            let linked = &self.reached[position];
+            let undone: Vec<LinkReach> = linked
+                .reaches
+                .iter()
+                .filter(|reach| {
+                    reach.leads
+                        && reach.pin != base
+                        && reach.depth < crate::state::MAX_LINK_DEPTH
+                        && linked.base_of(reach.pin) == Some(base)
+                })
+                .map(|reach| reach.undone_to(base))
+                .collect();
+            for reach in undone {
+                if self.unfollowed(&reach) {
+                    let reaches = &mut self.reached[position].reaches;
+                    level.push((position, reaches.len()));
+                    reaches.push(reach);
+                }
+            }
+        }
+        self.follow(level).await
+    }
+
+    /// Whether the walk has yet to follow the pin of `reach` through its place, or has only through
+    /// a link further in, or one not kept where this one is. Records the place as followed.
+    fn unfollowed(&mut self, reach: &LinkReach) -> bool {
+        let place = (reach.repository, reach.pin, reach.place.clone());
+        let mut unfollowed = false;
+        let followed = self.followed.entry(place).or_insert_with(|| {
+            unfollowed = true;
+            FollowedPlace {
+                kept: reach.kept,
+                depth: reach.depth,
+            }
+        });
+        unfollowed |= (reach.kept && !followed.kept) || reach.depth < followed.depth;
+        followed.kept |= reach.kept;
+        followed.depth = followed.depth.min(reach.depth);
+        unfollowed
+    }
+
+    /// Follows the links below `level`, each the position of a repository and of one of its links,
+    /// level by level, so that a repository is first reached through the outermost link below
+    /// `level` reaching it. The links of each repository are followed through every place it is
+    /// reached at. Each distinct pin is read once, and again where it was read at the depth limit and
+    /// is reached again, so the links of whichever pin an operation settles on are reached. The pins
+    /// of one level are read [`MAX_CONCURRENT_LINK_TASKS`] at a time.
+    ///
+    /// Bounded by `MAX_LINK_DEPTH`, so a link cycle terminates. The root of the walk is never
+    /// listed. A repository that refuses the caller is left out, with the repositories reached only
+    /// through it, and one of those that a later call reaches is followed anew.
+    ///
+    /// Not an `async fn`, which would hold a second copy of its arguments.
+    #[allow(clippy::manual_async_fn)]
+    pub(crate) fn follow(
+        &mut self,
+        mut level: Vec<(usize, usize)>,
+    ) -> impl Future<Output = Result<(), LinkError>> {
+        async move {
+            while !level.is_empty() {
+                let pins = group_by(level, |&(position, reach)| {
+                    (position, self.reached[position].reaches[reach].pin)
+                });
+                let follows = pins
+                    .iter()
+                    .map(|((position, pin), reaches)| {
+                        let linked = &self.reached[*position];
+                        let read = self.read.get(&(linked.repository, *pin)).cloned();
+                        let reaches: Vec<&LinkReach> = reaches
+                            .iter()
+                            .map(|&(_, reach)| &linked.reaches[reach])
+                            .collect();
+                        follow_pin(linked, *pin, read, reaches)
+                    })
+                    .collect();
+                // Boxed once a level, so a walk over no links holds none of the reads.
+                let followed = Box::pin(try_join_links(follows)).await?;
+
+                let mut next = Vec::new();
+                let read = pins
+                    .iter()
+                    .zip(followed)
+                    .filter_map(|(pinned, followed)| Some((pinned, followed?)));
+                for (((position, pin), reaches), (read, nested)) in read {
+                    let context = self.reached[*position].context.clone();
+                    self.record((*position, *pin), reaches[0].1, read);
+                    next.extend(self.add(&context, nested).await);
+                }
+                level = next;
+            }
+
+            let reachable = reachable_around(&self.reached, denied);
+            if reachable.len() < self.reached.len() {
+                self.reached
+                    .retain(|linked| reachable.contains(&linked.repository));
+                self.read
+                    .retain(|(repository, _pin), _read| reachable.contains(repository));
+                self.followed
+                    .retain(|(repository, _pin, _place), _followed| reachable.contains(repository));
+                self.index = self
+                    .reached
+                    .iter()
+                    .enumerate()
+                    .map(|(position, linked)| (linked.repository, position))
+                    .collect();
+            }
+            Ok(())
+        }
+    }
+
+    /// The repositories the walk reached, without the revisions it read.
+    pub(crate) fn into_reached(self) -> Vec<ReachedRepository> {
+        self.reached
+    }
+
+    /// Marks the pins that `root`, a revision of the root of the walk that the remote holds, links at
+    /// any depth: a push uploads what a revision links before the revision.
+    pub(crate) fn mark_pushed(&mut self, root: (RepositoryId, Hash)) {
+        let mut marked = true;
+        while marked {
+            marked = false;
+            for position in 0..self.reached.len() {
+                for index in 0..self.reached[position].reaches.len() {
+                    let reach = &self.reached[position].reaches[index];
+                    let (holder, revision) = reach.holder;
+                    let pushed = !reach.undone
+                        && (reach.holder == root
+                            || self.index.get(&holder).is_some_and(|&holder| {
+                                let mut pins = self.reached[holder].pins.iter();
+                                pins.any(|walked| walked.pin == revision && walked.pushed)
+                            }));
+                    let pin = reach.pin;
+                    let mut pins = self.reached[position].pins.iter_mut();
+                    if pushed
+                        && let Some(walked) =
+                            pins.find(|walked| walked.pin == pin && !walked.pushed)
+                    {
+                        (walked.pushed, marked) = (true, true);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Finds the links that lead beside the kept ones: those held by the revision `start` answers for
+    /// the repository holding them, unless the uncommitted changes to that revision replace them.
+    /// Answers the positions of the repositories where that changes which links lead.
+    pub(crate) fn lead(&mut self, start: impl Fn(RepositoryId) -> Option<Hash>) -> Vec<usize> {
+        let mut changed = Vec::new();
+        for position in 0..self.reached.len() {
+            for index in 0..self.reached[position].reaches.len() {
+                let reach = &self.reached[position].reaches[index];
+                let (holder, revision) = reach.holder;
+                let leads = reach.kept
+                    || (start(holder) == Some(revision)
+                        && self.index.get(&holder).is_some_and(|&holder| {
+                            !self.reached[holder].replaces_link(revision, reach.repository)
+                        }));
+                if leads != reach.leads {
+                    self.reached[position].reaches[index].leads = leads;
+                    if changed.last() != Some(&position) {
+                        changed.push(position);
+                    }
+                }
+            }
+        }
+        changed
+    }
+
+    /// Takes every link of the outermost repositories that no link leads to as kept, and answers
+    /// their positions, none where there is no such repository. A link counts where the walk reaches
+    /// it from the root through links that revisions hold, or from the revision `start` answers, and
+    /// not where it does only through one that [`Self::follow_bases`] made for another start.
+    pub(crate) fn keep_outermost_unled(
+        &mut self,
+        start: impl Fn(RepositoryId) -> Option<Hash>,
+    ) -> Vec<usize> {
+        if self.reached.iter().all(ReachedRepository::is_led) {
+            return Vec::new();
+        }
+        let mut held = HashSet::new();
+        let mut before = None;
+        while before != Some(held.len()) {
+            before = Some(held.len());
+            for reach in self.reached.iter().flat_map(|linked| &linked.reaches) {
+                let (holder, revision) = reach.holder;
+                if !reach.undone
+                    && (reach.depth == 1
+                        || start(holder) == Some(revision)
+                        || held.contains(&reach.holder))
+                {
+                    held.insert((reach.repository, reach.pin));
+                }
+            }
+        }
+        let counts =
+            |reach: &LinkReach| !reach.undone && held.contains(&(reach.repository, reach.pin));
+        let depth_of = |linked: &ReachedRepository| {
+            let counted = linked.reaches.iter().filter(|reach| counts(reach));
+            let depth = counted.map(|reach| reach.depth).min();
+            depth.filter(|_depth| !linked.is_led())
+        };
+        let outermost = self.reached.iter().filter_map(depth_of).min();
+        let mut positions = Vec::new();
+        for (position, linked) in self.reached.iter_mut().enumerate() {
+            let depth = depth_of(linked);
+            if depth.is_some() && depth == outermost {
+                for reach in linked.reaches.iter_mut().filter(|reach| counts(reach)) {
+                    (reach.kept, reach.leads) = (true, true);
+                }
+                positions.push(position);
+            }
+        }
+        positions
+    }
+
+    /// Records `read`, the read of the pin `pin` of the repository at `position` through its link
+    /// `reach`, unless the walk recorded it before with its links.
+    fn record(&mut self, (position, pin): (usize, Hash), reach: usize, read: Arc<PinRead>) {
+        let holder = &mut self.reached[position];
+        let key = (holder.repository, pin);
+        if self.read.contains_key(&key) {
+            return;
+        }
+        let mut linked: Vec<RepositoryId> = read
+            .held
+            .iter()
+            .map(|held| held.link.repository)
+            .filter(|repository| *repository != self.root)
+            .collect();
+        linked.sort_unstable();
+        linked.dedup();
+        if let Some(walked) = holder.pins.iter_mut().find(|walked| walked.pin == pin) {
+            (walked.linked, walked.followed) = (linked, read.followed);
+        } else {
+            let number = read.state.revision_number();
+            let reconciled = holder.reaches[reach]
+                .merged_onto
+                .filter(|&pin| number == 0 && read.state.reconciles_divergent_history(pin));
+            holder.pins.push(WalkedPin {
+                pin,
+                number,
+                metadata: read.state.metadata_hash(),
+                base: reconciled.unwrap_or_else(|| read.state.committed_revision()),
+                reconciles: reconciled.is_some(),
+                linked,
+                followed: read.followed,
+                pushed: false,
+            });
+        }
+        if read.followed {
+            self.read.insert(key, read);
+        }
+    }
+
     /// Records `reaches`, made from the revision of `holder` that holds them, returning the
-    /// position of each place of a pin not followed yet and of the reach naming it.
-    async fn add(
+    /// position of each repository and reach that [`Self::follow`] is to follow
+    /// ([`Self::unfollowed`]).
+    pub(crate) async fn add(
         &mut self,
         holder: &Arc<RepositoryContext>,
         mut reaches: Vec<LinkReach>,
@@ -1442,14 +1810,12 @@ impl LinkWalk {
         let mut unfollowed = Vec::new();
         for reach in reaches {
             let position = self.index[&reach.repository];
-            let linked = &mut self.reached[position];
-            if self
-                .followed
-                .insert((reach.repository, reach.pin, reach.place.clone()))
-            {
-                unfollowed.push((position, linked.reaches.len()));
+            let follow = self.unfollowed(&reach);
+            let reaches = &mut self.reached[position].reaches;
+            if follow {
+                unfollowed.push((position, reaches.len()));
             }
-            linked.reaches.push(reach);
+            reaches.push(reach);
         }
         unfollowed
     }
@@ -1685,24 +2051,7 @@ async fn is_revision_of(
     revision: Hash,
     held: &[Hash],
 ) -> Result<bool, LinkError> {
-    let remote_holds_any = async |revisions: Vec<Hash>| -> Result<bool, LinkError> {
-        if revisions.is_empty() {
-            return Ok(false);
-        }
-        let remote = link
-            .remote()
-            .await
-            .forward_with::<LinkError, _>(|| unreachable(link.id))?;
-        let queried = branch::push::query_revisions_on_remote(
-            link,
-            revisions,
-            remote.environment.max_query_batch(),
-        )
-        .await
-        .forward_any_with::<LinkError, _>(|| unreachable(link.id))?;
-        Ok(!queried.present.is_empty())
-    };
-    if remote_holds_any(vec![revision]).await? || held.contains(&revision) {
+    if remote_holds_any(link, vec![revision]).await? || held.contains(&revision) {
         return Ok(true);
     }
 
@@ -1731,7 +2080,30 @@ async fn is_revision_of(
         }
         ancestors.push(next);
     }
-    remote_holds_any(ancestors).await
+    remote_holds_any(link, ancestors).await
+}
+
+/// Whether the remote holds any of `revisions` in the repository of `link`. None are asked about
+/// where there are none.
+pub(crate) async fn remote_holds_any(
+    link: &Arc<RepositoryContext>,
+    revisions: Vec<Hash>,
+) -> Result<bool, LinkError> {
+    if revisions.is_empty() {
+        return Ok(false);
+    }
+    let remote = link
+        .remote()
+        .await
+        .forward_with::<LinkError, _>(|| unreachable(link.id))?;
+    let queried = branch::push::query_revisions_on_remote(
+        link,
+        revisions,
+        remote.environment.max_query_batch(),
+    )
+    .await
+    .forward_any_with::<LinkError, _>(|| unreachable(link.id))?;
+    Ok(!queried.present.is_empty())
 }
 
 /// The subtree a link exposes once a change to it lands.

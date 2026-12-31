@@ -369,8 +369,8 @@ async fn branch_list_lists_registered_instances_once() {
 /// it walks, from the latest down to the number, which on a line of three revisions is exactly the
 /// latest's number less the number plus one, then the found revision's metadata. The remote,
 /// whose latest is the first revision, resolves number 1 alone: it reads that revision's metadata
-/// from the local store too, and queries the store for the states of the revision list page it
-/// stores, which the store holds.
+/// from the local store too, and puts the states of the revision list page in the store, which
+/// writes nothing where the store holds them.
 #[tokio::test]
 async fn revision_resolve_number_walks_one_state_per_step() {
     let f = fixture().await;
@@ -411,7 +411,7 @@ async fn revision_resolve_number_walks_one_state_per_step() {
                     ..Default::default()
                 },
                 gets: walked + 1 + usize::from(at_remote),
-                queries: usize::from(at_remote),
+                puts: usize::from(at_remote),
                 ..Default::default()
             },
             "number {number}"

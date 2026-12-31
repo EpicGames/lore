@@ -7706,6 +7706,7 @@ fn reached_at(
                     repository: repository.id,
                     pin,
                     branch: in_memory::branch_id(),
+                    names_branch: false,
                     source: lore_revision::link::LinkSource {
                         revision: pin,
                         node: lore_revision::node::ROOT_NODE,
@@ -7713,8 +7714,12 @@ fn reached_at(
                     place: lore_revision::link::LinkPlace::Mounted(
                         format!("mount{position}").parse().expect("a path"),
                     ),
+                    holder: (RepositoryId::default(), Hash::default()),
                     depth: 1,
+                    merged_onto: None,
+                    kept: leads,
                     leads,
+                    undone: false,
                 },
             )
             .collect(),
@@ -7723,7 +7728,12 @@ fn reached_at(
             .map(|&(pin, number, _leads)| lore_revision::link::WalkedPin {
                 pin,
                 number,
+                metadata: Hash::default(),
+                base: pin,
+                reconciles: false,
                 linked: Vec::new(),
+                followed: true,
+                pushed: false,
             })
             .collect(),
     }
@@ -7744,13 +7754,29 @@ async fn a_cascade_starts_at_the_newest_pin_on_one_line() {
         let line = commit_line(&repository, "line", base.0, 2).await;
         let other = commit_line(&repository, "other", base.0, 1).await[0];
         let start = |pins: &[(Hash, u64, bool)]| {
-            lore_revision::branch::cascade_start(reached_at(&repository, pins))
+            lore_revision::branch::test_util::cascade_start(reached_at(&repository, pins))
         };
 
         let newer = start(&[(base.0, base.1, true), (line[1].0, line[1].1, true)])
             .await
             .expect("pins on one line");
         assert_eq!(newer.start().pin, line[1].0);
+
+        let pins = [base, line[1], line[0]];
+        for [first, second, third] in [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ] {
+            let ordered = [pins[first], pins[second], pins[third]];
+            let newest = start(&ordered.map(|(pin, number)| (pin, number, true)))
+                .await
+                .expect("three pins on one line");
+            assert_eq!(newest.start().pin, line[1].0, "{first} {second} {third}");
+        }
 
         let refused = start(&[(line[1].0, line[1].1, true), (other.0, other.1, true)])
             .await
@@ -7776,6 +7802,75 @@ async fn a_cascade_starts_at_the_newest_pin_on_one_line() {
             .expect("a spent budget proves neither");
         assert_eq!(exhausted.start().pin, tip.0);
     }))
+    .await;
+}
+
+/// A pin holding uncommitted changes starts the branch at the committed revision it builds on,
+/// which is also what the pins of the other links are compared with.
+#[tokio::test]
+async fn a_cascade_starts_an_uncommitted_pin_at_the_revision_it_builds_on() {
+    in_memory::run(async |repository| {
+        let base = commit_line(&repository, "base", Hash::default(), 1).await[0];
+        let line = commit_line(&repository, "line", base.0, 1).await[0];
+        let other = commit_line(&repository, "other", base.0, 1).await[0];
+        let uncommitted = Hash::from_u64(7);
+        // The first link holds changes to `built_on`, and each other link pins one of `pins`.
+        let start = async |built_on: (Hash, u64), pins: &[((Hash, u64), bool)]| {
+            let mut links = vec![(uncommitted, 0, true)];
+            links.extend(
+                pins.iter()
+                    .map(|&((pin, number), leads)| (pin, number, leads)),
+            );
+            let mut reached = reached_at(&repository, &links);
+            reached.pins[0].base = built_on.0;
+            lore_revision::branch::test_util::cascade_start(reached)
+                .await
+                .map(|linked| (linked.start().pin, linked.revision))
+        };
+
+        let alone = start(line, &[(line, false)]).await;
+        assert_eq!(alone.expect("one link"), (uncommitted, line.0));
+        let shared = start(line, &[(line, true)]).await;
+        assert_eq!(shared.expect("one revision"), (uncommitted, line.0));
+        let older = start(base, &[(line, true)]).await;
+        assert_eq!(older.expect("one line"), (line.0, line.0));
+        let unpinned = start(line, &[(base, true)]).await;
+        assert_eq!(
+            unpinned.expect("a revision no link pins"),
+            (uncommitted, line.0)
+        );
+        let diverged = start(line, &[(other, true)])
+            .await
+            .expect_err("changes on diverged lines");
+        assert!(diverged.is_invalid_arguments(), "{diverged}");
+    })
+    .await;
+}
+
+/// Links with uncommitted changes to one older revision, which no link pins, are compared with the
+/// start once: another such link reads nothing more from the store.
+#[tokio::test]
+async fn a_cascade_reads_a_revision_several_links_build_on_once() {
+    with_execution(async {
+        let (stores, counting) = crate::paged_remote::counted_client_stores().await;
+        let line = write_line(&stores.writer, Hash::default(), 1, 3).await;
+        let reads = async |edited_links: u64| {
+            let mut links = vec![(line[2], 3, true)];
+            links.extend((0..edited_links).map(|link| (Hash::from_u64(7 + link), 0, true)));
+            let mut reached = reached_at(&stores.writer, &links);
+            for walked in &mut reached.pins[1..] {
+                walked.base = line[0];
+            }
+            counting.take_reads();
+            let linked = lore_revision::branch::test_util::cascade_start(reached)
+                .await
+                .expect("one line");
+            assert_eq!(linked.revision, line[2]);
+            counting.take_reads()
+        };
+
+        assert_eq!(reads(3).await, reads(1).await);
+    })
     .await;
 }
 

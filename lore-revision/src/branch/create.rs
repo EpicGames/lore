@@ -79,18 +79,24 @@ pub enum CreateError {
 
 /// Creates the branch `branch` off the instance's current branch and makes it current. Where
 /// [`branch::create_at`] fails with [`BranchAlreadyExists`], so does the create, unless `force`
-/// replaces the branch. Its refusals and [`InvalidArguments`] are forwarded, and its other failures
-/// are reported as `Internal`; the create a forced replace retries forwards every failure but the one
-/// below, and so does the lookup of the branch to replace, but for one that finds none, which fails
-/// with [`BranchAlreadyExists`]. A restored branch is switched to, at the revision it left off at.
+/// replaces the branch. The refusals and [`InvalidArguments`] of `create_at` are forwarded, and its
+/// other failures are reported as `Internal`. A restored branch is switched to, at the revision it
+/// left off at.
 ///
-/// A forced replace archives the branch that has the name, in the local store and, where it can, on
-/// the remote ([`branch::archive_reporting`]), then creates the new one. Where an archive failed
-/// and that create still finds the name taken, the replace fails with the archive's error and its
-/// code, the local archive's where both failed: [`DeleteProtected`], [`DeleteDefault`] or
-/// [`DeleteCurrent`] for a branch no archive takes, or the failure of the local store or the
-/// remote. Where the remote's archive failed and the create finds the name free, as where the
-/// remote can't be reached, it goes through, and the remote may keep the branch.
+/// A forced replace first checks the pins of the links ([`branch::check_linked_branches`]), so a
+/// create they refuse leaves the branch as it is. It doesn't check the layers, whose branches are
+/// created last, as in any create, so one that fails there has replaced the branch. The check is
+/// boxed, as few creates replace a branch. It forwards every failure, and so does the lookup of the
+/// branch to replace, but for one that finds none, which fails with [`BranchAlreadyExists`].
+///
+/// The replace then archives the branch that has the name, in the local store and, where it can, on
+/// the remote ([`branch::archive_reporting`]), and creates the new one. The failures of that create
+/// are forwarded but for one. Where an archive failed and that create still finds the name taken,
+/// the replace fails with the archive's error and its code, the local archive's where both failed:
+/// [`DeleteProtected`], [`DeleteDefault`] or [`DeleteCurrent`] for a branch no archive takes, or
+/// the failure of the local store or the remote. Where the remote's archive failed and the create
+/// finds the name free, as where the remote can't be reached, it goes through, and the remote may
+/// keep the branch.
 ///
 /// Where `scope` names a scope, by ID or by name, the remote looks it up
 /// ([`scope::remote::resolve`]) before anything is written, and the branch's local metadata records
@@ -168,6 +174,20 @@ pub async fn create(
     {
         Ok(created) => Some(created),
         Err(err) if err.is_branch_already_exists() => {
+            if force {
+                // The create fails on the name before it reaches the links, so a refusal there
+                // would come after the branch it replaces is archived.
+                Box::pin(branch::check_linked_branches(
+                    &repository,
+                    token,
+                    branch_id,
+                    branch.as_str(),
+                    category.as_str(),
+                    current_revision,
+                ))
+                .await
+                .forward::<CreateError>("checking the linked repositories for force-recreate")?;
+            }
             // A forced dry run reports the branch as recreated at the current revision, which
             // heads its stack: the delete below reaches the remote, which no dry run may change.
             if force && dry_run {

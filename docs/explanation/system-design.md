@@ -2489,12 +2489,13 @@ the parent, not whether the pin moves on its own. Two modes:
 
 - *Auto-follow enabled* (the default). When a new branch is created in the parent, Lore
   creates a corresponding branch in each auto-follow-enabled linked repository, starting
-  at the link's currently-pinned revision. The link records which branch in the linked
-  repo it belongs to; subsequent operations on the parent's branch (merging, updating
-  pins) flow through to the same-named branch in the linked repository. This is what
-  gives multi-repo workflows their branch-and-merge symmetry: a parent branch named
-  `feature-x` automatically gets a `feature-x` in each linked repository, with the same
-  metadata.
+  at the link's currently-pinned revision. A change below the link that isn't committed
+  yet stays uncommitted, and the branch starts at the revision the change was made on.
+  The link records which branch in the linked repo it belongs to; subsequent operations
+  on the parent's branch (merging, updating pins) flow through to the same-named branch
+  in the linked repository. This is what gives multi-repo workflows their
+  branch-and-merge symmetry: a parent branch named `feature-x` automatically gets a
+  `feature-x` in each linked repository, with the same metadata.
 - *Auto-follow disabled.* The link does not grow new branches when the parent does, and is not
   eligible for cross-link merge operations. This is the right choice for vendored third-party
   content - the parent's branch operations should not pollute the linked repository's branch space.
@@ -2508,11 +2509,21 @@ A parent may link one repository at several paths, each mount exposing another f
 it. The mounts share one pin, branch and flags, and move together.
 
 A branch create also reaches nested links, up to a link depth limit, so the repositories they link
-get the branch too. Each such repository gets one branch, starting at the newest of the pins that
-reach it; where those pins have diverged, branch creation is refused. A link that named another
-branch moves onto the new one, with a revision on the new branch that repins it. A branch creation
-that fails in one linked repository deletes the branches it already created. A linked repository
-that refuses the caller doesn't get the branch; the first commit through that link creates it there.
+get the branch too. Each such repository gets one branch. It starts at the newest of the pins at
+which the next commit, or the revision another of the new branches starts at, links the repository.
+So a link that an uncommitted change or a pending merge removed counts, and follows the new branch
+once the change is undone or the merge aborted. One that the change repins counts at its new pin
+alone. A repository that only such replaced pins link gets the branch too, at the newest of them.
+Branch creation is refused where those pins have diverged, and where the remote lacks the revision
+the branch would start at or, as far as the local store knows, one below it, as after a merge, a
+commit made offline, or a branch create that repinned a nested link, until that revision is pushed.
+In the revision a branch starts at, a link that named another branch moves onto the new one, with a
+revision on the new branch that repins it, and so does a link to a revision such a one replaces. An
+older pin of that repository keeps its links as they are, so the branch can't hold both that
+revision and the commit of a change made on the older pin: branch creation is refused over such an
+uncommitted change. A branch creation that fails in one linked repository deletes the branches it
+already created. A linked repository that refuses the caller doesn't get the branch; the first
+commit through that link creates it there.
 
 Merging the parent carries its link changes. A link's row - its pin, the branch it follows, its
 flags and the folder it mounts - merges three ways against the common ancestor. A row one branch

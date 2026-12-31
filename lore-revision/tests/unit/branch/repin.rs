@@ -2,15 +2,21 @@
 // SPDX-License-Identifier: MIT
 //! A staged state rebased onto the revision a branch create stores to repin links takes the hashes
 //! that revision gives the directories above the moved links, so its next commit holds every
-//! directory at the hash its children derive.
+//! directory at the hash its children derive. A linked repository's staged states are rebased the
+//! same way.
 
 use std::sync::Arc;
 
 use lore_base::types::Address;
+use lore_base::types::BranchId;
+use lore_base::types::Hash;
 use lore_revision::branch::BranchLatestStatus;
+use lore_revision::lore::RepositoryId;
 use lore_revision::node::Node;
 use lore_revision::node::NodeFlags;
 use lore_revision::node::NodeID;
+use lore_revision::node::ROOT_NODE;
+use lore_revision::repository::RepositoryContext;
 use lore_revision::state::Content;
 use lore_revision::state::Mark;
 use lore_revision::state::Rewrite;
@@ -28,6 +34,7 @@ use crate::dirty_move_fixture::tree_paths;
 use crate::dirty_move_fixture::with_instance;
 use crate::dirty_move_fixture::written;
 use crate::helper::TestRepository;
+use crate::helper::in_memory;
 use crate::helper::test_commit;
 
 /// What the working tree stages before the repin.
@@ -111,11 +118,11 @@ async fn commit_after_repin(instance: &TestRepository, staged: Staged) -> Arc<St
         .expect("the mark");
     let staged_file = node_id_at(instance, &state_staged, staged_path).await;
     repoint(instance, &state_staged, staged_file, &content).await;
-    let (head, staged_revision) = lore_revision::branch::test_util::store_repinned_states(
+    let (head, restaged) = lore_revision::branch::test_util::store_repinned_states(
         &instance.repository,
         &instance.write_token,
         branch,
-        (&current, Some(&state_staged)),
+        (&current, &[state_staged]),
         base.revision(),
     )
     .await
@@ -123,7 +130,7 @@ async fn commit_after_repin(instance: &TestRepository, staged: Staged) -> Arc<St
 
     lore_revision::instance::store_staged_anchor(
         &instance.repository,
-        staged_revision.expect("the rebased staged state"),
+        restaged[0].expect("the rebased staged state"),
     )
     .await
     .expect("the staged anchor");
@@ -157,4 +164,93 @@ async fn the_commit_of_a_rebased_stage_holds_every_directory_at_its_derived_hash
         })
         .await;
     }
+}
+
+/// A state of `holder` built on `base` by adding a file `name`, with `parents`.
+async fn staged_on(
+    holder: &Arc<RepositoryContext>,
+    base: Hash,
+    name: &str,
+    parents: [Hash; 2],
+) -> Arc<State> {
+    let state = in_memory::revision_state(holder, base).await;
+    let file = in_memory::file(name);
+    in_memory::add(&state, holder.clone(), ROOT_NODE, file, name).await;
+    state.set_revision_number(0);
+    state.set_parent_self(parents[0]);
+    state.set_parent_other(parents[1]);
+    let staged = state
+        .serialize(holder.clone(), &in_memory::token())
+        .await
+        .expect("storing the staged state");
+    State::deserialize_staged(holder.clone(), staged, base)
+        .await
+        .expect("the staged state")
+}
+
+/// The node `state` holds at `deps`.
+async fn deps_of(holder: &Arc<RepositoryContext>, state: &State) -> Node {
+    let deps = state
+        .find_node_link(holder.clone(), "deps")
+        .await
+        .expect("deps resolves");
+    state
+        .node(holder.clone(), deps.node)
+        .await
+        .expect("deps reads")
+}
+
+/// The repin of a revision's links rebases every state staged on it, a merge of another revision
+/// and a merge of diverged history, which holds it as the second parent, among them: each takes the
+/// repin revision as its first parent and keeps the revision it merges as its second, holds the
+/// link on the new branch at the pin it moved to, and holds the directory above the link at the
+/// hash the repin revision gives it, staging nothing there.
+#[tokio::test]
+async fn every_state_staged_on_a_repinned_revision_is_rebased_onto_it() {
+    in_memory::run(async |holder| {
+        let nested = RepositoryId::from([2; 16]);
+        let (pin, moved) = (Hash::from_u64(7), Hash::from_u64(8));
+        let link = [("deps/nested", in_memory::Linked::Link(nested, pin))];
+        let base = in_memory::linked_revision_storing(&holder, holder.id, &link).await;
+        let (none, merged) = (Hash::default(), Hash::from_u64(9));
+        let staged = [
+            staged_on(&holder, base, "first.txt", [base, none]).await,
+            staged_on(&holder, base, "second.txt", [base, none]).await,
+            staged_on(&holder, base, "merge.txt", [base, merged]).await,
+            staged_on(&holder, base, "reconciling.txt", [merged, base]).await,
+        ];
+
+        let (head, restaged) = lore_revision::branch::test_util::repin_links_to(
+            &holder,
+            &in_memory::token(),
+            BranchId::from([4; 16]),
+            (&in_memory::revision_state(&holder, base).await, &staged),
+            nested,
+            (pin, moved),
+        )
+        .await
+        .expect("the links are repinned");
+
+        assert_ne!(head, base);
+        let repinned = in_memory::revision_state(&holder, head).await;
+        assert_eq!(repinned.parent_self(), base);
+        let rehashed = deps_of(&holder, &repinned).await.address.hash;
+        assert_eq!(restaged.len(), staged.len());
+        for (restaged, other) in restaged.into_iter().zip([none, none, merged, merged]) {
+            let restaged = restaged.expect("each staged state is rebased");
+            let restaged = in_memory::revision_state(&holder, restaged).await;
+            assert_eq!(restaged.parents(), [head, other]);
+            let rows = restaged
+                .link_list(holder.clone())
+                .await
+                .expect("the links are listed");
+            assert_eq!(rows.len(), 1);
+            assert!(rows[0].is_tracking());
+            assert_eq!(rows[0].signature, moved);
+            let deps = deps_of(&holder, &restaged).await;
+            assert!(!deps.is_staged());
+            assert_eq!(deps.address.hash, rehashed);
+        }
+    })
+    .await;
 }

@@ -1029,6 +1029,7 @@ mod place {
     use lore_storage::test_util::StoreCall;
 
     use super::*;
+    use crate::branch::store_repository_metadata;
     use crate::branch::with_execution;
     use crate::branch::write_branch_revision;
     use crate::paged_remote::Anchor;
@@ -1142,51 +1143,6 @@ mod place {
             .expect("writing the revision")
     }
 
-    /// Store the repository's metadata, naming `branch()` its default branch, and `branch()`'s
-    /// own, which planning a target reads.
-    async fn store_repository_metadata(repository: &Arc<RepositoryContext>) {
-        let mut metadata = Metadata::new();
-        for (key, value) in [
-            (lore_revision::repository::NAME, "pushed"),
-            (lore_revision::repository::DESCRIPTION, ""),
-            (lore_revision::repository::DEFAULT_BRANCH_NAME, "main"),
-            (lore_revision::repository::CREATOR, ""),
-        ] {
-            metadata
-                .set_string(key, value)
-                .expect("describing the repository");
-        }
-        metadata
-            .set_context(lore_revision::repository::DEFAULT_BRANCH, branch())
-            .expect("naming the default branch");
-        metadata
-            .set_u64(lore_revision::repository::CREATED, 0)
-            .expect("dating the repository");
-        let metadata = metadata
-            .serialize(repository.clone())
-            .await
-            .expect("writing the repository metadata");
-        lore_revision::repository::metadata_store_hash(repository.clone(), metadata)
-            .await
-            .expect("storing the repository metadata");
-
-        let mut branch_metadata = Metadata::new();
-        branch_metadata
-            .set_string("name", "main")
-            .expect("naming the branch");
-        let branch_metadata = branch_metadata
-            .serialize(repository.clone())
-            .await
-            .expect("writing the branch metadata");
-        lore_revision::branch::mutable_store_metadata(
-            repository.clone(),
-            branch(),
-            branch_metadata,
-        )
-        .await
-        .expect("storing the branch metadata");
-    }
-
     /// The revisions `target`'s plan pushes, each with whether it is offered.
     fn pushed(target: &PushTarget) -> Vec<(Hash, bool)> {
         target
@@ -1259,7 +1215,7 @@ mod place {
         Box::pin(with_execution(async {
             let stores = client_stores().await;
             let writer = &stores.writer;
-            store_repository_metadata(writer).await;
+            store_repository_metadata(writer, branch()).await;
             let base = write_on_branch(writer, Hash::default(), Hash::default(), 1, "base").await;
             let latest = write_on_branch(writer, base, Hash::default(), 2, "latest").await;
             let remote_line = write_on_branch(writer, base, Hash::default(), 2, "remote").await;
@@ -1287,7 +1243,7 @@ mod place {
         Box::pin(with_execution(async {
             let stores = client_stores().await;
             let writer = &stores.writer;
-            store_repository_metadata(writer).await;
+            store_repository_metadata(writer, branch()).await;
             let base = write_on_branch(writer, Hash::default(), Hash::default(), 1, "base").await;
             let top = write_on_branch(writer, base, Hash::default(), 2, "top").await;
             let client = client_on(
@@ -1322,7 +1278,7 @@ mod place {
         Box::pin(with_execution(async {
             let stores = client_stores().await;
             let writer = &stores.writer;
-            store_repository_metadata(writer).await;
+            store_repository_metadata(writer, branch()).await;
             let base = write_on_branch(writer, Hash::default(), Hash::default(), 1, "base").await;
             let linked_repository = lore_base::types::RepositoryId::from([0x5A; 16]);
             let linked_revision = Hash::from([0x5B; 32]);
@@ -1454,7 +1410,7 @@ mod place {
     /// revision links `held()`.
     async fn linking_target(stores: &ClientStores, pinned: Hash) -> PushTarget {
         let writer = &stores.writer;
-        store_repository_metadata(writer).await;
+        store_repository_metadata(writer, branch()).await;
         let base = write_on_branch(writer, Hash::default(), Hash::default(), 1, "base").await;
         let remote_latest = write_linking(writer, base, 2, linked(), held()).await;
         let latest = write_linking(writer, remote_latest, 3, linked(), pinned).await;
@@ -1497,7 +1453,7 @@ mod place {
         Box::pin(with_execution(async {
             let stores = client_stores().await;
             let writer = &stores.writer;
-            store_repository_metadata(writer).await;
+            store_repository_metadata(writer, branch()).await;
             let base = write_on_branch(writer, Hash::default(), Hash::default(), 1, "base").await;
             let latest =
                 write_linking_on(writer, base, 2, (linked(), BranchId::default()), changed()).await;
@@ -1558,7 +1514,7 @@ mod place {
         Box::pin(with_execution(async {
             let stores = client_stores().await;
             let writer = &stores.writer;
-            store_repository_metadata(writer).await;
+            store_repository_metadata(writer, branch()).await;
             let base = write_on_branch(writer, Hash::default(), Hash::default(), 1, "base").await;
             let left = write_linking(writer, base, 2, linked(), held()).await;
             let remote_latest = write_linking(writer, left, 3, linked(), changed()).await;
@@ -1585,7 +1541,7 @@ mod place {
         Box::pin(with_execution(async {
             let stores = client_stores().await;
             let writer = &stores.writer;
-            store_repository_metadata(writer).await;
+            store_repository_metadata(writer, branch()).await;
             let root = write_on_branch(writer, Hash::default(), Hash::default(), 1, "root").await;
             let base = write_linking(writer, root, 2, linked(), held()).await;
             let child = BranchId::from([8; 16]);
@@ -1733,7 +1689,7 @@ mod place {
         Box::pin(with_execution(async {
             let stores = client_stores().await;
             let writer = &stores.writer;
-            store_repository_metadata(writer).await;
+            store_repository_metadata(writer, branch()).await;
             let base = write_on_branch(writer, Hash::default(), Hash::default(), 1, "base").await;
             let latest = write_linking(writer, base, 2, linked(), held()).await;
             lore_revision::branch::store_latest(
@@ -1813,7 +1769,7 @@ mod place {
     async fn walk_from_a_child(remote: PagedRemote) -> Result<UnpushedHistory, PushError> {
         let stores = client_stores().await;
         let writer = &stores.writer;
-        store_repository_metadata(writer).await;
+        store_repository_metadata(writer, branch()).await;
         let root = write_on_branch(writer, Hash::default(), Hash::default(), 1, "root").await;
         let base = write_on_branch(writer, root, Hash::default(), 2, "base").await;
         let child = BranchId::from([8; 16]);
@@ -1886,7 +1842,7 @@ mod place {
         Box::pin(with_execution(async {
             let stores = client_stores().await;
             let writer = &stores.writer;
-            store_repository_metadata(writer).await;
+            store_repository_metadata(writer, branch()).await;
             let latest = write_on_branch(writer, Hash::default(), Hash::default(), 1, "base").await;
             let planned = |refusal| {
                 let client = client_on(
@@ -1919,7 +1875,7 @@ mod place {
         Box::pin(with_execution(async {
             let stores = client_stores().await;
             let writer = &stores.writer;
-            store_repository_metadata(writer).await;
+            store_repository_metadata(writer, branch()).await;
             let base = write_on_branch(writer, Hash::default(), Hash::default(), 1, "base").await;
             let local = write_on_branch(writer, base, Hash::default(), 2, "local").await;
             let remote = write_on_branch(writer, base, Hash::default(), 2, "remote").await;

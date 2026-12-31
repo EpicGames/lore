@@ -488,8 +488,16 @@ pub enum BranchCommands {
 
     /// Create a new branch
     ///
+    /// The command also creates the branch in each linked repository, except those linked with
+    /// --disable-branching and those that refuse you. Where it can't start there, as the links pin
+    /// revisions that diverged, the remote lacks the one it would start at or, as far as the local
+    /// store knows, one below it, or the branch couldn't hold an uncommitted change below a link,
+    /// the command fails and creates no branch. The branch is created in the layers last: where
+    /// that fails, the repository already has the branch, and with --force the old one is replaced.
+    ///
     /// With --force, a branch the command finds under the name is archived, locally and, where it
-    /// can be, on the remote, and the new branch takes the name. Where the archive fails and the
+    /// can be, on the remote, and the new branch takes the name. The repository's links are checked
+    /// before anything is archived, but not those of its layers. Where the archive fails and the
     /// name is still taken, the command creates no branch and fails with the reason, such as that
     /// the branch is protected, that it is the default or the current branch, or that the remote
     /// refused. Where the remote's archive fails and the name is free, as where the remote can't be

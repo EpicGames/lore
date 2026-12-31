@@ -2156,6 +2156,39 @@ async fn plan_target(
     Ok(plan)
 }
 
+/// A revision that the peer lacks of those a push of `branch` at `latest` would offer it, the lines
+/// merged into them included ([`plan_target`]), or `None` where it holds them all. The peer is asked
+/// only about those the local store doesn't record as held.
+pub(crate) async fn revision_peer_lacks(
+    repository: &Arc<RepositoryContext>,
+    branch: BranchId,
+    latest: Hash,
+) -> Result<Option<Hash>, PushError> {
+    let TargetPlan {
+        remote, revisions, ..
+    } = plan_target(repository, branch, latest, false).await?;
+    let mut unrecorded = Vec::new();
+    for pushed in revisions {
+        let address = Address::zero_context_hash(pushed.revision);
+        if !immutable::is_recorded_durable(repository, address).await {
+            unrecorded.push(pushed.revision);
+        }
+    }
+    if unrecorded.is_empty() {
+        return Ok(None);
+    }
+    let held = query_revisions_on_remote(
+        repository,
+        unrecorded.iter().copied(),
+        remote.environment.max_query_batch(),
+    )
+    .await?
+    .present;
+    Ok(unrecorded
+        .into_iter()
+        .find(|&revision| !held.contains(&Address::zero_context_hash(revision))))
+}
+
 /// Add to `plan`'s held links the links of each revision of `plan.peer_latest` from position `from`
 /// on and of `fork`, revisions of `repository` the peer holds, where the plan doesn't push it. A
 /// revision that can't be read holds none, so its links are pushed or checked.
@@ -3240,7 +3273,7 @@ async fn duplicate_association(
 /// for it in this call — a duplicated association, and a query that answered `ExistFullMatch`.
 /// Only metadata is read: the payload is already local and does not need loading to set a flag on
 /// its entry.
-async fn mark_stored_durable(repository: &Arc<RepositoryContext>, address: Address) {
+pub(crate) async fn mark_stored_durable(repository: &Arc<RepositoryContext>, address: Address) {
     if let Ok(data) = repository
         .immutable_store()
         .get_metadata(repository.id, address)

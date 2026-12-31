@@ -24,6 +24,7 @@ use lore_revision::node::ROOT_NODE;
 use lore_revision::repository::RepositoryContext;
 use lore_revision::revision::diff3_collect;
 use lore_revision::state::Clear;
+use lore_revision::state::LinkMergeEntry;
 use lore_revision::state::LinkPin;
 use lore_revision::state::LinkReference;
 use lore_revision::state::MAX_LINK_COUNT;
@@ -1247,13 +1248,21 @@ fn the_same_links_in_another_order_touch_nothing() {
     assert_eq!(touched_link_repositories(&from, &to).count(), 0);
 }
 
-/// A revision of `holder` linking each of `links`, as (mount, repository, pin), at its root.
-async fn revision_linking(
-    root: &Arc<RepositoryContext>,
-    holder: RepositoryId,
-    links: &[(&str, RepositoryId, Hash)],
-) -> Hash {
-    let context = root.to_link_context(holder).await;
+/// A link of a test's revision: its mount, at the root, and the repository and revision it pins.
+type Row<'a> = (&'a str, RepositoryId, Hash);
+
+/// A state of the repository of `context` holding each of `links`, on its parent's branch.
+async fn pinning_state(context: &Arc<RepositoryContext>, links: &[Row<'_>]) -> Arc<State> {
+    state_pinning_on(context, links, BranchId::default()).await
+}
+
+/// A state of the repository of `context` holding each of `links`, which name `branch`, or are on
+/// their parent's where it's zero.
+async fn state_pinning_on(
+    context: &Arc<RepositoryContext>,
+    links: &[Row<'_>],
+    branch: BranchId,
+) -> Arc<State> {
     let state = State::new();
     for &(name, repository, pin) in links {
         let node = add(
@@ -1268,7 +1277,7 @@ async fn revision_linking(
             .link_add(
                 context.clone(),
                 repository,
-                BranchId::default(),
+                branch,
                 pin,
                 node,
                 LinkFlags::NoFlags,
@@ -1276,7 +1285,180 @@ async fn revision_linking(
             .await
             .expect("registering the link");
     }
+    state
+}
+
+/// A revision of `holder` linking each of `links`.
+async fn revision_linking(
+    root: &Arc<RepositoryContext>,
+    holder: RepositoryId,
+    links: &[Row<'_>],
+) -> Hash {
+    let context = root.to_link_context(holder).await;
+    let state = pinning_state(&context, links).await;
     in_memory::commit(&context, &state, Hash::default(), branch_id()).await
+}
+
+/// A revision of `holder` on `parent` linking each of `links`, which the store records as held by
+/// the remote, on a branch that isn't ahead of it.
+async fn held_revision(
+    root: &Arc<RepositoryContext>,
+    holder: RepositoryId,
+    parent: Hash,
+    links: &[Row<'_>],
+) -> Hash {
+    held_revision_on(root, holder, parent, links, BranchId::default()).await
+}
+
+/// [`held_revision`], whose links name `branch`, or are on their parent's where it's zero.
+async fn held_revision_on(
+    root: &Arc<RepositoryContext>,
+    holder: RepositoryId,
+    parent: Hash,
+    links: &[Row<'_>],
+    branch: BranchId,
+) -> Hash {
+    let context = root.to_link_context(holder).await;
+    let state = state_pinning_on(&context, links, branch).await;
+    let revision = in_memory::commit(&context, &state, parent, branch_id()).await;
+    record_pushed(&context, revision).await;
+    revision
+}
+
+/// Records in the store of `context` that the remote holds `revision`, the latest of the branch it
+/// was committed on, and that the branch isn't ahead of the remote.
+async fn record_pushed(context: &Arc<RepositoryContext>, revision: Hash) {
+    branch::push::mark_present_durable(context, vec![Address::zero_context_hash(revision)]).await;
+    let state = in_memory::revision_state(context, revision).await;
+    let committed_on = state.branch(context.clone()).await;
+    branch::clear_divergent_status(context.clone(), committed_on, revision)
+        .await
+        .expect("recording the branch as pushed");
+}
+
+/// Uncommitted changes to the revision `base` of `holder` that leave it linking each of `links`.
+async fn changed_revision(
+    root: &Arc<RepositoryContext>,
+    holder: RepositoryId,
+    base: Hash,
+    links: &[Row<'_>],
+) -> Hash {
+    changed_revision_on(root, holder, base, links, BranchId::default()).await
+}
+
+/// [`changed_revision`], whose links name `branch`, or are on their parent's where it's zero.
+async fn changed_revision_on(
+    root: &Arc<RepositoryContext>,
+    holder: RepositoryId,
+    base: Hash,
+    links: &[Row<'_>],
+    branch: BranchId,
+) -> Hash {
+    let context = root.to_link_context(holder).await;
+    let state = state_pinning_on(&context, links, branch).await;
+    state.set_parent_self(base);
+    state
+        .serialize(context, &in_memory::token())
+        .await
+        .expect("storing the changes")
+}
+
+/// Where a branch create over `committed`, the links of the instance's revision, and `staged`,
+/// those of the state staged on it, starts its branch in each repository, with the links it
+/// reports. A link of `merging` held that pin before a merge pending in it.
+async fn branch_starts(
+    root: &Arc<RepositoryContext>,
+    committed: &[Row<'_>],
+    staged: &[Row<'_>],
+    merging: &[Row<'_>],
+) -> Result<Vec<(RepositoryId, Hash, String)>, branch::BranchError> {
+    let committed = pinning_state(root, committed).await;
+    let staged = pinning_state(root, staged).await;
+    let mut entries = Vec::new();
+    for row in staged
+        .link_list(root.clone())
+        .await
+        .expect("listing the links")
+    {
+        let before = merging
+            .iter()
+            .find(|(_, repository, _)| *repository == row.repository);
+        entries.extend(before.map(|&(_, _, signature)| {
+            LinkMergeEntry::rollback(LinkReference { signature, ..row })
+        }));
+    }
+    if !entries.is_empty() {
+        staged
+            .serialize_link_merge_state(root.clone(), &entries)
+            .await
+            .expect("recording the merges");
+    }
+    branch_starts_over(root, &committed, &staged, RootBranch::Pushed).await
+}
+
+/// The branch a branch create of these tests is made on.
+const ROOT_BRANCH: [u8; 16] = [200; 16];
+
+/// What the local store holds of the branch the instance is on.
+#[derive(Clone, Copy, Debug)]
+enum RootBranch {
+    /// It's at the instance's revision, and not ahead of the remote.
+    Pushed,
+    /// It's at the instance's revision, and ahead of the remote.
+    Ahead,
+    /// It's at another revision, and not ahead of the remote.
+    Moved,
+}
+
+/// [`branch_starts`] over the states `committed` and `staged`, neither of them stored yet, on a
+/// branch as `on` says.
+async fn branch_starts_over(
+    root: &Arc<RepositoryContext>,
+    committed: &Arc<State>,
+    staged: &Arc<State>,
+    on: RootBranch,
+) -> Result<Vec<(RepositoryId, Hash, String)>, branch::BranchError> {
+    let revision = in_memory::commit(root, committed, Hash::default(), branch_id()).await;
+    let before = branch::load_latest_local(root.clone(), ROOT_BRANCH.into()).await;
+    let (latest, status) = match on {
+        RootBranch::Pushed => (revision, branch::BranchLatestStatus::Convergent),
+        RootBranch::Ahead => (revision, branch::BranchLatestStatus::Divergent),
+        RootBranch::Moved => (Hash::from_u64(7), branch::BranchLatestStatus::Convergent),
+    };
+    branch::store_latest(
+        root.clone(),
+        ROOT_BRANCH.into(),
+        before.unwrap_or_default(),
+        latest,
+        status,
+    )
+    .await
+    .expect("storing the branch's latest");
+    let state = in_memory::revision_state(root, revision).await;
+    staged.set_parent_self(revision);
+    let staged = staged
+        .serialize(root.clone(), &in_memory::token())
+        .await
+        .expect("storing the staged state");
+    let staged = in_memory::revision_state(root, staged).await;
+
+    let started = branch::test_util::linked_starts(
+        root,
+        &in_memory::token(),
+        (&state, Some(&staged)),
+        ROOT_BRANCH.into(),
+    )
+    .await?;
+    Ok(started
+        .iter()
+        .map(|linked| (linked.reached.repository, linked.revision, linked.mounts()))
+        .collect())
+}
+
+/// The revision `starts` gives for `repository`, `None` where it gets no branch.
+fn start_in(starts: &[(RepositoryId, Hash, String)], repository: RepositoryId) -> Option<Hash> {
+    let mut starts = starts.iter().filter(|(id, _, _)| *id == repository);
+    starts.next().map(|&(_, start, _)| start)
 }
 
 fn first_reach(repository: RepositoryId, pin: Hash, mount_path: &str) -> LinkReach {
@@ -1284,13 +1466,18 @@ fn first_reach(repository: RepositoryId, pin: Hash, mount_path: &str) -> LinkRea
         repository,
         pin,
         branch: branch_id(),
+        names_branch: false,
         source: LinkSource {
             revision: pin,
             node: ROOT_NODE,
         },
         place: LinkPlace::Mounted(mount_path.parse().expect("a path")),
+        holder: (RepositoryId::default(), Hash::default()),
         depth: 1,
+        merged_onto: None,
+        kept: true,
         leads: true,
+        undone: false,
     }
 }
 
@@ -1342,6 +1529,55 @@ async fn a_link_walk_reads_each_pin_once_and_skips_the_root() {
             assert_eq!(reached[1].reaches[0].depth, 2);
         })
         .await;
+}
+
+/// A walk answers, for a pin holding uncommitted changes, the committed revision they build on: a
+/// merge's first parent, or its second where the link held that pin before the merge, as a merge of
+/// diverged history leaves it. A committed pin, a merge or not, is its own.
+#[tokio::test]
+async fn a_link_walk_answers_the_committed_revision_each_pin_builds_on() {
+    in_memory::run(async |root| {
+        let a = RepositoryId::from([1; 16]);
+        let context = root.to_link_context(a).await;
+        let committed = revision_linking(&root, a, &[]).await;
+        let merged = Hash::from_u64(9);
+        let stored = async |number: u64, parents: [Hash; 2]| {
+            let state = in_memory::revision_state(&context, committed).await;
+            state.set_revision_number(number);
+            state.set_parent_self(parents[0]);
+            state.set_parent_other(parents[1]);
+            state
+                .serialize(context.clone(), &in_memory::token())
+                .await
+                .expect("storing the state")
+        };
+        let edited = stored(0, [committed, Hash::default()]).await;
+        let merge = stored(0, [committed, merged]).await;
+        let reconciling = stored(0, [merged, committed]).await;
+        let committed_merge = stored(3, [merged, committed]).await;
+
+        for (pin, merged_onto, base, reconciles) in [
+            (committed, None, committed, false),
+            (edited, None, committed, false),
+            (merge, Some(committed), committed, false),
+            (reconciling, Some(committed), committed, true),
+            (reconciling, None, merged, false),
+            (committed_merge, Some(committed), committed_merge, false),
+        ] {
+            let link = LinkReach {
+                merged_onto,
+                ..first_reach(a, pin, "a")
+            };
+            let reached = collect_with_context(&root, vec![link])
+                .await
+                .expect("walking the link");
+            let [walked] = &reached[0].pins[..] else {
+                panic!("the walk reads one pin");
+            };
+            assert_eq!((walked.base, walked.reconciles), (base, reconciles));
+        }
+    })
+    .await;
 }
 
 /// A walk follows the links of a repository mounted from two of its folders through each mount: a
@@ -2616,8 +2852,8 @@ async fn the_changes_at_a_mount_are_the_parents_own_where_a_link_below_it_is_rep
 }
 
 /// Remote storage holding the revisions `held`, which it answers a query for as full matches and
-/// every other as not found, or refusing every query with `refusal`. It counts the addresses it is
-/// asked about.
+/// every other as not found, or refusing every query and get with `refusal`. It serves no get, and
+/// counts the addresses it is asked about or for.
 #[derive(Default)]
 struct HoldingStorage {
     held: Vec<Hash>,
@@ -2644,9 +2880,10 @@ impl lore_transport::Storage for HoldingStorage {
         _: u32,
         _: &Address,
     ) -> Result<(lore_base::types::Fragment, bytes::Bytes), lore_transport::ProtocolError> {
-        Err(lore_transport::ProtocolError::internal(
-            "the holding remote serves no gets",
-        ))
+        self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Err(self.refusal.clone().unwrap_or_else(|| {
+            lore_transport::ProtocolError::internal("the holding remote serves no gets")
+        }))
     }
 
     async fn put(
@@ -2739,6 +2976,1444 @@ async fn revision_of_a_line(
             )
         })
         .await
+}
+
+/// A walk reads what a nested link held before a merge pending in it from the staged state holding
+/// that link, and so knows a merge of diverged history there by its second parent.
+#[tokio::test]
+async fn a_link_walk_knows_a_pending_merge_of_a_nested_link() {
+    in_memory::run(async |root| {
+        let (a, b) = (RepositoryId::from([1; 16]), RepositoryId::from([2; 16]));
+        let before = revision_linking(&root, b, &[]).await;
+        let nested = root.to_link_context(b).await;
+        let merge = in_memory::revision_state(&nested, before).await;
+        merge.set_revision_number(0);
+        merge.set_parent_self(Hash::from_u64(9));
+        merge.set_parent_other(before);
+        let merge = merge
+            .serialize(nested, &in_memory::token())
+            .await
+            .expect("storing the merge");
+        let holder = root.to_link_context(a).await;
+        let committed = revision_linking(&root, a, &[("b", b, merge)]).await;
+        let staged = in_memory::revision_state(&holder, committed).await;
+        let mut row = staged
+            .link_list(holder.clone())
+            .await
+            .expect("listing the link")[0];
+        row.signature = before;
+        staged
+            .serialize_link_merge_state(holder.clone(), &[LinkMergeEntry::rollback(row)])
+            .await
+            .expect("recording the merge");
+        staged.reparent_onto(committed);
+        let staged = staged
+            .serialize(holder, &in_memory::token())
+            .await
+            .expect("storing the staged state");
+
+        let reached = collect_with_context(&root, vec![first_reach(a, staged, "a")])
+            .await
+            .expect("walking the links");
+
+        let walked = &reached[1].pins[0];
+        assert_eq!(walked.pin, merge);
+        assert_eq!((walked.base, walked.reconciles), (before, true));
+    })
+    .await;
+}
+
+/// A nested link that an uncommitted change removed from a link the user added gets its branch at the
+/// pin the revision the change was made on holds, as does one a merge pending in the link removed,
+/// of the history of another branch or of the link's own.
+#[tokio::test]
+async fn a_branch_reaches_a_nested_link_an_uncommitted_change_removed() {
+    in_memory::run(async |root| {
+        let [linked, nested] = [1, 2].map(|byte| RepositoryId::from([byte; 16]));
+        let nested_pin = held_revision(&root, nested, Hash::default(), &[]).await;
+        let base = held_revision(
+            &root,
+            linked,
+            Hash::default(),
+            &[("nested", nested, nested_pin)],
+        )
+        .await;
+        let edited = changed_revision(&root, linked, base, &[]).await;
+        let context = root.to_link_context(linked).await;
+        let merge = State::new();
+        merge.set_parent_self(Hash::from_u64(9));
+        merge.set_parent_other(base);
+        let own_history = merge
+            .serialize(context, &in_memory::token())
+            .await
+            .expect("storing the merge");
+        let expected = vec![
+            (linked, base, "vendor".to_string()),
+            (nested, nested_pin, "vendor/nested".to_string()),
+        ];
+
+        let before = [("vendor", linked, base)];
+        for (staged, merging) in [
+            (edited, &[][..]),
+            (edited, &before[..]),
+            (own_history, &before[..]),
+        ] {
+            let starts = branch_starts(&root, &[], &[("vendor", linked, staged)], merging)
+                .await
+                .expect("every start is held");
+            assert_eq!(starts, expected);
+        }
+    })
+    .await;
+}
+
+/// A repository whose links uncommitted changes removed from two linked repositories starts where
+/// the branches made in those two link it: at the newest of the pins, whichever link comes first,
+/// and nowhere where the pins diverged. The pin of a revision neither branch starts at doesn't
+/// count.
+#[tokio::test]
+async fn a_branch_starts_a_removed_nested_link_where_the_linked_branches_link_it() {
+    in_memory::run(async |root| {
+        let [first, second, nested] = [1, 2, 3].map(|byte| RepositoryId::from([byte; 16]));
+        let older = held_revision(&root, nested, Hash::default(), &[]).await;
+        let newer = held_revision(&root, nested, older, &[]).await;
+        let context = root.to_link_context(nested).await;
+        let diverged = in_memory::child(&context, older, "diverged").await;
+        let holding = async |holder, pin| {
+            let base =
+                held_revision(&root, holder, Hash::default(), &[("nested", nested, pin)]).await;
+            (base, changed_revision(&root, holder, base, &[]).await)
+        };
+        // `first` is committed and `second` only added, and each lost its nested link.
+        let starts = async |first_pin, second_pin, replaced: Option<Hash>| {
+            let (first_base, first_changed) = holding(first, first_pin).await;
+            let (second_base, second_changed) = holding(second, second_pin).await;
+            let committed = match replaced {
+                Some(pin) => holding(first, pin).await.0,
+                None => first_base,
+            };
+            let starts = branch_starts(
+                &root,
+                &[("first", first, committed)],
+                &[
+                    ("first", first, first_changed),
+                    ("second", second, second_changed),
+                ],
+                &[],
+            )
+            .await?;
+            assert_eq!(
+                starts[..2],
+                [
+                    (first, first_base, "first".to_string()),
+                    (second, second_base, "second".to_string())
+                ]
+            );
+            let [(repository, start, mounts)] = &starts[2..] else {
+                panic!("one nested repository, got {starts:?}");
+            };
+            assert_eq!(*repository, nested);
+            Ok::<_, branch::BranchError>((*start, mounts.clone()))
+        };
+        let both = "first/nested, second/nested".to_string();
+
+        for (first_pin, second_pin) in [(older, newer), (newer, older)] {
+            let start = starts(first_pin, second_pin, None).await;
+            assert_eq!(start.expect("one line"), (newer, both.clone()));
+        }
+        let start = starts(newer, newer, Some(diverged)).await;
+        assert_eq!(start.expect("one start"), (newer, both));
+        let refused = starts(newer, diverged, None)
+            .await
+            .expect_err("pins on diverged lines");
+        assert!(refused.is_invalid_arguments(), "{refused}");
+    })
+    .await;
+}
+
+/// A link removed below another that an uncommitted change repinned gets its branch by the revision
+/// the repinned one starts at, and is reported once: the pins of the revision the outer change was
+/// made on, whose nested link diverged, don't count. Where that revision's link was removed too, the
+/// branch follows its pins down.
+#[tokio::test]
+async fn a_branch_settles_three_levels_of_links_from_the_outermost_inward() {
+    in_memory::run(async |root| {
+        let [outer, middle, inner] = [1, 2, 3].map(|byte| RepositoryId::from([byte; 16]));
+        let kept = held_revision(&root, inner, Hash::default(), &[]).await;
+        let other = held_revision(&root, inner, Hash::default(), &[]).await;
+        let linking = async |pin| {
+            held_revision(&root, middle, Hash::default(), &[("inner", inner, pin)]).await
+        };
+        let (middle_base, middle_replaced) = (linking(kept).await, linking(other).await);
+        let outer_base = held_revision(
+            &root,
+            outer,
+            Hash::default(),
+            &[("middle", middle, middle_replaced)],
+        )
+        .await;
+        let middle_changed = changed_revision(&root, middle, middle_base, &[]).await;
+
+        for (links, middle_start, inner_start) in [
+            (&[("middle", middle, middle_changed)][..], middle_base, kept),
+            (&[][..], middle_replaced, other),
+        ] {
+            let outer_changed = changed_revision(&root, outer, outer_base, links).await;
+            let starts = branch_starts(&root, &[], &[("outer", outer, outer_changed)], &[])
+                .await
+                .expect("one start for each repository");
+            assert_eq!(
+                starts,
+                [
+                    (outer, outer_base, "outer".to_string()),
+                    (middle, middle_start, "outer/middle".to_string()),
+                    (inner, inner_start, "outer/middle/inner".to_string()),
+                ]
+            );
+        }
+    })
+    .await;
+}
+
+/// A link that an uncommitted change removed counts beside one the next commit keeps, since the branch
+/// made where it was removed still holds it: the repository starts at the newer of their pins, and at
+/// neither where they diverged. A link that the change only repins doesn't count at its old pin. The
+/// outcome is reported under the kept link.
+#[tokio::test]
+async fn a_branch_counts_a_removed_link_beside_a_kept_one() {
+    in_memory::run(async |root| {
+        let [first, second, nested] = [1, 2, 3].map(|byte| RepositoryId::from([byte; 16]));
+        let older = held_revision(&root, nested, Hash::default(), &[]).await;
+        let newer = held_revision(&root, nested, older, &[]).await;
+        let diverged = held_revision(&root, nested, Hash::default(), &[]).await;
+        let keeping =
+            held_revision(&root, first, Hash::default(), &[("nested", nested, older)]).await;
+        // The change to `second`, committed or only added, leaves it linking `left`.
+        let start = async |pin, committed: bool, left: &[Row<'_>]| {
+            let base =
+                held_revision(&root, second, Hash::default(), &[("nested", nested, pin)]).await;
+            let changed = changed_revision(&root, second, base, left).await;
+            let rows = [("first", first, keeping), ("second", second, base)];
+            let starts = branch_starts(
+                &root,
+                &rows[..1 + usize::from(committed)],
+                &[("first", first, keeping), ("second", second, changed)],
+                &[],
+            )
+            .await?;
+            let reached = starts.iter().find(|(id, _, _)| *id == nested);
+            Ok::<_, branch::BranchError>(reached.map(|(_, start, mounts)| (*start, mounts.clone())))
+        };
+
+        for committed in [false, true] {
+            let removed = start(newer, committed, &[]).await;
+            assert_eq!(
+                removed.expect("one line"),
+                Some((newer, "first/nested".to_string())),
+                "committed {committed}"
+            );
+            let refused = start(diverged, committed, &[])
+                .await
+                .expect_err("pins on diverged lines");
+            assert!(refused.is_invalid_arguments(), "{refused}");
+            for pin in [newer, diverged] {
+                let repinned = start(pin, committed, &[("nested", nested, older)]).await;
+                assert_eq!(
+                    repinned.expect("one pin"),
+                    Some((older, "first/nested, second/nested".to_string())),
+                    "committed {committed}"
+                );
+            }
+        }
+    })
+    .await;
+}
+
+/// Where two uncommitted changes to one revision remove a link of it and repin it, it counts at the
+/// revision's pin as well.
+#[tokio::test]
+async fn a_branch_counts_a_link_that_one_of_two_changes_removed() {
+    in_memory::run(async |root| {
+        let [first, second, shared, nested] =
+            [1, 2, 3, 4].map(|byte| RepositoryId::from([byte; 16]));
+        let older = held_revision(&root, nested, Hash::default(), &[]).await;
+        let newer = held_revision(&root, nested, older, &[]).await;
+        let base =
+            held_revision(&root, shared, Hash::default(), &[("nested", nested, newer)]).await;
+        let mut staged = Vec::new();
+        for (name, holder, left) in [
+            ("first", first, &[][..]),
+            ("second", second, &[("nested", nested, older)][..]),
+        ] {
+            let changed = changed_revision(&root, shared, base, left).await;
+            let held =
+                held_revision(&root, holder, Hash::default(), &[("shared", shared, base)]).await;
+            let holding =
+                changed_revision(&root, holder, held, &[("shared", shared, changed)]).await;
+            staged.push((name, holder, holding));
+        }
+
+        let starts = branch_starts(&root, &[], &staged, &[])
+            .await
+            .expect("one line");
+
+        assert_eq!(start_in(&starts, nested), Some(newer));
+    })
+    .await;
+}
+
+/// A repository that only replaced links reach gets its branch at their pin: below a link the root
+/// replaced, however deep, or one that an uncommitted change did. Of two such repositories the outer
+/// one's start chooses the inner one's, whatever else links the inner one.
+#[tokio::test]
+async fn a_branch_reaches_what_only_replaced_links_do_from_the_outermost_inward() {
+    in_memory::run(async |root| {
+        let [holder, middle, other, inner] =
+            [1, 2, 3, 4].map(|byte| RepositoryId::from([byte; 16]));
+        let pin = held_revision(&root, inner, Hash::default(), &[]).await;
+        let newer = held_revision(&root, inner, pin, &[]).await;
+        let diverged = held_revision(&root, inner, Hash::default(), &[]).await;
+        let linking = async |holder, links: &[Row<'_>]| {
+            let old = held_revision(&root, holder, Hash::default(), links).await;
+            (old, held_revision(&root, holder, old, &[]).await)
+        };
+        let (middle_old, middle_new) = linking(middle, &[("inner", inner, pin)]).await;
+        let (holder_old, holder_new) = linking(holder, &[("middle", middle, middle_old)]).await;
+
+        let deep = branch_starts(
+            &root,
+            &[
+                ("holder", holder, holder_old),
+                ("middle", middle, middle_new),
+            ],
+            &[
+                ("holder", holder, holder_new),
+                ("middle", middle, middle_new),
+            ],
+            &[],
+        )
+        .await;
+        assert_eq!(start_in(&deep.expect("one pin"), inner), Some(pin));
+
+        let repinning =
+            changed_revision(&root, holder, holder_old, &[("middle", middle, middle_new)]).await;
+        let repinned = branch_starts(&root, &[], &[("holder", holder, repinning)], &[]).await;
+        assert_eq!(start_in(&repinned.expect("one pin"), inner), Some(pin));
+
+        for elsewhere in [newer, diverged] {
+            let (other_old, other_new) = linking(other, &[("inner", inner, elsewhere)]).await;
+            let (holder_old, holder_new) = linking(
+                holder,
+                &[("middle", middle, middle_old), ("other", other, other_old)],
+            )
+            .await;
+            let starts = branch_starts(
+                &root,
+                &[("holder", holder, holder_old), ("other", other, other_new)],
+                &[("holder", holder, holder_new), ("other", other, other_new)],
+                &[],
+            )
+            .await;
+            assert_eq!(start_in(&starts.expect("one start"), inner), Some(pin));
+        }
+    })
+    .await;
+}
+
+/// A revision of `holder`, which the store records as held by the remote, with the folder `art`,
+/// answered beside it, and next to that the link `row`.
+async fn revision_beside_a_folder(
+    root: &Arc<RepositoryContext>,
+    holder: RepositoryId,
+    row: Option<Row<'_>>,
+) -> (Hash, NodeID) {
+    let mut entries = vec![("art/a.txt", Linked::File(b"a"))];
+    let path = row.map(|(name, _, _)| format!("libs/{name}"));
+    entries.extend(
+        path.iter()
+            .zip(row)
+            .map(|(path, (_, linked, pin))| (path.as_str(), Linked::Link(linked, pin))),
+    );
+    let revision = linked_revision_storing(root, holder, &entries).await;
+    let context = root.to_link_context(holder).await;
+    record_pushed(&context, revision).await;
+    let state = in_memory::revision_state(&context, revision).await;
+    let folder = state
+        .find_subnode(context, ROOT_NODE, hash_string("art"))
+        .await
+        .expect("finding the folder");
+    (revision, folder)
+}
+
+/// Adds the link `row` to `state`, a state of the repository of `context`, mounting `folder`.
+async fn mount_folder(
+    context: &Arc<RepositoryContext>,
+    state: &Arc<State>,
+    (name, linked, pin): Row<'_>,
+    folder: NodeID,
+) {
+    let node = lore_revision::node::Node {
+        child: folder,
+        ..link_node(name, linked, pin)
+    };
+    let node = add(state, context.clone(), ROOT_NODE, node, name).await;
+    let (branch, flags) = (BranchId::default(), LinkFlags::NoFlags);
+    state
+        .link_add(context.clone(), linked, branch, pin, node, flags)
+        .await
+        .expect("registering the link");
+}
+
+/// A kept link counts where a mount exposes another folder than the one holding it, though a replaced
+/// link reaches the same revision, at a mount that exposes it or at the same place outside the
+/// mounts.
+#[tokio::test]
+async fn a_branch_counts_a_kept_link_outside_the_mounted_folders() {
+    in_memory::run(async |root| {
+        let [replaced, kept, middle, nested, inner] =
+            [1, 2, 3, 4, 5].map(|byte| RepositoryId::from([byte; 16]));
+        let older = held_revision(&root, inner, Hash::default(), &[]).await;
+        let newer = held_revision(&root, inner, older, &[]).await;
+        let nested_pin =
+            held_revision(&root, nested, Hash::default(), &[("inner", inner, newer)]).await;
+        let nesting = [("nested", nested, nested_pin)];
+        let middle_old = held_revision(&root, middle, Hash::default(), &nesting).await;
+        let middle_new = held_revision(&root, middle, middle_old, &nesting).await;
+        let holding = async |holder, pin: Option<Hash>| {
+            let row = pin.map(|pin| ("middle", middle, pin));
+            revision_beside_a_folder(&root, holder, row).await
+        };
+        let updated = holding(replaced, None).await;
+        for (whole, replaced_pin, kept_pin) in [
+            (true, middle_old, middle_old),
+            (false, middle_old, middle_old),
+            (false, middle_old, middle_new),
+        ] {
+            let before = holding(replaced, Some(replaced_pin)).await;
+            let beside = holding(kept, Some(kept_pin)).await;
+            let state_of = async |(pin, folder): (Hash, NodeID)| {
+                let state = pinning_state(&root, &[("inner", inner, older)]).await;
+                let folder = if whole { ROOT_NODE } else { folder };
+                mount_folder(&root, &state, ("replaced", replaced, pin), folder).await;
+                mount_folder(&root, &state, ("kept", kept, beside.0), beside.1).await;
+                state
+            };
+
+            let starts = branch_starts_over(
+                &root,
+                &state_of(before).await,
+                &state_of(updated).await,
+                RootBranch::Pushed,
+            )
+            .await
+            .expect("one line");
+
+            assert_eq!(
+                start_in(&starts, inner),
+                Some(newer),
+                "whole mount: {whole}"
+            );
+        }
+    })
+    .await;
+}
+
+/// The links of the revision an uncommitted change was made on count only where the branch starts
+/// there: a repository another link pins at a newer revision starts at that one, and what only the
+/// older one links gets no branch, whether the next commit keeps the other link or a change removed
+/// it.
+#[tokio::test]
+async fn a_branch_follows_no_revision_a_change_was_made_on_but_the_one_it_starts_at() {
+    in_memory::run(async |root| {
+        let [linked, other, nested, inner] =
+            [1, 2, 3, 4].map(|byte| RepositoryId::from([byte; 16]));
+        let inner_pin = held_revision(&root, inner, Hash::default(), &[]).await;
+        let nested_pin = held_revision(
+            &root,
+            nested,
+            Hash::default(),
+            &[("inner", inner, inner_pin)],
+        )
+        .await;
+        let older = held_revision(
+            &root,
+            linked,
+            Hash::default(),
+            &[("nested", nested, nested_pin)],
+        )
+        .await;
+        let newer = held_revision(&root, linked, older, &[]).await;
+        let changed = changed_revision(&root, linked, older, &[]).await;
+        let other_base =
+            held_revision(&root, other, Hash::default(), &[("linked", linked, newer)]).await;
+        let other_changed = changed_revision(&root, other, other_base, &[]).await;
+
+        for (other_pin, mounts) in [
+            (other_base, "linked, other/linked"),
+            (other_changed, "linked"),
+        ] {
+            let starts = branch_starts(
+                &root,
+                &[],
+                &[("linked", linked, changed), ("other", other, other_pin)],
+                &[],
+            )
+            .await
+            .expect("one line");
+
+            assert_eq!(
+                starts,
+                [
+                    (linked, newer, mounts.to_string()),
+                    (other, other_base, "other".to_string()),
+                ]
+            );
+        }
+    })
+    .await;
+}
+
+/// A revision a walk first reads at the depth limit is followed where the revision an uncommitted
+/// change was made on links it further out, down to the limit from there.
+#[tokio::test]
+async fn a_branch_follows_a_removed_link_to_a_revision_the_walk_met_at_the_depth_limit() {
+    in_memory::run(async |root| {
+        let limit = lore_revision::state::MAX_LINK_DEPTH;
+        let repositories: Vec<RepositoryId> = (1..=2 * limit as u8)
+            .map(|byte| RepositoryId::from([byte; 16]))
+            .collect();
+        let mut pin = held_revision(&root, repositories[2 * limit - 1], Hash::default(), &[]).await;
+        let mut pins = vec![pin];
+        for pair in repositories.windows(2).rev() {
+            pin = held_revision(&root, pair[0], Hash::default(), &[("next", pair[1], pin)]).await;
+            pins.insert(0, pin);
+        }
+        let linked = RepositoryId::from([99; 16]);
+        let deepest = (repositories[limit - 1], pins[limit - 1]);
+        let base = held_revision(
+            &root,
+            linked,
+            Hash::default(),
+            &[("deep", deepest.0, deepest.1)],
+        )
+        .await;
+        let changed = changed_revision(&root, linked, base, &[]).await;
+
+        let starts = branch_starts(
+            &root,
+            &[],
+            &[
+                ("chain", repositories[0], pins[0]),
+                ("linked", linked, changed),
+            ],
+            &[],
+        )
+        .await
+        .expect("every start is held");
+
+        let mut reached: Vec<_> = starts.iter().map(|&(id, start, _)| (id, start)).collect();
+        reached.sort_unstable_by_key(|&(id, _start)| id);
+        let mut expected: Vec<_> = repositories.into_iter().zip(pins).collect();
+        // The removed link reaches the deepest at two links from the root, not at the limit.
+        expected.truncate(limit - 1 + limit - 1);
+        expected.push((linked, base));
+        assert_eq!(reached, expected);
+    })
+    .await;
+}
+
+/// A revision that uncommitted changes to links at two depths build on, and what it links, are read
+/// once each.
+#[tokio::test]
+async fn a_branch_reads_a_revision_changed_at_two_depths_once() {
+    let (immutable, mutable, execution) = test_store_create().await.expect("making test stores");
+    crate::helper::in_place(LORE_CONTEXT.scope(execution, async move {
+        let (_stores, counting) =
+            crate::paged_remote::counted_stores_over(immutable, mutable.clone());
+        let root = in_memory::repository(counting.clone(), mutable);
+        let [linked, outer, nested] = [1, 2, 3].map(|byte| RepositoryId::from([byte; 16]));
+        let nested_pin = held_revision(&root, nested, Hash::default(), &[]).await;
+        let base = held_revision(
+            &root,
+            linked,
+            Hash::default(),
+            &[("nested", nested, nested_pin)],
+        )
+        .await;
+        let changed = changed_revision(&root, linked, base, &[]).await;
+        let outer_base =
+            held_revision(&root, outer, Hash::default(), &[("linked", linked, base)]).await;
+        let outer_changed =
+            changed_revision(&root, outer, outer_base, &[("linked", linked, changed)]).await;
+        let read = [base, nested_pin];
+        for revision in read {
+            counting.count_reads_of(revision);
+        }
+        let before = read.map(|revision| counting.reads_of(revision));
+
+        let starts = branch_starts(
+            &root,
+            &[],
+            &[("linked", linked, changed), ("outer", outer, outer_changed)],
+            &[],
+        )
+        .await
+        .expect("every start is held");
+
+        assert_eq!(starts.len(), 3);
+        let after = read.map(|revision| counting.reads_of(revision));
+        assert_eq!([after[0] - before[0], after[1] - before[1]], [1, 1]);
+    }))
+    .await;
+}
+
+/// Two repositories that have linked each other at different revisions start where the linked branches
+/// link them, whichever repository comes first: a pin that only a revision no branch starts at holds
+/// doesn't count, diverged or not, and one that a revision found last to be a start holds does.
+#[tokio::test]
+async fn a_branch_settles_repositories_that_link_each_other_in_any_order() {
+    in_memory::run(async |root| {
+        for ids in [[1, 2, 3, 4], [2, 1, 4, 3]] {
+            let [other, outer, first, second] = ids.map(|byte| RepositoryId::from([byte; 16]));
+            let first_old = held_revision(&root, first, Hash::default(), &[]).await;
+            let removing = async |holder, row: Row<'_>| {
+                let base = held_revision(&root, holder, Hash::default(), &[row]).await;
+                (base, changed_revision(&root, holder, base, &[]).await)
+            };
+            let second_start = async |committed: &[Row<'_>], staged: &[Row<'_>]| {
+                let starts = branch_starts(&root, committed, staged, &[]).await?;
+                let reached = starts.iter().find(|(id, _, _)| *id == second);
+                Ok::<_, branch::BranchError>(reached.map(|(_, start, _)| *start))
+            };
+
+            let old = held_revision(&root, second, Hash::default(), &[]).await;
+            let first_new =
+                held_revision(&root, first, first_old, &[("second", second, old)]).await;
+            let (_, outer_changed) = removing(outer, ("first", first, first_new)).await;
+            for parent in [old, Hash::default()] {
+                let new =
+                    held_revision(&root, second, parent, &[("first", first, first_old)]).await;
+                let replaced =
+                    held_revision(&root, other, Hash::default(), &[("second", second, new)]).await;
+                let updated = held_revision(&root, other, replaced, &[]).await;
+                let start = second_start(
+                    &[("other", other, replaced)],
+                    &[("other", other, updated), ("outer", outer, outer_changed)],
+                )
+                .await;
+                assert_eq!(start.expect("one start"), Some(old), "{ids:?}");
+            }
+
+            let old = held_revision(
+                &root,
+                second,
+                Hash::default(),
+                &[("first", first, first_old)],
+            )
+            .await;
+            let (_, other_changed) = removing(other, ("second", second, old)).await;
+            for parent in [old, Hash::default()] {
+                let new = held_revision(&root, second, parent, &[]).await;
+                let first_new =
+                    held_revision(&root, first, first_old, &[("second", second, new)]).await;
+                let (_, outer_changed) = removing(outer, ("first", first, first_new)).await;
+                let start = second_start(
+                    &[],
+                    &[
+                        ("other", other, other_changed),
+                        ("outer", outer, outer_changed),
+                    ],
+                )
+                .await;
+                if parent == old {
+                    assert_eq!(start.expect("one line"), Some(new), "{ids:?}");
+                } else {
+                    let refused = start.expect_err("pins on diverged lines");
+                    assert!(refused.is_invalid_arguments(), "{ids:?}: {refused}");
+                }
+            }
+        }
+    })
+    .await;
+}
+
+/// Starts that move many times over pins on one line settle: repositories that only replaced links
+/// reach, each one link deeper than the last, each move the first of a long chain of repositories to
+/// a newer revision, and so every repository of the chain to its other one.
+#[tokio::test]
+async fn a_branch_settles_a_long_chain_that_starts_found_later_move_again() {
+    in_memory::run(async |root| {
+        const ROUNDS: usize = 5;
+        const CHAIN: usize = 14;
+        let id = |kind: usize, index: usize| RepositoryId::from([(16 * kind + index) as u8; 16]);
+        let chained = |index| id(1, index);
+        // `below[side]` is the link each revision of a side of the chain holds to the next one.
+        let mut below: [Vec<Row<'_>>; 2] = [Vec::new(), Vec::new()];
+        let mut sides: [Vec<Row<'_>>; 2] = [Vec::new(), Vec::new()];
+        for index in (1..CHAIN).rev() {
+            let mut parent = Hash::default();
+            for side in 0..2 {
+                parent = held_revision(&root, chained(index), parent, &below[side]).await;
+                below[side] = vec![("next", chained(index), parent)];
+                sides[side].push(("next", chained(index), parent));
+            }
+        }
+        let last = [sides[0][0].2, sides[1][0].2];
+        let mut line = vec![held_revision(&root, chained(0), Hash::default(), &below[0]).await];
+        for round in 1..=ROUNDS {
+            let parent = line[round - 1];
+            line.push(held_revision(&root, chained(0), parent, &below[round % 2]).await);
+        }
+
+        let mut committed = Vec::new();
+        let mut staged = vec![("first".to_string(), chained(0), line[0])];
+        let mut replace = async |repository, links: &[Row<'_>], in_root: bool| {
+            let old = held_revision(&root, repository, Hash::default(), links).await;
+            let new = held_revision(&root, repository, old, &[]).await;
+            if in_root {
+                committed.push((repository.to_string(), repository, old));
+            }
+            staged.push((repository.to_string(), repository, new));
+            old
+        };
+        let mut deeper: Option<Row<'_>> = None;
+        for round in (1..=ROUNDS).rev() {
+            let moving = [("first", chained(0), line[round])];
+            let moving = held_revision(&root, id(2, round), Hash::default(), &moving).await;
+            let mut links = vec![("moving", id(2, round), moving)];
+            links.extend(deeper);
+            let replaced = id(3, round);
+            deeper = Some((
+                "deeper",
+                replaced,
+                replace(replaced, &links, round == 1).await,
+            ));
+        }
+        // Reaches the whole chain near the root, as the depth limit cuts it off elsewhere.
+        for (side, links) in sides.iter_mut().enumerate() {
+            let names: Vec<String> = (0..links.len()).map(|index| index.to_string()).collect();
+            let named = links.iter().zip(&names);
+            let links: Vec<Row<'_>> = named
+                .map(|(row, name)| (name.as_str(), row.1, row.2))
+                .collect();
+            replace(id(4, side), &links, true).await;
+        }
+        let [committed, staged] = [&committed, &staged].map(|links| -> Vec<Row<'_>> {
+            let rows = links
+                .iter()
+                .map(|(name, id, pin)| (name.as_str(), *id, *pin));
+            rows.collect()
+        });
+
+        let starts = branch_starts(&root, &committed, &staged, &[])
+            .await
+            .expect("no pins diverged");
+
+        assert_eq!(start_in(&starts, chained(0)), Some(line[ROUNDS]));
+        assert_eq!(
+            start_in(&starts, chained(CHAIN - 1)),
+            Some(last[ROUNDS % 2])
+        );
+    })
+    .await;
+}
+
+/// Links that form a cycle over pins that diverged, so that each start would undo the other, refuse
+/// the create.
+#[tokio::test]
+async fn a_branch_over_a_cycle_of_diverged_pins_is_refused() {
+    in_memory::run(async |root| {
+        let [outer, other, first, second] = [1, 2, 3, 4].map(|byte| RepositoryId::from([byte; 16]));
+        let diverged = held_revision(&root, first, Hash::default(), &[]).await;
+        let diverged = held_revision(&root, first, diverged, &[]).await;
+        let second_old = held_revision(&root, second, Hash::default(), &[]).await;
+        let second_new =
+            held_revision(&root, second, second_old, &[("first", first, diverged)]).await;
+        let first_pin = held_revision(
+            &root,
+            first,
+            Hash::default(),
+            &[("second", second, second_new)],
+        )
+        .await;
+        let mut staged = Vec::new();
+        for (name, holder, row) in [
+            ("outer", outer, ("first", first, first_pin)),
+            ("other", other, ("second", second, second_old)),
+        ] {
+            let base = held_revision(&root, holder, Hash::default(), &[row]).await;
+            staged.push((
+                name,
+                holder,
+                changed_revision(&root, holder, base, &[]).await,
+            ));
+        }
+
+        let refused = branch_starts(&root, &[], &staged, &[])
+            .await
+            .expect_err("no start holds");
+        assert!(refused.is_invalid_arguments(), "{refused}");
+    })
+    .await;
+}
+
+/// A chain of `links` repositories with IDs from one on, each linking the next, the last of them
+/// `row`: the row of the root's link to the first. With `below`, the row the last links at the
+/// revision its change was made on, each holds an uncommitted change that leads down to `row`.
+async fn chain_to<'a>(
+    root: &Arc<RepositoryContext>,
+    links: usize,
+    mut row: Row<'a>,
+    mut below: Option<Row<'a>>,
+) -> Row<'a> {
+    for byte in 1..=links as u8 {
+        let holder = RepositoryId::from([byte; 16]);
+        let held = below.unwrap_or(row);
+        let held = held_revision(root, holder, Hash::default(), &[held]).await;
+        if below.is_some() {
+            row = (
+                "next",
+                holder,
+                changed_revision(root, holder, held, &[row]).await,
+            );
+            below = Some(("next", holder, held));
+        } else {
+            row = ("next", holder, held);
+        }
+    }
+    row
+}
+
+/// The links of the revision an uncommitted change was made on are followed from where the change
+/// is, to the depth limit from there, though a kept link pins that revision too: at the limit, where
+/// the walk follows none, or so near it that the walk stops short of what the change reaches.
+#[tokio::test]
+async fn a_branch_follows_a_revision_changed_near_the_root_that_a_link_far_down_pins() {
+    in_memory::run(async |root| {
+        let [linked, nested, inner] = [97, 98, 99].map(|byte| RepositoryId::from([byte; 16]));
+        let inner_pin = held_revision(&root, inner, Hash::default(), &[]).await;
+        let nested_pin = held_revision(
+            &root,
+            nested,
+            Hash::default(),
+            &[("inner", inner, inner_pin)],
+        )
+        .await;
+        let base = held_revision(
+            &root,
+            linked,
+            Hash::default(),
+            &[("nested", nested, nested_pin)],
+        )
+        .await;
+        let changed = changed_revision(&root, linked, base, &[]).await;
+        let limit = lore_revision::state::MAX_LINK_DEPTH;
+        for links in [limit - 3, limit - 2, limit - 1] {
+            let (_, first, pin) = chain_to(&root, links, ("linked", linked, base), None).await;
+
+            let starts = branch_starts(
+                &root,
+                &[],
+                &[("chain", first, pin), ("linked", linked, changed)],
+                &[],
+            )
+            .await
+            .expect("every start is held");
+
+            assert_eq!(
+                [linked, nested, inner].map(|id| start_in(&starts, id)),
+                [Some(base), Some(nested_pin), Some(inner_pin)],
+                "a chain of {links} links"
+            );
+        }
+    })
+    .await;
+}
+
+/// An uncommitted change at the depth limit, whose links the walk doesn't follow, says nothing of the
+/// links it removes: a link that a change nearer the root repins is replaced beside it.
+#[tokio::test]
+async fn a_branch_takes_no_link_as_removed_by_a_change_at_the_depth_limit() {
+    in_memory::run(async |root| {
+        let [linked, nested] = [98, 99].map(|byte| RepositoryId::from([byte; 16]));
+        let old = held_revision(&root, nested, Hash::default(), &[]).await;
+        let first = held_revision(&root, nested, Hash::default(), &[]).await;
+        let new = held_revision(&root, nested, first, &[]).await;
+        let base = held_revision(&root, linked, Hash::default(), &[("nested", nested, old)]).await;
+        let near = changed_revision(&root, linked, base, &[("nested", nested, new)]).await;
+        let far = changed_revision(
+            &root,
+            linked,
+            base,
+            &[("nested", nested, new), ("again", nested, new)],
+        )
+        .await;
+        let (_, first, pin) = chain_to(
+            &root,
+            lore_revision::state::MAX_LINK_DEPTH - 1,
+            ("linked", linked, far),
+            Some(("linked", linked, base)),
+        )
+        .await;
+
+        let starts = branch_starts(
+            &root,
+            &[],
+            &[("chain", first, pin), ("linked", linked, near)],
+            &[],
+        )
+        .await
+        .expect("the replaced pin doesn't count");
+
+        assert_eq!(start_in(&starts, nested), Some(new));
+    })
+    .await;
+}
+
+/// A link outside the mounted folders, met at the depth limit first, is followed from further out,
+/// where the revision an uncommitted change was made on reaches it.
+#[tokio::test]
+async fn a_branch_follows_a_link_outside_the_mounts_from_further_out() {
+    in_memory::run(async |root| {
+        let [linked, holder, nested, inner] =
+            [96, 97, 98, 99].map(|byte| RepositoryId::from([byte; 16]));
+        let inner_pin = held_revision(&root, inner, Hash::default(), &[]).await;
+        let nested_pin = held_revision(
+            &root,
+            nested,
+            Hash::default(),
+            &[("inner", inner, inner_pin)],
+        )
+        .await;
+        let (holder_pin, folder) =
+            revision_beside_a_folder(&root, holder, Some(("nested", nested, nested_pin))).await;
+        // A revision of `repository` mounting the folder of `holder`.
+        let mounting = async |repository: RepositoryId| {
+            let context = root.to_link_context(repository).await;
+            let state = State::new();
+            mount_folder(&context, &state, ("holder", holder, holder_pin), folder).await;
+            let revision = in_memory::commit(&context, &state, Hash::default(), branch_id()).await;
+            record_pushed(&context, revision).await;
+            revision
+        };
+        let last = RepositoryId::from([90; 16]);
+        let row = ("last", last, mounting(last).await);
+        let links = lore_revision::state::MAX_LINK_DEPTH - 3;
+        let (_, first, pin) = chain_to(&root, links, row, None).await;
+        let base = mounting(linked).await;
+        let changed = changed_revision(&root, linked, base, &[]).await;
+
+        let starts = branch_starts(
+            &root,
+            &[],
+            &[("chain", first, pin), ("linked", linked, changed)],
+            &[],
+        )
+        .await
+        .expect("every start is held");
+
+        assert_eq!(start_in(&starts, inner), Some(inner_pin));
+    })
+    .await;
+}
+
+/// Uncommitted changes to one revision at two depths have what the revision links followed to the
+/// depth limit from each: past the limit from the inner one, a repository is reported at the outer
+/// one's place alone.
+#[tokio::test]
+async fn a_branch_follows_a_revision_changed_at_two_depths_to_the_limit_from_each() {
+    in_memory::run(async |root| {
+        let [linked, nested, inner] = [97, 98, 99].map(|byte| RepositoryId::from([byte; 16]));
+        let inner_pin = held_revision(&root, inner, Hash::default(), &[]).await;
+        let nested_pin = held_revision(
+            &root,
+            nested,
+            Hash::default(),
+            &[("inner", inner, inner_pin)],
+        )
+        .await;
+        let base = held_revision(
+            &root,
+            linked,
+            Hash::default(),
+            &[("nested", nested, nested_pin)],
+        )
+        .await;
+        let changed = changed_revision(&root, linked, base, &[]).await;
+        // The innermost of the chain links `linked` one link above the limit.
+        let mut row = ("linked", linked, changed);
+        let mut below = ("linked", linked, base);
+        for byte in 1..lore_revision::state::MAX_LINK_DEPTH as u8 - 1 {
+            let holder = RepositoryId::from([byte; 16]);
+            let held = held_revision(&root, holder, Hash::default(), &[below]).await;
+            let holding = changed_revision(&root, holder, held, &[row]).await;
+            (row, below) = (("next", holder, holding), ("next", holder, held));
+        }
+
+        let starts = branch_starts(
+            &root,
+            &[],
+            &[("chain", row.1, row.2), ("linked", linked, changed)],
+            &[],
+        )
+        .await
+        .expect("every start is held");
+
+        let reported = starts.iter().find(|(id, _, _)| *id == inner);
+        assert_eq!(
+            reported.map(|(_, start, mounts)| (*start, mounts.as_str())),
+            Some((inner_pin, "linked/nested/inner"))
+        );
+    })
+    .await;
+}
+
+/// What the instance's revision links, at any depth, is taken as held by the remote where that
+/// revision was pushed, without a look at the store's record or at the remote, which there is none
+/// of here. Where the instance's branch is ahead of the remote, or has moved off the revision, and
+/// for a link only added, the remote is asked.
+#[tokio::test]
+async fn a_branch_takes_what_a_pushed_revision_links_as_held() {
+    in_memory::run(async |root| {
+        let [linked, nested, added] = [1, 2, 3].map(|byte| RepositoryId::from([byte; 16]));
+        let nested_pin = revision_linking(&root, nested, &[]).await;
+        let base = revision_linking(&root, linked, &[("nested", nested, nested_pin)]).await;
+        let added_pin = revision_linking(&root, added, &[]).await;
+        let changed = changed_revision(&root, linked, base, &[]).await;
+        let edited = ("linked", linked, changed);
+        for (on, staged, held) in [
+            (RootBranch::Pushed, &[edited][..], true),
+            (
+                RootBranch::Pushed,
+                &[edited, ("added", added, added_pin)][..],
+                false,
+            ),
+            (RootBranch::Ahead, &[edited][..], false),
+            (RootBranch::Moved, &[edited][..], false),
+        ] {
+            let committed = pinning_state(&root, &[("linked", linked, base)]).await;
+            let staged = pinning_state(&root, staged).await;
+
+            let starts = branch_starts_over(&root, &committed, &staged, on).await;
+
+            if held {
+                let starts = starts.expect("the pushed revision links the starts");
+                assert_eq!(start_in(&starts, linked), Some(base));
+                assert_eq!(start_in(&starts, nested), Some(nested_pin));
+            } else {
+                let asked = starts.as_ref().is_err_and(|err| err.is_no_remote());
+                assert!(asked, "{on:?}: got {starts:?}");
+            }
+        }
+    })
+    .await;
+}
+
+/// A linked repository that refuses the caller gets no branch, and leaves the starts of the others
+/// as they are, those that a removed link chooses included, whatever the order of their IDs.
+#[tokio::test]
+async fn a_branch_settles_removed_links_beside_a_repository_that_refuses_the_caller() {
+    in_memory::run(async |root| {
+        for ids in [[1, 2, 3], [3, 2, 1]] {
+            let [refused, nested, holder] = ids.map(|byte| RepositoryId::from([byte; 16]));
+            lore_revision::lore::execution_context().record_repository_access(refused, false);
+            let older = held_revision(&root, nested, Hash::default(), &[]).await;
+            let newer = held_revision(&root, nested, older, &[]).await;
+            let base =
+                held_revision(&root, holder, Hash::default(), &[("nested", nested, newer)]).await;
+            let changed = changed_revision(&root, holder, base, &[]).await;
+
+            let starts = branch_starts(
+                &root,
+                &[],
+                &[
+                    ("refused", refused, Hash::from_u64(7)),
+                    ("nested", nested, older),
+                    ("holder", holder, changed),
+                ],
+                &[],
+            )
+            .await
+            .expect("the others have starts");
+
+            assert_eq!(
+                [refused, nested, holder].map(|id| start_in(&starts, id)),
+                [None, Some(newer), Some(base)]
+            );
+            lore_revision::lore::execution_context().record_repository_access(refused, true);
+        }
+    })
+    .await;
+}
+
+/// A repository linked by one that comes to refuse the caller, and by a link that an uncommitted
+/// change removed, starts by the removed link, at the place the refusing one linked it at or another.
+#[tokio::test]
+async fn a_branch_starts_by_a_removed_link_what_a_repository_that_refuses_the_caller_links_too() {
+    LORE_CONTEXT
+        .scope(setup_test_execution(), async {
+            for mount in ["vendor", "holder"] {
+                let stores = crate::paged_remote::client_stores().await;
+                let remote = crate::paged_remote::PagedRemote::new(branch_id(), Hash::default());
+                let root = crate::paged_remote::uploading_client_on(
+                    &stores,
+                    Arc::new(remote.lacking_others()),
+                    vec![Arc::new(HoldingStorage {
+                        refusal: Some(lore_base::error::NotAuthorized.into()),
+                        ..HoldingStorage::default()
+                    })],
+                );
+                root.set_disable_upload(true);
+                let [refused, nested, holder] =
+                    [1, 2, 3].map(|byte| RepositoryId::from([byte; 16]));
+                let pin = held_revision(&root, nested, Hash::default(), &[]).await;
+                let links = [("nested", nested, pin)];
+                let known = held_revision(&root, refused, Hash::default(), &links).await;
+                let base = held_revision(&root, holder, Hash::default(), &links).await;
+                let unknown = ("refused", refused, Hash::from_u64(7));
+                let changed = changed_revision(&root, holder, base, &[unknown]).await;
+
+                let starts = branch_starts(
+                    &root,
+                    &[("vendor", refused, known)],
+                    &[(mount, holder, changed)],
+                    &[],
+                )
+                .await
+                .expect("the others have starts");
+
+                assert_eq!(
+                    starts,
+                    [
+                        (holder, base, mount.to_string()),
+                        (nested, pin, format!("{mount}/nested")),
+                    ]
+                );
+                lore_revision::lore::execution_context().record_repository_access(refused, true);
+            }
+        })
+        .await;
+}
+
+/// A branch create is refused over a change made on an older pin than the branch starts at, where the
+/// create writes a revision at the start: a link there names a branch, or pins a repository at a start
+/// that has one. The commit of the change couldn't join that revision's line. A change made on the
+/// start, a link that only the older pin names a branch for, and one that pins another revision than
+/// the repository's start don't refuse it.
+#[tokio::test]
+async fn a_branch_is_refused_over_a_change_off_a_start_whose_links_the_create_repins() {
+    in_memory::run(async |root| {
+        let [shared, nested, inner] = [1, 2, 3].map(|byte| RepositoryId::from([byte; 16]));
+        let (tracked, named) = (BranchId::default(), branch_id());
+        for (older_on, newer_on, nested_on, edits_older, ahead, refused) in [
+            (named, named, tracked, true, false, true),
+            (tracked, named, tracked, true, false, true),
+            (tracked, tracked, named, true, false, true),
+            (tracked, tracked, named, true, true, false),
+            (named, tracked, tracked, true, false, false),
+            (tracked, tracked, tracked, true, false, false),
+            (named, named, named, false, false, false),
+        ] {
+            let inner_pin = held_revision(&root, inner, Hash::default(), &[]).await;
+            let below = [("inner", inner, inner_pin)];
+            let pin = held_revision_on(&root, nested, Hash::default(), &below, nested_on).await;
+            let links = [("nested", nested, pin)];
+            let older = held_revision_on(&root, shared, Hash::default(), &links, older_on).await;
+            let newer = held_revision_on(&root, shared, older, &links, newer_on).await;
+            let (base, base_on, other) = if edits_older {
+                (older, older_on, newer)
+            } else {
+                (newer, newer_on, older)
+            };
+            let changed = changed_revision_on(&root, shared, base, &links, base_on).await;
+            let mut staged = vec![("edited", shared, changed), ("other", shared, other)];
+            if ahead {
+                let start = held_revision_on(&root, nested, pin, &below, nested_on).await;
+                staged.push(("nested", nested, start));
+            }
+
+            let starts = branch_starts(&root, &[], &staged, &[]).await;
+
+            let case = (older_on, newer_on, nested_on, edits_older, ahead);
+            if refused {
+                assert!(
+                    starts.as_ref().is_err_and(|err| err.is_invalid_arguments()),
+                    "{case:?}: {starts:?}"
+                );
+            } else {
+                let starts = starts.unwrap_or_else(|err| panic!("{case:?}: {err}"));
+                assert_eq!(start_in(&starts, shared), Some(newer), "{case:?}");
+            }
+        }
+    })
+    .await;
+}
+
+/// Links that form a cycle, all of them removed by uncommitted changes, give each repository one
+/// branch, at the newest of the pins the other branches link it at.
+#[tokio::test]
+async fn a_branch_over_removed_links_in_a_cycle_starts_each_repository_once() {
+    in_memory::run(async |root| {
+        let [outer, first, second] = [1, 2, 3].map(|byte| RepositoryId::from([byte; 16]));
+        let oldest = held_revision(&root, first, Hash::default(), &[]).await;
+        let second_pin =
+            held_revision(&root, second, Hash::default(), &[("first", first, oldest)]).await;
+        let first_pin =
+            held_revision(&root, first, oldest, &[("second", second, second_pin)]).await;
+        let base = held_revision(
+            &root,
+            outer,
+            Hash::default(),
+            &[("first", first, first_pin)],
+        )
+        .await;
+        let changed = changed_revision(&root, outer, base, &[]).await;
+
+        let starts = branch_starts(&root, &[], &[("outer", outer, changed)], &[])
+            .await
+            .expect("a cycle is cut");
+
+        assert_eq!(
+            starts,
+            [
+                (outer, base, "outer".to_string()),
+                (
+                    first,
+                    first_pin,
+                    "outer/first, outer/first/second/first".to_string()
+                ),
+                (second, second_pin, "outer/first/second".to_string()),
+            ]
+        );
+    })
+    .await;
+}
+
+/// A branch create asks the remote whether it holds a pin the local store doesn't record as held,
+/// and records the answer, so the next create over the pin asks nothing.
+#[tokio::test]
+async fn a_pin_the_remote_says_it_holds_is_asked_about_once() {
+    LORE_CONTEXT
+        .scope(setup_test_execution(), async {
+            let stores = crate::paged_remote::client_stores().await;
+            let pin = crate::branch::write_line(&stores.writer, Hash::default(), 1, 1).await[0];
+            let storage = Arc::new(HoldingStorage {
+                held: vec![pin],
+                ..HoldingStorage::default()
+            });
+            let remote = crate::paged_remote::PagedRemote::new(BranchId::default(), pin);
+            let link = crate::paged_remote::client_on_storage(
+                &stores,
+                Arc::new(remote),
+                vec![storage.clone()],
+            );
+            let linked = started_at(&link, (pin, 1), Hash::default(), branch_id()).await;
+
+            for _ in 0..2 {
+                branch::test_util::require_held_start(&in_memory::token(), &linked)
+                    .await
+                    .expect("the remote holds the pin");
+            }
+
+            assert_eq!(storage.asked.load(std::sync::atomic::Ordering::SeqCst), 1);
+        })
+        .await;
+}
+
+/// A branch create asks the remote for nothing where the local store records that the remote holds
+/// the start, and doesn't hold the metadata of it, which names the branch it was committed on.
+#[tokio::test]
+async fn a_start_recorded_as_held_without_its_metadata_takes_no_request() {
+    LORE_CONTEXT
+        .scope(setup_test_execution(), async {
+            let stores = crate::paged_remote::client_stores().await;
+            let pin = crate::branch::write_line(&stores.writer, Hash::default(), 1, 1).await[0];
+            let storage = Arc::new(HoldingStorage::default());
+            let remote = crate::paged_remote::PagedRemote::new(BranchId::default(), pin);
+            let link = crate::paged_remote::client_on_storage(
+                &stores,
+                Arc::new(remote),
+                vec![storage.clone()],
+            );
+            branch::push::mark_present_durable(&link, vec![Address::zero_context_hash(pin)]).await;
+            let linked = started_at(&link, (pin, 1), Hash::from_u64(5), branch_id()).await;
+
+            branch::test_util::require_held_start(&in_memory::token(), &linked)
+                .await
+                .expect("the store records the start as held");
+
+            assert_eq!(storage.asked.load(std::sync::atomic::Ordering::SeqCst), 0);
+        })
+        .await;
+}
+
+/// A branch that starts below the latest of the branch its start was committed on, which is ahead of
+/// the remote, takes one list of the remote's branch, at the number of the start, and no walk of the
+/// branch back to it. That branch is the one the start records, whichever the link follows, and the
+/// one the link follows where the start records none.
+#[tokio::test]
+async fn a_start_the_remotes_branch_has_moved_on_from_takes_one_list() {
+    use crate::paged_remote::Anchor;
+
+    LORE_CONTEXT
+        .scope(setup_test_execution(), async {
+            for recorded in [true, false] {
+                let stores = crate::paged_remote::client_stores().await;
+                let committed_on = branch_id();
+                let (metadata, followed) = if recorded {
+                    let named = crate::paged_remote::branch_metadata(&stores, committed_on).await;
+                    (named, branch_id())
+                } else {
+                    (Hash::default(), committed_on)
+                };
+                let start = crate::paged_remote::remote_revision_in(
+                    &stores.writer,
+                    1,
+                    Hash::default(),
+                    metadata,
+                )
+                .await;
+                let remote = Arc::new(
+                    crate::paged_remote::PagedRemote::new(committed_on, Hash::from_u64(9))
+                        .holding([&start])
+                        .page(
+                            Anchor::Number(1),
+                            vec![(1, start.signature)],
+                            Hash::default(),
+                        ),
+                );
+                let storage = Arc::new(HoldingStorage {
+                    held: vec![start.signature],
+                    ..HoldingStorage::default()
+                });
+                let link =
+                    crate::paged_remote::client_on_storage(&stores, remote.clone(), vec![storage]);
+                store_ahead(&stores.writer, committed_on, Hash::from_u64(10)).await;
+                let linked = started_at(&link, (start.signature, 1), metadata, followed).await;
+
+                branch::test_util::require_held_start(&in_memory::token(), &linked)
+                    .await
+                    .expect("the remote's branch has the start");
+
+                assert_eq!(
+                    remote.listed_anchors(),
+                    [Anchor::Number(1)],
+                    "the start records its branch: {recorded}"
+                );
+            }
+        })
+        .await;
+}
+
+/// A branch is refused where the remote lacks its start, or the revision below it where the branch
+/// of the start is ahead of the remote. The remote's branch is listed only for a start the remote
+/// holds below that branch's latest, and another revision it holds with the start's number doesn't
+/// stand in for the start.
+#[tokio::test]
+async fn a_start_is_refused_where_the_remote_lacks_it_or_a_revision_below_it() {
+    use crate::paged_remote::Anchor;
+
+    LORE_CONTEXT
+        .scope(setup_test_execution(), async {
+            for (holds_start, at_latest, listed) in [
+                (false, false, vec![]),
+                (true, true, vec![]),
+                (true, false, vec![Anchor::Number(3)]),
+            ] {
+                let stores = crate::paged_remote::client_stores().await;
+                let committed_on = branch_id();
+                crate::branch::store_repository_metadata(&stores.writer, committed_on).await;
+                let line = crate::branch::write_line(&stores.writer, Hash::default(), 1, 3).await;
+                let [base, unpushed, start] = line[..] else {
+                    panic!("a line of three revisions");
+                };
+                let metadata = crate::paged_remote::branch_metadata(&stores, committed_on).await;
+                let mut remote_line = Vec::new();
+                let mut parent = base;
+                for number in [2, 3] {
+                    let revision = crate::paged_remote::remote_revision_in(
+                        &stores.writer,
+                        number,
+                        parent,
+                        metadata,
+                    )
+                    .await;
+                    parent = revision.signature;
+                    remote_line.push(revision);
+                }
+                let remote = Arc::new(
+                    crate::paged_remote::PagedRemote::new(committed_on, parent)
+                        .metadata(metadata)
+                        .lacking_others()
+                        .holding(&remote_line)
+                        .page(Anchor::Number(3), vec![(3, parent)], Hash::default()),
+                );
+                let storage = Arc::new(HoldingStorage {
+                    held: [vec![base], vec![start; usize::from(holds_start)]].concat(),
+                    ..HoldingStorage::default()
+                });
+                let link =
+                    crate::paged_remote::client_on_storage(&stores, remote.clone(), vec![storage]);
+                let latest = if at_latest { start } else { Hash::from_u64(10) };
+                store_ahead(&stores.writer, committed_on, latest).await;
+                let linked = started_at(&link, (start, 3), Hash::default(), committed_on).await;
+
+                let refused =
+                    branch::test_util::require_held_start(&in_memory::token(), &linked).await;
+
+                assert!(
+                    refused
+                        .as_ref()
+                        .is_err_and(|err| err.is_invalid_arguments()),
+                    "holds the start: {holds_start}, lacks {unpushed}: {refused:?}"
+                );
+                assert_eq!(remote.listed_anchors(), listed);
+            }
+        })
+        .await;
+}
+
+/// Stores `latest` as the latest revision of `branch`, which is ahead of the remote.
+async fn store_ahead(repository: &Arc<RepositoryContext>, branch: BranchId, latest: Hash) {
+    branch::store_latest(
+        repository.clone(),
+        branch,
+        Hash::default(),
+        latest,
+        branch::BranchLatestStatus::Divergent,
+    )
+    .await
+    .expect("storing the branch's latest");
+}
+
+/// The branch a cascade starts at `pin`, numbered `number` with its metadata at `metadata`, in
+/// `link`, which one link that follows `followed` reaches.
+async fn started_at(
+    link: &Arc<RepositoryContext>,
+    (pin, number): (Hash, u64),
+    metadata: Hash,
+    followed: BranchId,
+) -> branch::CascadeRepository {
+    branch::test_util::cascade_start(ReachedRepository {
+        repository: link.id,
+        context: link.clone(),
+        reaches: vec![LinkReach {
+            branch: followed,
+            ..first_reach(link.id, pin, "linked")
+        }],
+        pins: vec![WalkedPin {
+            pin,
+            number,
+            metadata,
+            base: pin,
+            reconciles: false,
+            linked: Vec::new(),
+            followed: true,
+            pushed: false,
+        }],
+    })
+    .await
+    .expect("one link reaches the repository")
 }
 
 /// A revision a mount pins is the linked repository's even where the remote doesn't hold it.

@@ -8445,19 +8445,29 @@ void lore_auth_login_interactive_async(const struct lore_global_args_t *globals,
 // `id` names an archived branch restores it in the scope `scope` names, and without one the branch
 // keeps its scope.
 //
+// The call also creates the branch in each linked repository, except those linked with
+// `disable_branching` set and those that refuse the caller. Where the pins to start it at there
+// diverged, the remote lacks the revision it would start at or, as far as the local store knows,
+// one below it, or the branch couldn't hold an uncommitted change below a link, it completes with
+// `LORE_ERROR_CODE_INVALID_ARGUMENTS` and creates no branch. The branch is created in the layers
+// last: where that fails, the repository already has the branch, and a forced call has replaced
+// the old one.
+//
 // Where the call finds a branch with the name, it fails with
 // `LORE_ERROR_CODE_BRANCH_ALREADY_EXISTS`, unless the global `force` argument is set. It then
-// archives that branch, in the local store and, where it can, on the remote, and creates the new
-// one. Where the archive fails and the name is still taken, the call creates no branch and
-// completes with the code of the archive's failure, the local store's where both failed:
-// `LORE_ERROR_CODE_DELETE_PROTECTED` for a protected branch, `LORE_ERROR_CODE_DELETE_DEFAULT` for
-// the default branch, `LORE_ERROR_CODE_DELETE_CURRENT` for the current one, or the code the local
-// store or the remote failed with, such as `LORE_ERROR_CODE_NOT_AUTHORIZED`. Where only the remote
-// refuses, because it protects the branch, that code is `LORE_ERROR_CODE_INTERNAL`, with the
-// remote's message. Where the remote's archive fails and the name is free, as where the remote
-// can't be reached, the call creates the branch, and the remote may keep the old one. A forced
-// call can still fail with `LORE_ERROR_CODE_BRANCH_ALREADY_EXISTS`, as where `id` names a live
-// branch of another name, or where no archive failed and another branch took the name meanwhile.
+// checks the linked repositories as above, but not those of layers, before it archives anything.
+// It archives the branch with the name, in the local store and, where it can, on the remote, and
+// creates the new one. Where the archive fails and the name is still taken, the call creates no
+// branch and completes with the code of the archive's failure, the local store's where both
+// failed: `LORE_ERROR_CODE_DELETE_PROTECTED` for a protected branch,
+// `LORE_ERROR_CODE_DELETE_DEFAULT` for the default branch, `LORE_ERROR_CODE_DELETE_CURRENT` for
+// the current one, or the code the local store or the remote failed with, such as
+// `LORE_ERROR_CODE_NOT_AUTHORIZED`. Where only the remote refuses, because it protects the branch,
+// that code is `LORE_ERROR_CODE_INTERNAL`, with the remote's message. Where the remote's archive
+// fails and the name is free, as where the remote can't be reached, the call creates the branch,
+// and the remote may keep the old one. A forced call can still fail with
+// `LORE_ERROR_CODE_BRANCH_ALREADY_EXISTS`, as where `id` names a live branch of another name, or
+// where no archive failed and another branch took the name meanwhile.
 //
 // Where the call carries uncommitted edits to another branch, it logs a warning naming each file
 // with an edit marked dirty or staged whose lock the branch it leaves holds for the caller, with

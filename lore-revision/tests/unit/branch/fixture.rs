@@ -10,6 +10,7 @@ use lore_base::types::Fragment;
 use lore_base::types::Hash;
 use lore_revision::branch::*;
 use lore_revision::lore::*;
+use lore_revision::metadata::Metadata;
 use lore_revision::repository::RepositoryContext;
 use lore_revision::state::State;
 use lore_revision::state::allow_all_repositories;
@@ -98,6 +99,54 @@ pub(crate) async fn write_line(
         line.push(parent);
     }
     line
+}
+
+/// Store the repository's metadata, naming `default_branch` its default branch, and that branch's
+/// own, which planning a push reads.
+pub(crate) async fn store_repository_metadata(
+    repository: &Arc<RepositoryContext>,
+    default_branch: BranchId,
+) {
+    let mut metadata = Metadata::new();
+    for (key, value) in [
+        (lore_revision::repository::NAME, "pushed"),
+        (lore_revision::repository::DESCRIPTION, ""),
+        (lore_revision::repository::DEFAULT_BRANCH_NAME, "main"),
+        (lore_revision::repository::CREATOR, ""),
+    ] {
+        metadata
+            .set_string(key, value)
+            .expect("describing the repository");
+    }
+    metadata
+        .set_context(lore_revision::repository::DEFAULT_BRANCH, default_branch)
+        .expect("naming the default branch");
+    metadata
+        .set_u64(lore_revision::repository::CREATED, 0)
+        .expect("dating the repository");
+    let metadata = metadata
+        .serialize(repository.clone())
+        .await
+        .expect("writing the repository metadata");
+    lore_revision::repository::metadata_store_hash(repository.clone(), metadata)
+        .await
+        .expect("storing the repository metadata");
+
+    let mut branch_metadata = Metadata::new();
+    branch_metadata
+        .set_string("name", "main")
+        .expect("naming the branch");
+    let branch_metadata = branch_metadata
+        .serialize(repository.clone())
+        .await
+        .expect("writing the branch metadata");
+    lore_revision::branch::mutable_store_metadata(
+        repository.clone(),
+        default_branch,
+        branch_metadata,
+    )
+    .await
+    .expect("storing the branch metadata");
 }
 
 /// A repository on in-memory stores whose mutable store runs `hook` before each load, store,

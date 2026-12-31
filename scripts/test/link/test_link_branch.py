@@ -60,16 +60,20 @@ from link_helpers import (
     stage_a_parent_edit,
     stage_a_remount,
     update_link,
+    write_and_stage_under,
 )
 from lore_parsers import parse_complete_json, parse_jsonl, parse_status_json
 from lore_server import allocate_free_port, generate_server_config, lore_local_server
 from test_utils import (
+    assert_verifies,
     current_revision,
     link_entries,
     read_text,
     view_file,
     working_tree_files,
 )
+
+from lore import Lore
 
 pytestmark = pytest.mark.own_vfs(
     "links a repository, which a virtual clone does not hold"
@@ -949,6 +953,783 @@ def test_branch_created_over_a_staged_link_branches_the_linked_repository(
     parent.push()
 
     assert_link_follows_feature(parent, source)
+
+
+#: What a command's debug output says where it asked the remote which content it holds.
+CONTENT_QUERY = re.compile(r"Queried \d+ fragments")
+
+
+def assert_feature_starts_at(linked: Lore, revision: str):
+    """The remote's `feature` of `linked` is at `revision`, and `linked` switches to it."""
+    assert remote_branches_by_name(linked)["feature"]["latest"] == revision
+    linked.branch_switch("feature")
+    assert current_revision(linked) == revision
+
+
+def assert_first_commit_lands(parent: Lore, files: dict[str, str]):
+    """A commit of what `parent` stages on `feature` pushes, an instance cloned at the branch holds
+    `files`, and the state of `parent` verifies."""
+    parent.commit("First commit")
+    parent.push()
+    clone = parent.clone(branch="feature")
+    assert {path: read_text(clone, path) for path in files} == files
+    assert_verifies(parent)
+
+
+def name_release_inside_the_link(parent: Lore, nested: Lore, nested_mount: str):
+    """Pins the link at `nested_mount`, inside another link, to a branch `release` of `nested`,
+    committed and pushed."""
+    nested.branch_create("release")
+    nested.write_commit_push("Release", {"release.txt": "release\n"})
+    update_link(parent, nested_mount, pin="release@LATEST")
+    assert not link_tracks(parent, nested_mount), "the nested link must name release"
+
+
+def leave_an_unpushed_merge_inside_the_link(parent: Lore, branch: str = "main"):
+    """Merges a branch `topic` into `branch`, the current one, each with a change inside the link,
+    and doesn't push, which leaves the link at a merge revision the remote lacks."""
+    parent.branch_create("topic")
+    push_revision(parent, "Topic", {f"{DEFAULT_LINK_MOUNT}/topic.txt": "topic\n"})
+    parent.branch_switch(branch)
+    push_revision(parent, "Main", {f"{DEFAULT_LINK_MOUNT}/main.txt": "main\n"})
+    parent.branch_merge_start("topic", message="Merge topic")
+
+
+@pytest.mark.smoke
+@pytest.mark.parametrize(
+    ("link", "mark"),
+    [
+        (make_parent_with_link, Lore.stage),
+        (make_parent_with_link, Lore.dirty),
+        (stage_a_link_add, Lore.stage),
+        (stage_a_link_update, Lore.stage),
+    ],
+    ids=["staged", "dirty", "staged-on-an-added-link", "staged-on-an-updated-link"],
+)
+def test_branch_created_over_an_edit_inside_a_link_starts_the_linked_branch_below_it(
+    new_lore_repo, link, mark
+):
+    """A branch created over an uncommitted edit inside a link, staged or only marked dirty, on a
+    committed pin or one the user staged, starts the linked branch at the revision the edit was
+    made on, which the linked repository switches to. The edit stays uncommitted, and the first
+    commit takes it and pushes."""
+    parent, linked = link(new_lore_repo)
+    pin = link_pin_at(parent, DEFAULT_LINK_MOUNT)
+    edit = {f"{DEFAULT_LINK_MOUNT}/linked.txt": "edited\n"}
+    parent.write_files(edit)
+    mark(parent, list(edit))
+    assert link_pin_at(parent, DEFAULT_LINK_MOUNT) != pin, "the edit must move the pin"
+    before = parse_status_json(parent.status(json=True, unstaged=True))
+
+    output = parent.branch_create("feature", json=True)
+
+    [created] = parse_jsonl(output, "linkBranchCreate")
+    assert (created["revision"], created["reused"]) == (pin, False)
+    assert_feature_starts_at(linked, pin)
+    assert parse_status_json(parent.status(json=True, unstaged=True)) == before
+    parent.stage(list(edit))
+    assert_first_commit_lands(parent, edit)
+
+
+@pytest.mark.smoke
+@pytest.mark.parametrize("nested_branch", ["main", "release"])
+def test_branch_created_over_edits_inside_nested_links_starts_each_branch_below_them(
+    new_lore_repo, nested_branch
+):
+    """A branch created over edits inside a link and a link nested in it starts the branch in each
+    linked repository at the revision its edit was made on. A nested link on another branch moves
+    onto the new one in a revision the outer link's edit is rebased onto. The edits stay staged,
+    and the first commit takes both and pushes."""
+    parent, b, c, b_mount, nested_mount = build_nested_link_repos_at(
+        new_lore_repo, "deps/vendor", "inner/nested"
+    )
+    if nested_branch == "release":
+        name_release_inside_the_link(parent, c, nested_mount)
+    pins = [link_pin_at(parent, mount) for mount in (b_mount, nested_mount)]
+    edits = {
+        f"{b_mount}/b-root.txt": "edited in B\n",
+        f"{nested_mount}/c-data/inner.txt": "edited in C\n",
+    }
+    parent.write_files(edits)
+    parent.stage(list(edits))
+
+    parent.branch_create("feature")
+
+    for linked, pin in zip((b, c), pins, strict=True):
+        assert_feature_starts_at(linked, pin)
+    assert link_tracks(parent, nested_mount), (
+        "the nested link must follow the new branch"
+    )
+    staged = parse_status_json(parent.status(json=True))
+    assert sorted(entry["path"] for entry in staged) == sorted(edits)
+    assert_first_commit_lands(parent, edits)
+    messages = [
+        revision.message for revision in b.clone(branch="feature").history(length=3)
+    ]
+    repinned = any("Repin links onto branch feature" in message for message in messages)
+    assert repinned == (nested_branch == "release"), messages
+
+
+@pytest.mark.smoke
+def test_branch_created_over_an_edit_through_one_of_two_mounts_starts_at_their_pin(
+    new_lore_repo,
+):
+    """A repository mounted twice, edited through one mount alone, gets one branch at the
+    revision both mounts pinned before the edit, and the first commit pushes."""
+    parent = make_repo(new_lore_repo, {"parent.txt": "parent content\n"})
+    linked = make_repo(
+        new_lore_repo, {"a/linked.txt": "linked\n", "b/linked.txt": "linked\n"}
+    )
+    for name in ("a", "b"):
+        add_a_link(parent, linked, f"/{name}", link_path=f"vendor/{name}")
+    pin = link_pin_at(parent, "vendor/a")
+    edit = {"vendor/a/linked.txt": "edited\n"}
+    parent.write_files(edit)
+    parent.stage(list(edit))
+
+    parent.branch_create("feature")
+
+    assert_feature_starts_at(linked, pin)
+    assert_first_commit_lands(parent, edit | {"vendor/b/linked.txt": "linked\n"})
+
+
+@pytest.mark.smoke
+def test_branch_created_over_an_edit_through_one_of_two_nested_links_starts_at_their_pin(
+    new_lore_repo,
+):
+    """A repository two linked repositories link, edited through one of them alone, gets one
+    branch at the revision both links pinned before the edit, and the first commit pushes."""
+    parent, shared = make_parent_reaching_shared_twice(new_lore_repo)
+    pin = link_pin_at(parent, "first/shared")
+    edit = {"first/shared/shared.txt": "edited\n"}
+    parent.write_files(edit)
+    parent.stage(list(edit))
+
+    parent.branch_create("feature")
+
+    assert_feature_starts_at(shared, pin)
+    assert_first_commit_lands(
+        parent, edit | {"second/shared/shared.txt": "shared content\n"}
+    )
+
+
+@pytest.mark.smoke
+@pytest.mark.parametrize("nested_branch", [None, "main", "release"])
+@pytest.mark.parametrize("finish", ["commit", "abort"])
+def test_branch_created_over_a_merge_pending_inside_a_link_finishes_it(
+    new_lore_repo, finish, nested_branch
+):
+    """A branch created while a merge of the diverged history of a link's branch is pending inside
+    the link, which holds a nested link or none, starts the linked branch at the pin the link held
+    before the merge. On the new branch the merge commits and pushes, or aborts, after which an
+    edit through the link does."""
+    mounts = ["deps/vendor"]
+    if nested_branch is None:
+        parent, b = make_parent_with_link(
+            new_lore_repo, mounts[0], {"b-root.txt": "content from repository B\n"}
+        )
+    else:
+        parent, b, c, _b_mount, nested_mount = build_nested_link_repos_at(
+            new_lore_repo, mounts[0], "inner/nested"
+        )
+        mounts.append(nested_mount)
+        if nested_branch == "release":
+            name_release_inside_the_link(parent, c, nested_mount)
+    b_mount = mounts[0]
+    b.sync()
+    b.write_commit_push("Upstream", {"upstream.txt": "upstream\n"})
+    commit_through_mount(parent, {"local.txt": "local\n"}, b_mount)
+    pin = link_pin_at(parent, b_mount)
+    parent.branch_merge_start("main", link=b_mount, no_commit=True)
+
+    parent.branch_create("feature")
+
+    assert_feature_starts_at(b, pin)
+    assert all(link_tracks(parent, mount) for mount in mounts)
+    held = {"local.txt": "local\n"}
+    if finish == "commit":
+        held["upstream.txt"] = "upstream\n"
+    else:
+        parent.branch_merge_abort(link=b_mount)
+        assert_nothing_staged(parent)
+        held["b-root.txt"] = "edited\n"
+        write_and_stage_under(parent, {"b-root.txt": "edited\n"}, b_mount)
+    assert_first_commit_lands(
+        parent, {f"{b_mount}/{path}": text for path, text in held.items()}
+    )
+
+
+@pytest.mark.smoke
+@pytest.mark.parametrize("nested_branch", ["main", "release"])
+def test_branch_created_over_a_nested_link_removed_from_an_added_link_reaches_it(
+    new_lore_repo, nested_branch
+):
+    """A branch created over a link the user staged, with a link nested in it removed again but not
+    committed, starts the branch in the nested repository too, which the revision the linked branch
+    starts at still links. The nested link, added back, follows the new branch, and an edit through
+    it commits and pushes."""
+    parent = make_repo(new_lore_repo, {"parent.txt": "parent\n"})
+    nested = make_repo(new_lore_repo, {"nested.txt": "nested\n"})
+    linked = make_repo(new_lore_repo, {"linked.txt": "linked\n"})
+    add_a_link(linked, nested, link_path="nested")
+    if nested_branch == "release":
+        name_release_inside_the_link(linked, nested, "nested")
+    nested_pin = link_pin_at(linked, "nested")
+    pin = current_revision(linked)
+    parent.link_add("vendor", linked.get_id(), "/")
+    parent.link_remove("vendor/nested")
+
+    parent.branch_create("feature")
+
+    assert_feature_starts_at(linked, pin)
+    assert_feature_starts_at(nested, nested_pin)
+    parent.link_add("vendor/nested", nested.get_id(), "/")
+    assert link_tracks(parent, "vendor/nested")
+    edit = {"vendor/nested/nested.txt": "edited\n"}
+    parent.write_files(edit)
+    parent.stage(list(edit))
+    assert_first_commit_lands(parent, edit)
+
+
+@pytest.mark.smoke
+@pytest.mark.parametrize("nested_branch", ["main", "release"])
+def test_branch_created_over_a_pending_merge_that_removes_a_nested_link_reaches_it(
+    new_lore_repo, nested_branch
+):
+    """A branch created while a merge that removes a nested link is pending inside a link starts the
+    branch in the nested repository too, which the pin the link held before the merge still links
+    and the parent's committed revision doesn't reach. Once the merge is aborted the nested link
+    follows the new branch, and an edit through it commits and pushes."""
+    parent, linked = make_parent_with_link(new_lore_repo, "vendor")
+    nested = make_repo(new_lore_repo, {"nested.txt": "nested\n"})
+    add_a_link(linked, nested, link_path="nested")
+    if nested_branch == "release":
+        name_release_inside_the_link(linked, nested, "nested")
+    nested_pin = link_pin_at(linked, "nested")
+    parent.link_update("vendor")
+    parent.write_files({"vendor/local.txt": "local\n"})
+    parent.stage("vendor/local.txt")
+    parent.commit("Local", link="vendor")
+    remove_link(linked, "nested")
+    pin = link_pin_at(parent, "vendor")
+    parent.branch_merge_start("main", link="vendor", no_commit=True)
+
+    parent.branch_create("feature")
+
+    assert_feature_starts_at(linked, pin)
+    assert_feature_starts_at(nested, nested_pin)
+    parent.branch_merge_abort(link="vendor")
+    assert link_tracks(parent, "vendor/nested")
+    edit = {"vendor/nested/nested.txt": "edited\n"}
+    parent.write_files(edit)
+    parent.stage(list(edit))
+    assert_first_commit_lands(parent, edit)
+
+
+@pytest.mark.smoke
+def test_branch_created_over_a_removed_nested_link_starts_at_the_pin_the_linked_branch_holds(
+    new_lore_repo,
+):
+    """A nested link that a pending merge removes, held at diverged pins by the link's pin before
+    the merge and by the one the parent committed, gets its branch at the former, which the linked
+    branch starts at, and is reported once."""
+    nested = make_repo(new_lore_repo, {"nested.txt": "nested\n"})
+    nested.branch_create("release")
+    released = push_revision(nested, "Release", {"release.txt": "release\n"})
+    nested.branch_switch("main")
+    push_revision(nested, "Main", {"main.txt": "main\n"})
+    linked = make_repo(new_lore_repo, {"linked.txt": "linked\n"})
+    add_a_link(linked, nested, link_path="nested")
+    parent = make_repo(new_lore_repo, {"parent.txt": "parent\n"})
+    add_a_link(parent, linked, link_path="vendor")
+    update_link(linked, "nested", pin="release@LATEST")
+    parent.link_update("vendor")
+    parent.write_files({"vendor/local.txt": "local\n"})
+    parent.stage("vendor/local.txt")
+    parent.commit("Local", link="vendor")
+    remove_link(linked, "nested")
+    pin = link_pin_at(parent, "vendor")
+    parent.branch_merge_start("main", link="vendor", no_commit=True)
+
+    output = parent.branch_create("feature", json=True)
+
+    assert_feature_starts_at(linked, pin)
+    assert_feature_starts_at(nested, released)
+    created = parse_jsonl(output, "linkBranchCreate")
+    assert sorted(entry["linkPath"] for entry in created) == ["vendor", "vendor/nested"]
+
+
+@pytest.mark.smoke
+def test_branch_created_over_a_link_removed_from_two_links_starts_where_both_can_follow(
+    new_lore_repo,
+):
+    """A repository linked from a committed link and from one only added, removed again below both
+    but not committed, gets its branch at the newer of the two pins. Added back below the link at
+    that pin, it takes an edit that commits and pushes."""
+    nested = make_repo(new_lore_repo, {"nested.txt": "nested\n"})
+    first = make_repo(new_lore_repo, {"first.txt": "first\n"})
+    add_a_link(first, nested, link_path="nested")
+    nested.write_commit_push("Advance", {"advanced.txt": "advanced\n"})
+    second = make_repo(new_lore_repo, {"second.txt": "second\n"})
+    add_a_link(second, nested, link_path="nested")
+    newest = link_pin_at(second, "nested")
+    assert link_pin_at(first, "nested") != newest, "the links must pin two revisions"
+    parent = make_repo(new_lore_repo, {"parent.txt": "parent\n"})
+    add_a_link(parent, first, link_path="first")
+    parent.link_add("second", second.get_id(), "/")
+    parent.link_remove("first/nested")
+    parent.link_remove("second/nested")
+
+    parent.branch_create("feature")
+
+    assert_feature_starts_at(nested, newest)
+    parent.link_add("second/nested", nested.get_id(), "/")
+    edit = {"second/nested/nested.txt": "edited\n"}
+    parent.write_files(edit)
+    parent.stage(list(edit))
+    assert_first_commit_lands(parent, edit)
+
+
+@pytest.mark.smoke
+def test_branch_created_over_a_link_removed_beside_a_kept_one_starts_where_both_can_follow(
+    new_lore_repo,
+):
+    """A repository two committed links reach, removed below the link at the newer pin but not
+    committed, gets its branch at that pin, which the branch of the repository holding the link
+    still links. Once the removal is undone, an edit through that link commits and pushes, from the
+    instance and from another that never saw the removal."""
+    parent, shared = make_parent_reaching_shared_twice(new_lore_repo)
+    shared.write_commit_push("Advance", {"advanced.txt": "advanced\n"})
+    update_link(parent, "second/shared")
+    newest = link_pin_at(parent, "second/shared")
+    assert link_pin_at(parent, "first/shared") != newest, (
+        "the links must pin two revisions"
+    )
+    parent.link_remove("second/shared")
+
+    parent.branch_create("feature")
+
+    assert_feature_starts_at(shared, newest)
+    parent.unstage("second/shared")
+    parent.reset("second/shared")
+    assert link_tracks(parent, "second/shared")
+    parent.push()
+    for repo, text in ((parent.clone(branch="feature"), "clone\n"), (parent, "edit\n")):
+        repo.sync()
+        edit = {"second/shared/shared.txt": text}
+        repo.write_files(edit)
+        repo.stage(list(edit))
+        assert_first_commit_lands(repo, edit)
+
+
+@pytest.mark.smoke
+def test_branch_create_over_a_link_removed_at_diverged_pins_waits_for_the_commit(
+    new_lore_repo,
+):
+    """A repository linked at diverged pins by two linked repositories, removed again below both
+    but not committed, refuses the create, a dry run or not, and gives no repository the branch.
+    Once the removals are committed the create passes, and leaves it out."""
+    nested = make_repo(new_lore_repo, {"nested.txt": "nested\n"})
+    nested.branch_create("release")
+    push_revision(nested, "Release", {"release.txt": "release\n"})
+    nested.branch_switch("main")
+    push_revision(nested, "Main", {"main.txt": "main\n"})
+    parent = make_repo(new_lore_repo, {"parent.txt": "parent\n"})
+    linked = {}
+    for name, pin in (("first", "main@LATEST"), ("second", "release@LATEST")):
+        linked[name] = make_repo(new_lore_repo, {f"{name}.txt": f"{name}\n"})
+        add_a_link(linked[name], nested, link_path="nested", pin=pin)
+        parent.link_add(name, linked[name].get_id(), "/")
+        parent.link_remove(f"{name}/nested")
+    repositories = (parent, nested, *linked.values())
+
+    for options in ({"dry_run": True}, {}):
+        with pytest.raises(LoreException) as refused:
+            parent.branch_create("feature", **options)
+        assert refused.value.returncode == INVALID_ARGUMENTS, str(refused.value)
+        assert not any(remote_branch_ids(repo, "feature") for repo in repositories)
+
+    parent.commit("Add the links without the nested one")
+    parent.push()
+    parent.branch_create("feature")
+    created = [bool(remote_branch_ids(repo, "feature")) for repo in linked.values()]
+    assert created == [True, True]
+    assert not remote_branch_ids(nested, "feature")
+
+
+@pytest.mark.smoke
+def test_link_merge_aborted_on_a_branch_created_over_it_leaves_the_link_on_the_branch(
+    new_lore_repo,
+):
+    """A branch created over a merge of another branch pending inside a link stages nothing more,
+    and aborting the merge on it puts the link back at the revision the new branch pins, which
+    the create moved to repin a link nested in it, so the next commit through the link pushes."""
+    parent, _b, c, b_mount, nested_mount = build_nested_link_repos_at(
+        new_lore_repo, "deps/vendor", "inner/nested"
+    )
+    parent.branch_create("topic")
+    push_revision(parent, "Topic", {f"{b_mount}/topic.txt": "topic\n"})
+    parent.branch_switch("main")
+    name_release_inside_the_link(parent, c, nested_mount)
+    parent.branch_merge_start("topic", link=b_mount, no_commit=True)
+    staged = parse_status_json(parent.status(json=True))
+
+    parent.branch_create("feature")
+
+    assert parse_status_json(parent.status(json=True)) == staged
+    parent.branch_merge_abort(link=b_mount)
+    assert_nothing_staged(parent)
+    write_and_stage_under(parent, {"b-root.txt": "edited\n"}, b_mount)
+    assert_first_commit_lands(parent, {f"{b_mount}/b-root.txt": "edited\n"})
+
+
+@pytest.mark.smoke
+def test_link_merge_aborted_below_another_link_leaves_every_link_on_the_branch(
+    new_lore_repo,
+):
+    """A merge pending inside a nested link, over which a branch create repinned a link nested
+    deeper, puts the nested link back at the revision the new branch pins when it's aborted:
+    nothing stays staged, every link follows the branch, and the next commit pushes."""
+    parent, _b, _c, b_mount, nested_mount = build_nested_link_repos_at(
+        new_lore_repo, "one", "two"
+    )
+    d = make_repo(new_lore_repo, {"d.txt": "content from repository D\n"})
+    deepest_mount = f"{nested_mount}/three"
+    add_a_link(parent, d, link_path=deepest_mount)
+    parent.branch_create("topic")
+    push_revision(parent, "Topic", {f"{nested_mount}/topic.txt": "topic\n"})
+    parent.branch_switch("main")
+    name_release_inside_the_link(parent, d, deepest_mount)
+    parent.branch_merge_start("topic", link=nested_mount, no_commit=True)
+
+    parent.branch_create("feature")
+    parent.branch_merge_abort(link=nested_mount)
+
+    assert_nothing_staged(parent)
+    mounts = (b_mount, nested_mount, deepest_mount)
+    assert [link_tracks(parent, mount) for mount in mounts] == [True] * 3
+    write_and_stage_under(parent, {"d.txt": "edited\n"}, deepest_mount)
+    assert_first_commit_lands(parent, {f"{deepest_mount}/d.txt": "edited\n"})
+
+
+@pytest.mark.smoke
+def test_branch_create_over_an_unpushed_merge_inside_a_link_is_refused_until_it_is_pushed(
+    new_lore_repo,
+):
+    """A merge that merges a linked repository uploads nothing, so a branch create over it, which
+    asks the remote for the pin, is refused until it's pushed."""
+    parent, linked = make_parent_with_link(new_lore_repo)
+    leave_an_unpushed_merge_inside_the_link(parent)
+
+    with pytest.raises(LoreException) as refused:
+        parent.branch_create("feature", debug=True)
+    assert refused.value.returncode == INVALID_ARGUMENTS, str(refused.value)
+    assert CONTENT_QUERY.search(str(refused.value))
+
+    parent.push()
+    parent.branch_create("feature")
+    assert_feature_starts_at(linked, link_pin_at(parent, DEFAULT_LINK_MOUNT))
+
+
+def a_commit_on_an_unpushed_merge(new_lore_repo) -> tuple[Lore, Lore, str, Lore]:
+    """A parent whose link is at an online commit made on an unpushed merge, the linked repository,
+    the mount, and the instance whose push uploads the merge."""
+    parent, linked = make_parent_with_link(new_lore_repo)
+    leave_an_unpushed_merge_inside_the_link(parent)
+    commit_through_mount(parent, {"online.txt": "online\n"})
+    return parent, linked, DEFAULT_LINK_MOUNT, parent
+
+
+def a_commit_on_an_unpushed_repin(new_lore_repo) -> tuple[Lore, Lore, str, Lore]:
+    """[`a_commit_on_an_unpushed_merge`], on what a branch create wrote to repin a nested link."""
+    parent, b, c, b_mount, nested_mount = build_nested_link_repos_at(
+        new_lore_repo, "vendor", "nested"
+    )
+    name_release_inside_the_link(parent, c, nested_mount)
+    parent.branch_create("topic")
+    commit_through_mount(parent, {"online.txt": "online\n"}, b_mount)
+    return parent, b, b_mount, parent
+
+
+def a_commit_on_an_offline_one(new_lore_repo, store: str) -> tuple[Lore, Lore, str, Lore]:
+    """[`a_commit_on_an_unpushed_merge`], on a commit made offline in an instance of the linked
+    repository that shares its store with the parent."""
+    origin, linked = make_parent_with_link(new_lore_repo)
+    author, parent = (
+        repo.clone(use_shared_store=True, shared_store_path=store) for repo in (linked, origin)
+    )
+    author.write_commit_push("Offline", {"linked.txt": "offline\n"}, offline=True)
+    author.write_files({"online.txt": "online\n"})
+    author.stage("online.txt")
+    author.commit("Online")
+    parent.link_update(DEFAULT_LINK_MOUNT, pin=current_revision(author))
+    return parent, linked, DEFAULT_LINK_MOUNT, author
+
+
+def a_commit_on_an_unpushed_merge_of_another_branch(
+    new_lore_repo,
+) -> tuple[Lore, Lore, str, Lore]:
+    """[`a_commit_on_an_unpushed_merge`], pinned by hand on a branch other than the one the commit
+    was made on."""
+    parent = make_repo(new_lore_repo, {DEFAULT_PARENT_FILE: "parent\n"})
+    linked = make_repo(new_lore_repo, {"linked.txt": "linked\n"})
+    parent.branch_create("other")
+    parent.push()
+    parent.branch_switch("main")
+    parent.link_add(DEFAULT_LINK_MOUNT, linked.get_id(), "/")
+    parent.commit("Add link")
+    parent.push()
+    leave_an_unpushed_merge_inside_the_link(parent)
+    commit_through_mount(parent, {"online.txt": "online\n"})
+    pin = link_pin_at(parent, DEFAULT_LINK_MOUNT)
+    parent.branch_switch("other")
+    parent.link_add(DEFAULT_LINK_MOUNT, linked.get_id(), "/", pin=pin)
+    return parent, linked, DEFAULT_LINK_MOUNT, parent
+
+
+def a_commit_above_an_unpushed_merge_on_a_merged_branch(
+    new_lore_repo,
+) -> tuple[Lore, Lore, str, Lore]:
+    """[`a_commit_on_an_unpushed_merge`], where the branch merged holds an unpushed merge too."""
+    parent, linked = make_parent_with_link(new_lore_repo)
+    parent.branch_create("side")
+    leave_an_unpushed_merge_inside_the_link(parent, "side")
+    parent.branch_switch("main")
+    push_revision(parent, "Again", {f"{DEFAULT_LINK_MOUNT}/again.txt": "again\n"})
+    parent.branch_merge_start("side", message="Merge side")
+    commit_through_mount(parent, {"online.txt": "online\n"})
+    return parent, linked, DEFAULT_LINK_MOUNT, parent
+
+
+@pytest.mark.smoke
+@pytest.mark.parametrize(
+    "below", ["merge", "repin", "offline", "other-branch", "merged-branch"]
+)
+def test_branch_create_over_a_commit_on_an_unpushed_revision_is_refused_until_it_is_pushed(
+    new_lore_repo, scratch_dir, below
+):
+    """An online commit uploads itself and not the revisions below it, so a branch create over one
+    made on an unpushed revision is refused, a dry run or not, until the branch the refusal names
+    is pushed. Another instance then reads the linked branch and its history."""
+    if below == "offline":
+        store = str(scratch_dir("store"))
+        made = a_commit_on_an_offline_one(new_lore_repo, store)
+    else:
+        made = {
+            "merge": a_commit_on_an_unpushed_merge,
+            "repin": a_commit_on_an_unpushed_repin,
+            "other-branch": a_commit_on_an_unpushed_merge_of_another_branch,
+            "merged-branch": a_commit_above_an_unpushed_merge_on_a_merged_branch,
+        }[below](new_lore_repo)
+    parent, linked, mount, author = made
+
+    for options in ({"dry_run": True}, {}):
+        with pytest.raises(LoreException) as refused:
+            parent.branch_create("feature", **options)
+        assert refused.value.returncode == INVALID_ARGUMENTS, str(refused.value)
+        assert not remote_branch_ids(linked, "feature")
+
+    named = re.search(r"Push branch (\S+) of", str(refused.value))
+    author.push(named.group(1))
+    parent.branch_create("feature")
+    clone = linked.clone(branch="feature")
+    assert current_revision(clone) == link_pin_at(parent, mount)
+    assert len(clone.history()) > 2, "the history below the start must read"
+
+
+@pytest.mark.smoke
+def test_a_forced_branch_create_over_a_pin_the_remote_lacks_keeps_the_branch_it_replaces(
+    new_lore_repo,
+):
+    """A forced create that the remote's lack of a pin refuses, a dry run or not, leaves the
+    branch it was to replace as it is, here and on the remote."""
+    parent, _linked = make_parent_with_link(new_lore_repo)
+    parent.branch_create("feature")
+    push_revision(parent, "On feature", {"feature.txt": "feature\n"})
+    replaced = parent.branch_info("feature")
+    parent.branch_switch("main")
+    leave_an_unpushed_merge_inside_the_link(parent)
+
+    for options in ({"dry_run": True}, {}):
+        with pytest.raises(LoreException) as refused:
+            parent.branch_create("feature", force=True, **options)
+        assert refused.value.returncode == INVALID_ARGUMENTS, str(refused.value)
+
+    kept = parent.branch_info("feature")
+    assert (kept.id, kept.local_latest) == (replaced.id, replaced.local_latest)
+    assert remote_branch_ids(parent, "feature") == [replaced.id]
+
+
+@pytest.mark.smoke
+@pytest.mark.parametrize("change", ["none", "link update", "commit"])
+def test_branch_create_over_a_pin_the_store_knows_asks_the_remote_for_no_content(
+    new_lore_repo, change
+):
+    """A branch create over a link asks the remote whether it holds the pin only where the local
+    store doesn't record that it does, which a fetch, a link update and an online commit do."""
+    origin, linked = make_parent_with_link(new_lore_repo)
+    linked.write_commit_push("Advance", {"advanced.txt": "advanced\n"})
+    parent = origin.clone()
+    if change == "link update":
+        parent.link_update(DEFAULT_LINK_MOUNT)
+    elif change == "commit":
+        commit_through_mount(parent, {"linked.txt": "edited\n"})
+
+    output = parent.branch_create("feature", debug=True)
+
+    assert remote_branch_ids(linked, "feature"), "the linked branch must be created"
+    assert not CONTENT_QUERY.search(output)
+
+
+@pytest.mark.smoke
+def test_branch_created_over_an_edit_below_an_older_pin_starts_at_the_newest_pin(
+    new_lore_repo,
+):
+    """A repository two linked repositories link at different revisions, edited through the link
+    at the older one, gets its branch at the newer one, and the edit stays staged. Its commit
+    leaves that line, so it pushes once the branch is merged into the link, as no link below makes
+    the create write a revision on the branch."""
+    parent, shared = make_parent_reaching_shared_twice(new_lore_repo)
+    shared.write_commit_push("Advance", {"advanced.txt": "advanced\n"})
+    update_link(parent, "second/shared")
+    newest = link_pin_at(parent, "second/shared")
+    assert link_pin_at(parent, "first/shared") != newest, (
+        "the links must pin two revisions"
+    )
+    write_and_stage_under(parent, {"shared.txt": "edited\n"}, "first/shared")
+    staged = parse_status_json(parent.status(json=True))
+
+    parent.branch_create("feature")
+
+    assert_feature_starts_at(shared, newest)
+    assert parse_status_json(parent.status(json=True)) == staged
+    parent.commit("First commit")
+    with pytest.raises(LinkDivergedError):
+        parent.push()
+    parent.branch_merge_start("feature", message="Merge feature", link="first/shared")
+    parent.push()
+    held = mounted_files(parent.clone(branch="feature"), "first/shared")
+    assert held == {"shared.txt": "edited\n", "advanced.txt": "advanced\n"}
+
+
+@pytest.mark.smoke
+def test_branch_create_over_an_edit_below_an_older_pin_is_refused_where_it_repins_a_nested_link(
+    new_lore_repo,
+):
+    """A repository linked at two revisions that link another on a branch they name, edited through
+    the link at the older one, refuses a branch create, a dry run or not: the create writes a
+    revision above the newer one, and the commit of the edit could join no line that holds it. Once
+    both links pin one revision the create goes through, and the commit of the edit pushes."""
+    parent, shared = make_parent_reaching_shared_twice(new_lore_repo)
+    deep = make_repo(new_lore_repo, {"deep.txt": "deep\n"})
+    add_a_link(shared, deep, link_path="deep")
+    name_release_inside_the_link(shared, deep, "deep")
+    for name in ("first", "second"):
+        update_link(parent, f"{name}/shared")
+    older = link_pin_at(parent, "first/shared")
+    shared.write_commit_push("Advance", {"advanced.txt": "advanced\n"})
+    update_link(parent, "second/shared")
+    write_and_stage_under(parent, {"shared.txt": "edited\n"}, "first/shared")
+
+    for options in ({"dry_run": True}, {}):
+        with pytest.raises(LoreException) as refused:
+            parent.branch_create("feature", **options)
+        assert refused.value.returncode == INVALID_ARGUMENTS, str(refused.value)
+        for repo in (shared, deep):
+            assert not remote_branch_ids(repo, "feature")
+
+    parent.link_update("second/shared", pin=older)
+    parent.branch_create("feature")
+    parent.commit("First commit")
+    parent.push()
+    clone = parent.clone(branch="feature")
+    assert mounted_files(clone, "first/shared")["shared.txt"] == "edited\n"
+    assert link_tracks(clone, "first/shared/deep")
+
+
+@pytest.mark.smoke
+def test_branch_create_over_a_link_an_unpushed_create_repinned_is_refused_until_it_is_pushed(
+    new_lore_repo,
+):
+    """A branch create that moves a nested link onto its branch writes a revision of the outer
+    linked repository and uploads nothing, so another create over it is refused until the
+    branch is pushed."""
+    parent, b, c, b_mount, nested_mount = build_nested_link_repos_at(
+        new_lore_repo, "vendor", "nested"
+    )
+    name_release_inside_the_link(parent, c, nested_mount)
+    parent.branch_create("feature")
+
+    with pytest.raises(LoreException) as refused:
+        parent.branch_create("next")
+    assert refused.value.returncode == INVALID_ARGUMENTS, str(refused.value)
+
+    parent.push()
+    parent.branch_create("next")
+    assert remote_branches_by_name(b)["next"]["latest"] == link_pin_at(parent, b_mount)
+
+
+@pytest.mark.smoke
+@pytest.mark.parametrize("edited", [False, True], ids=["clean", "edited"])
+def test_branch_create_over_a_pin_the_remote_lacks_is_refused_until_it_is_pushed(
+    new_lore_repo, scratch_dir, edited
+):
+    """A branch created over a link to a revision the linked repository committed offline, with an
+    edit made on it or without, is refused, in a dry run too, and creates no branch. Once the
+    linked repository's branch is pushed, the create starts the linked branch at that revision."""
+    origin, linked_origin = make_parent_with_link(new_lore_repo)
+    store = str(scratch_dir("store"))
+    linked, parent = (
+        repo.clone(use_shared_store=True, shared_store_path=store)
+        for repo in (linked_origin, origin)
+    )
+    linked.write_commit_push(
+        "Commit offline", {"linked.txt": "offline\n"}, offline=True
+    )
+    pin = current_revision(linked)
+    parent.link_update(DEFAULT_LINK_MOUNT, pin=pin)
+    if edited:
+        parent.write_files({f"{DEFAULT_LINK_MOUNT}/new.txt": "new\n"})
+        parent.stage(f"{DEFAULT_LINK_MOUNT}/new.txt")
+
+    for options in ({"dry_run": True}, {}):
+        with pytest.raises(LoreException) as refused:
+            parent.branch_create("feature", **options)
+        assert refused.value.returncode == INVALID_ARGUMENTS, str(refused.value)
+    assert parent.branch_info().name == "main"
+    assert remote_branch_ids(linked_origin, "feature") == []
+
+    linked.push()
+    parent.branch_create("feature")
+
+    assert_feature_starts_at(linked_origin, pin)
+    assert_first_commit_lands(parent, {f"{DEFAULT_LINK_MOUNT}/linked.txt": "offline\n"})
+
+
+@pytest.mark.smoke
+def test_branch_create_over_a_pin_the_remote_lacks_reuses_the_linked_branch(
+    new_lore_repo, scratch_dir
+):
+    """A branch created over a link to a revision committed offline isn't refused where the linked
+    repository holds a branch of its ID already, which it reuses at that branch's latest."""
+    origin, linked_origin = make_parent_with_link(new_lore_repo)
+    branch_id = "7a1b2c3d4e5f60718293a4b5c6d7e8f9"
+    linked_origin.branch_create("feature", id=branch_id)
+    latest = push_revision(linked_origin, "On feature", {"feature.txt": "feature\n"})
+    store = str(scratch_dir("store"))
+    linked, parent = (
+        repo.clone(branch="main", use_shared_store=True, shared_store_path=store)
+        for repo in (linked_origin, origin)
+    )
+    linked.write_commit_push(
+        "Commit offline", {"linked.txt": "offline\n"}, offline=True
+    )
+    parent.link_update(DEFAULT_LINK_MOUNT, pin=current_revision(linked))
+
+    output = parent.branch_create("feature", id=branch_id, json=True)
+
+    [reused] = parse_jsonl(output, "linkBranchCreate")
+    assert (reused["revision"], reused["reused"]) == (latest, True)
 
 
 @pytest.mark.smoke

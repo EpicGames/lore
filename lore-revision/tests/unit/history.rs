@@ -783,7 +783,8 @@ mod find_branch_point {
     /// A line that reaches a revision the store lacks asks the remote for it once the other line
     /// walks below the lowest numbered revision it holds without meeting it, and the store reads of
     /// the walk are those of a walk that asks at once: one per revision walked, and one for
-    /// revision 11, which only the remote holds. Here the lines meet at revision 10, below 11.
+    /// revision 11, which only the remote holds. The state of that revision, which the remote's page
+    /// carries, is put without a query. Here the lines meet at revision 10, below 11.
     #[tokio::test]
     async fn a_deferred_walk_that_still_asks_reads_the_store_as_a_walk_that_asks_at_once() {
         for left_asks in [true, false] {
@@ -827,7 +828,7 @@ mod find_branch_point {
                 counting.take_reads(),
                 Reads {
                     payloads: 50,
-                    queries: 1
+                    queries: 0
                 },
                 "left line asking: {left_asks}"
             );
