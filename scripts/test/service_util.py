@@ -158,13 +158,14 @@ def _unlock(held):
 
 @contextlib.contextmanager
 def held_lock(path: Path, wait_seconds: float = 0):
-    """Holds an exclusive lock on the file at `path` in another process's
-    place, once whatever holds it lets go within `wait_seconds`, and releases
-    it before closing the file."""
+    """Holds an exclusive lock on the file at `path`, once whatever holds it
+    lets go within `wait_seconds`, and releases it before closing the file.
+    Raises `TimeoutError` where it's held for longer."""
     with open(path, "a") as held:
         deadline = time.monotonic() + wait_seconds
         while not _try_lock_exclusively(held):
-            assert time.monotonic() < deadline, f"{path} is still held"
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"{path} is still held")
             time.sleep(0.1)
         try:
             yield
@@ -172,12 +173,11 @@ def held_lock(path: Path, wait_seconds: float = 0):
             _unlock(held)
 
 
-def service_claim_is_held(socket_name: str) -> bool:
-    """Whether a process holds the claim on `socket_name`: a service, whether
-    it listens yet or not, or a command that holds the socket. Tried without
-    waiting, and let go at once."""
+def lock_is_held(path: Path) -> bool:
+    """Whether a process holds a lock on the file at `path`. Tried without waiting, and let go at
+    once."""
     try:
-        with open(service_claim_path(socket_name), "r") as held:
+        with open(path, "r") as held:
             if not _try_lock_exclusively(held):
                 return True
             _unlock(held)
@@ -187,8 +187,15 @@ def service_claim_is_held(socket_name: str) -> bool:
         return False
     except PermissionError:
         # Windows refuses to open a file whose deletion waits for a process to close it, or
-        # that a process opened without sharing it: that process still has it.
+        # that a process opened without sharing it: that process still has it. Elsewhere the
+        # file is another user's, who may still have it.
         return True
+
+
+def service_claim_is_held(socket_name: str) -> bool:
+    """Whether a process holds the claim on `socket_name`: a service, whether
+    it listens yet or not, or a command that holds the socket."""
+    return lock_is_held(service_claim_path(socket_name))
 
 
 def _windows_temp_path() -> Path:

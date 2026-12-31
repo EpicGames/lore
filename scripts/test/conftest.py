@@ -20,6 +20,7 @@ from time import monotonic, sleep
 import pytest
 from artifact_variant import EXPECTS_TEST_UTIL, lacks_test_util_mark
 from cleanup_util import release_swfs_instances, remove_tree
+from disk_image import DiskImageError, mounted_volume
 from lore_server import (
     _get_shared_tmp_dir,
     _get_worker_id,
@@ -1519,33 +1520,13 @@ def _hdiutil_volume(scratch_dir, name: str, file_system: str, size: str):
     skip where hdiutil can't make one."""
     if sys.platform != "darwin":
         pytest.skip("the volume is made with hdiutil, which only macOS has")
-    image = scratch_dir(f"{name}_image", create=True) / "volume.dmg"
+    directory = scratch_dir(f"{name}_image", create=True)
     mount = scratch_dir(name, create=True)
-    for command in (
-        [
-            "hdiutil",
-            "create",
-            "-size",
-            size,
-            "-fs",
-            file_system,
-            "-volname",
-            "LoreTest",
-            str(image),
-        ],
-        ["hdiutil", "attach", "-nobrowse", "-mountpoint", str(mount), str(image)],
-    ):
-        made = subprocess.run(command, capture_output=True, text=True, check=False)
-        if made.returncode != 0:
-            pytest.skip(f"hdiutil cannot make a volume here: {made.stderr}")
     try:
-        yield mount
-    finally:
-        subprocess.run(
-            ["hdiutil", "detach", "-force", str(mount)],
-            capture_output=True,
-            check=False,
-        )
+        with mounted_volume(directory, mount, file_system, size):
+            yield mount
+    except DiskImageError as error:
+        pytest.skip(f"hdiutil cannot make a volume here: {error}")
 
 
 @pytest.fixture
