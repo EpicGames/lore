@@ -627,6 +627,138 @@ async fn a_call_cancelled_unsent_is_disconnected() {
     assert!(rename.is_repository_rename_incomplete(), "{rename:?}");
 }
 
+/// A failed call may have run where the remote answered it or its stream was reset, and not where the
+/// remote throttled it, where its connection closed before it took the call, nor where nothing
+/// listens at the remote's address.
+#[tokio::test]
+async fn a_call_that_never_reached_the_remote_has_not_run() {
+    use lore_proto::lock::UnlockRequest;
+    use lore_proto::lock::lock_service_client::LockServiceClient;
+    use lore_transport::error::may_have_run;
+
+    assert!(may_have_run(&Status::unavailable("going away")));
+
+    let mut exhausted = Status::resource_exhausted("too many requests");
+    assert!(!may_have_run(&exhausted), "{exhausted:?}");
+    exhausted.set_source(Arc::new(std::io::Error::other("the stream was reset")));
+    assert!(may_have_run(&exhausted), "{exhausted:?}");
+
+    let unsent = Status::from_error(Box::new(unsent_request_error().await));
+    assert!(!may_have_run(&unsent), "{unsent:?}");
+
+    let refused = LockServiceClient::new(channel_nobody_answers())
+        .unlock(UnlockRequest::default())
+        .await
+        .expect_err("nothing listens there");
+    assert!(!may_have_run(&refused), "{refused:?}");
+}
+
+/// A channel to an address where nothing listens.
+fn channel_nobody_answers() -> tonic::transport::Channel {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a free port");
+    let address = listener.local_addr().expect("the listener's address");
+    tonic::transport::Endpoint::from_shared(format!("http://{address}"))
+        .expect("the endpoint")
+        .connect_lazy()
+}
+
+/// Answers each request on the first connection to `listener`, over HTTP/2: the first by resetting
+/// its stream with `ENHANCE_YOUR_CALM`, and each later one with the gRPC status `NOT_FOUND`.
+async fn reset_then_answer_not_found(listener: tokio::net::TcpListener) -> std::io::Result<()> {
+    use tokio::io::AsyncReadExt;
+    use tokio::io::AsyncWriteExt;
+    const DATA: u8 = 0;
+    const HEADERS: u8 = 1;
+    const RST_STREAM: u8 = 3;
+    const SETTINGS: u8 = 4;
+    const END_STREAM: u8 = 1;
+    const END_HEADERS: u8 = 4;
+    const ACK: u8 = 1;
+    fn frame(kind: u8, flags: u8, stream: u32, payload: &[u8]) -> Vec<u8> {
+        let length = u32::try_from(payload.len()).expect("a short payload");
+        let mut frame = length.to_be_bytes()[1..].to_vec();
+        frame.extend([kind, flags]);
+        frame.extend(stream.to_be_bytes());
+        frame.extend(payload);
+        frame
+    }
+
+    let (mut client, _) = listener.accept().await?;
+    client.write_all(&frame(SETTINGS, 0, 0, &[])).await?;
+    client.read_exact(&mut [0; 24]).await?;
+    loop {
+        let mut header = [0; 9];
+        client.read_exact(&mut header).await?;
+        let [a, b, c, kind, flags, stream @ ..] = header;
+        let mut payload = vec![0; u32::from_be_bytes([0, a, b, c]) as usize];
+        client.read_exact(&mut payload).await?;
+        let stream = u32::from_be_bytes(stream);
+        if kind == SETTINGS && flags & ACK == 0 {
+            client.write_all(&frame(SETTINGS, ACK, 0, &[])).await?;
+        } else if kind == DATA && flags & END_STREAM != 0 {
+            let answer = if stream == 1 {
+                let enhance_your_calm = 11u32.to_be_bytes();
+                frame(RST_STREAM, 0, stream, &enhance_your_calm)
+            } else {
+                let headers =
+                    b"\x88\x00\x0ccontent-type\x10application/grpc\x00\x0bgrpc-status\x015";
+                frame(HEADERS, END_STREAM | END_HEADERS, stream, headers)
+            };
+            client.write_all(&answer).await?;
+        }
+    }
+}
+
+/// An unlock whose stream was reset as for too many requests is sent again, as a throttled one is,
+/// and is kept as one that may have released the locks, so that a caller told next that there is no
+/// lock knows of it.
+#[tokio::test]
+async fn an_unlock_whose_stream_was_reset_is_kept_as_unknown() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a free port");
+    let address = listener.local_addr().expect("the listener's address");
+    let mut server = tokio::task::JoinSet::new();
+    lore_base::lore_spawn!(server, reset_then_answer_not_found(listener));
+    let channel = tonic::transport::Endpoint::from_shared(format!("http://{address}"))
+        .expect("the endpoint")
+        .connect_lazy();
+    let lock = lore_transport::grpc::lock_client::LockService::new(
+        tower::Layer::layer(&RequestLoggerLayer {}, channel),
+        lore_base::types::RepositoryId::default(),
+        Arc::new(parking_lot::RwLock::new(GRPCAuth::default())),
+    );
+    let unknown = parking_lot::Mutex::new(None);
+
+    let released = lock
+        .unlock(&[lore_base::types::LockResource::default()], &unknown)
+        .await
+        .expect("the request sent again is answered");
+
+    assert!(released.is_empty());
+    assert!(unknown.into_inner().is_some_and(|err| err.is_slow_down()));
+}
+
+/// An unlock that never reached the remote fails as disconnected and isn't kept as one that may have
+/// released the locks.
+#[tokio::test]
+async fn an_unlock_that_never_reached_the_remote_is_not_kept_as_unknown() {
+    let lock = lore_transport::grpc::lock_client::LockService::new(
+        tower::Layer::layer(&RequestLoggerLayer {}, channel_nobody_answers()),
+        lore_base::types::RepositoryId::default(),
+        Arc::new(parking_lot::RwLock::new(GRPCAuth::default())),
+    );
+    let unknown = parking_lot::Mutex::new(None);
+
+    let failed = lock
+        .unlock(&[lore_base::types::LockResource::default()], &unknown)
+        .await
+        .expect_err("nothing listens there");
+
+    assert!(failed.is_disconnected(), "{failed:?}");
+    assert!(unknown.into_inner().is_none());
+}
+
 /// A refusal keeps the remote's reason for it on its trace.
 #[test]
 fn a_refusal_keeps_the_remotes_reason_on_its_trace() {

@@ -388,14 +388,30 @@ impl From<tonic::Status> for ProtocolError {
 
 /// The hyper errors in the source chain of `status`.
 pub(crate) fn hyper_errors(status: &tonic::Status) -> impl Iterator<Item = &hyper::Error> {
+    causes(status).filter_map(|error| error.downcast_ref::<hyper::Error>())
+}
+
+/// The errors `status` was made from, the one it wraps first.
+fn causes(status: &tonic::Status) -> impl Iterator<Item = &(dyn std::error::Error + 'static)> {
     std::iter::successors(std::error::Error::source(status), |&error| error.source())
-        .filter_map(|error| error.downcast_ref::<hyper::Error>())
 }
 
 /// Whether hyper cancelled the call `status` reports before handing it to a connection, as it does
 /// for a call queued on a connection that closes before taking it.
 fn cancelled_unsent(status: &tonic::Status) -> bool {
     hyper_errors(status).any(hyper::Error::is_canceled)
+}
+
+/// Whether the remote may have carried out the call `status` reports as failed: not where the
+/// connection couldn't be made, or closed before it took the call, nor where the remote answered
+/// that it throttled the call. An answer of the remote's wraps no error, and a stream reset does.
+#[lore_macro::test_pub]
+pub(crate) fn may_have_run(status: &tonic::Status) -> bool {
+    let throttled =
+        status.code() == tonic::Code::ResourceExhausted && causes(status).next().is_none();
+    !throttled
+        && !cancelled_unsent(status)
+        && !causes(status).any(<dyn std::error::Error>::is::<tonic::ConnectError>)
 }
 
 /// The error of a branch push the remote answered with `status`: `FAILED_PRECONDITION` with the

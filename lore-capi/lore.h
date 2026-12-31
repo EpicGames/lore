@@ -12046,6 +12046,15 @@ void lore_lock_file_query_async(const struct lore_global_args_t *globals,
 // ignored file staged and not committed isn't left out, and the old path of an ignored file staged
 // or marked as moved is.
 //
+// A file without a lock isn't reported, and doesn't keep the locks on the others held. Where the
+// server doesn't serve causal locks, the files go out in one or more requests, and a request that
+// names a file whose lock another user holds fails and releases nothing, unless the caller is a
+// repository `Owner` or `Admin`. The call then succeeds and reports the locks its other requests
+// released, or, where they released none, completes with that failure's code. A call that fails
+// once it sent a request may have released locks. Against such a server, a forced release without
+// paths sends no release event if the branch holds no lock, or none of the user `owner_id` or
+// `owner` names. An unforced release without paths sends none against any server.
+//
 // Where the server serves causal locks, each path is followed through its links to the repository
 // that owns its file, and released there. A forced release with paths releases their locks whoever
 // holds them, one with `holder` and no paths every lock that user holds in the repository, and a
@@ -12057,8 +12066,10 @@ void lore_lock_file_query_async(const struct lore_global_args_t *globals,
 // records every caller as one user, a forced release without `holder` releases every lock through
 // `Release`. A path that names a directory fails the call with
 // `LORE_ERROR_CODE_INVALID_PATH`, and any other the instance's revision doesn't hold, or one behind
-// a link that doesn't follow the branch, with `LORE_ERROR_CODE_FILE_NOT_FOUND`. Where the server
-// doesn't serve causal locks, `holder` fails the call with `LORE_ERROR_CODE_INVALID_ARGUMENTS`.
+// a link that doesn't follow the branch, with `LORE_ERROR_CODE_FILE_NOT_FOUND`. A release whose
+// answer was lost with the connection can report that it found no lock although it released the
+// locks. Where the server doesn't serve causal locks, `holder` fails the call with
+// `LORE_ERROR_CODE_INVALID_ARGUMENTS`.
 //
 // A call that fails because the server answers that its lock store is unavailable completes with
 // `LORE_ERROR_CODE_UNAVAILABLE`.
@@ -12083,7 +12094,7 @@ void lore_lock_file_query_async(const struct lore_global_args_t *globals,
 //
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
-// | `LORE_EVENT_LOCK_FILE_RELEASE_BEGIN` | `lore_lock_file_release_begin_event_data_t` | Starts a group of `count` release entries. If at least one unlock request succeeds and none returns a released path, `count` is `0` and `not_found` is `1` |
+// | `LORE_EVENT_LOCK_FILE_RELEASE_BEGIN` | `lore_lock_file_release_begin_event_data_t` | Starts a group of `count` release entries. If no unlock request fails and none returns a released path, `count` is `0` and `not_found` is `1` |
 // | `LORE_EVENT_LOCK_FILE_RELEASE` | `lore_lock_file_release_event_data_t` | Reports a released path, or a planned release in a dry run |
 // | `LORE_EVENT_FILTER_EXCLUDE` | `lore_filter_exclude_event_data_t` | Emitted for each path left out, as an ignore rule names it and the instance's revision doesn't hold it |
 int32_t lore_lock_file_release(const struct lore_global_args_t *globals,
@@ -12112,7 +12123,7 @@ int32_t lore_lock_file_release(const struct lore_global_args_t *globals,
 //
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
-// | `LORE_EVENT_LOCK_FILE_RELEASE_BEGIN` | `lore_lock_file_release_begin_event_data_t` | Starts a group of `count` release entries. If at least one unlock request succeeds and none returns a released path, `count` is `0` and `not_found` is `1` |
+// | `LORE_EVENT_LOCK_FILE_RELEASE_BEGIN` | `lore_lock_file_release_begin_event_data_t` | Starts a group of `count` release entries. If no unlock request fails and none returns a released path, `count` is `0` and `not_found` is `1` |
 // | `LORE_EVENT_LOCK_FILE_RELEASE` | `lore_lock_file_release_event_data_t` | Reports a released path, or a planned release in a dry run |
 // | `LORE_EVENT_FILTER_EXCLUDE` | `lore_filter_exclude_event_data_t` | Emitted for each path left out, as an ignore rule names it and the instance's revision doesn't hold it |
 void lore_lock_file_release_async(const struct lore_global_args_t *globals,

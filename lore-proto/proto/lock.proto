@@ -49,7 +49,12 @@ service LockService {
   // Get lock status
   rpc Status(StatusRequest) returns (StatusResponse);
 
-  // Unlocks resources, no-ops if no lock exists
+  // Releases the locks held on the resources, and answers the resources whose
+  // lock it released. Fails with NOT_FOUND where none of them has a lock, and
+  // with FAILED_PRECONDITION, releasing none, where another user holds one when
+  // the server checks it, unless the caller is an owner or admin of the
+  // repository. A lock another user takes on a resource the server found without
+  // one is left alone and left out of the answer
   rpc Unlock(UnlockRequest) returns (UnlockResponse);
 
   // Locks resources for another user

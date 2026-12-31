@@ -83,8 +83,20 @@ pub trait LockStore: Send + Sync {
         resources: &[LockResource],
     ) -> Result<Vec<LockData>, LockError>;
 
-    /// Unlock all of the requested resources. If any resource cannot be unlocked, the entire
-    /// operation will fail.
+    /// Releases the locks held on `resources`, and returns the resources whose lock it released, in
+    /// the order given. A resource without a lock is left out, and where none of `resources` has a
+    /// lock the call fails with [`LockNotFound`].
+    ///
+    /// With `validate_user`, a lock that another user than `owner_id` holds when the call checks the
+    /// resource fails the call with [`LockNotOwned`], and it releases nothing, for as many resources
+    /// as [`Self::max_lock_batch`] says apply as one, while a lock that another user takes on a
+    /// resource the call found without one is left alone and left out of the answer. Without
+    /// `validate_user`, each lock is released whoever holds it.
+    ///
+    /// Fails with [`SlowDown`] only where it released nothing, for the same number of resources, so
+    /// that a caller that calls again and finds no lock knows that there was none. Where it may have
+    /// released locks, it fails with [`Unavailable`] or, where a retry can't clear the failure, with
+    /// the error of that failure.
     async fn unlock_resources(
         &self,
         owner_id: &str,

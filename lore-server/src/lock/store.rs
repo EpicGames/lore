@@ -23,6 +23,17 @@ pub struct LockKey {
     hash: Hash,
 }
 
+impl LockKey {
+    /// The key of the lock on `resource` of `repository`.
+    fn of(repository: RepositoryId, resource: &LockResource) -> Self {
+        Self {
+            repository,
+            branch: resource.branch,
+            hash: resource.hash,
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct LocalLockStore {
     storage: DashMap<LockKey, LockData>,
@@ -72,6 +83,32 @@ impl LocalLockStore {
         }
     }
 
+    /// Releases the lock on each of `resources` that has one, only those `holder` holds where it
+    /// names a user, and answers the resources whose lock it released, in the order given.
+    #[lore_macro::test_pub]
+    fn release<'a>(
+        &self,
+        repository: RepositoryId,
+        resources: impl ExactSizeIterator<Item = &'a LockResource>,
+        holder: Option<&str>,
+    ) -> Vec<LockResource> {
+        let mut released = Vec::with_capacity(resources.len());
+        for resource in resources {
+            let key = LockKey::of(repository, resource);
+            // `DashMap::entry` is safe here as it is not held across any awaits, and the only lock
+            // taken while it is held is the index's, always after the storage's
+            #[allow(clippy::disallowed_methods)]
+            if let Entry::Occupied(entry) = self.storage.entry(key)
+                && holder.is_none_or(|holder| entry.get().owner == holder)
+            {
+                self.unindex(repository, resource.hash, resource.branch);
+                entry.remove();
+                released.push(resource.clone());
+            }
+        }
+        released
+    }
+
     /// Records that `repository` holds `count` fewer locks.
     fn forget_locks(&self, repository: RepositoryId, count: usize) {
         // `DashMap::entry` is safe here as it is not held across any awaits and no other locks are acquired while held
@@ -97,11 +134,7 @@ impl LockStore for LocalLockStore {
         let mut failed = false;
         let timestamp = util::time::timestamp();
         for resource in resources {
-            let key = LockKey {
-                repository,
-                branch: resource.branch,
-                hash: resource.hash,
-            };
+            let key = LockKey::of(repository, resource);
 
             let lock = LockData {
                 resource: resource.clone(),
@@ -129,11 +162,8 @@ impl LockStore for LocalLockStore {
         }
 
         if failed {
-            let unlocks: Vec<LockResource> =
-                locks.iter().map(|lock| lock.resource.clone()).collect();
-            let _ = self
-                .unlock_resources(owner_id, true, repository, &unlocks)
-                .await;
+            let taken = locks.iter().map(|lock| &lock.resource);
+            self.release(repository, taken, Some(owner_id));
             return Err(LockError::internal("resource already locked"));
         }
 
@@ -241,11 +271,7 @@ impl LockStore for LocalLockStore {
         let mut locked = vec![];
 
         for resource in resources {
-            let key = LockKey {
-                repository,
-                branch: resource.branch,
-                hash: resource.hash,
-            };
+            let key = LockKey::of(repository, resource);
 
             if let Some(lock) = self.storage.get(&key) {
                 locked.push(lock.value().clone());
@@ -255,6 +281,10 @@ impl LockStore for LocalLockStore {
         Ok(locked)
     }
 
+    /// Where `validate_user` is set, checks who holds each lock before it releases the first, so
+    /// that a lock another user holds at its check fails the call with every lock still held. A lock
+    /// that another user takes once its resource is checked, whether or not it had a lock then, is
+    /// left alone and left out of the answer.
     async fn unlock_resources(
         &self,
         owner_id: &str,
@@ -262,30 +292,20 @@ impl LockStore for LocalLockStore {
         repository: RepositoryId,
         resources: &[LockResource],
     ) -> Result<Vec<LockResource>, LockError> {
-        for resource in resources {
-            let key = LockKey {
-                repository,
-                branch: resource.branch,
-                hash: resource.hash,
-            };
-
-            // `DashMap::entry` is safe here as it is not held across any awaits, and the only lock
-            // taken while it is held is the index's, always after the storage's
-            #[allow(clippy::disallowed_methods)]
-            match self.storage.entry(key) {
-                Entry::Vacant(_) => {
-                    return Err(LockNotFound.into());
-                }
-                Entry::Occupied(entry) => {
-                    if validate_user && entry.get().owner != *owner_id {
-                        return Err(LockNotOwned.into());
-                    }
-                    self.unindex(repository, resource.hash, resource.branch);
-                    entry.remove();
-                }
-            }
+        let holder = validate_user.then_some(owner_id);
+        if let Some(holder) = holder
+            && resources.iter().any(|resource| {
+                self.storage
+                    .get(&LockKey::of(repository, resource))
+                    .is_some_and(|lock| lock.owner != holder)
+            })
+        {
+            return Err(LockNotOwned.into());
         }
-
-        Ok(resources.to_vec())
+        let released = self.release(repository, resources.iter(), holder);
+        if released.is_empty() {
+            return Err(LockNotFound.into());
+        }
+        Ok(released)
     }
 }

@@ -521,7 +521,12 @@ pub trait Lock: Send + Sync {
     /// Get the locking status of the resource(s)
     async fn status(&self, resources: &[LockResource]) -> Result<Vec<LockData>, OriginalLockError>;
 
-    /// Remove the lock over the resource(s)
+    /// Release the locks held on the resource(s), and answer the resources whose lock was released:
+    /// none where none of them has a lock. Unless the caller is a repository `Owner` or `Admin`, a
+    /// lock another user holds when the server checks the resource fails the call, and no lock is
+    /// released, and a lock another user takes on a resource the server found without one is left
+    /// alone and left out of the answer. Where an attempt that may have released the locks failed
+    /// and a later one finds no lock, the call fails as that attempt did.
     async fn unlock(
         &self,
         resources: &[LockResource],

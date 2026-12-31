@@ -6,7 +6,10 @@ pub mod causal_lock_client;
 mod environment_client;
 #[cfg(feature = "test-util")]
 pub mod environment_client;
+#[cfg(not(feature = "test-util"))]
 mod lock_client;
+#[cfg(feature = "test-util")]
+pub mod lock_client;
 #[cfg(not(feature = "test-util"))]
 mod repository_client;
 #[cfg(feature = "test-util")]
@@ -2403,16 +2406,23 @@ impl Lock for GRPCLock {
         .await
     }
 
+    /// Keeps the error of an attempt that may have released the locks, since the answer of a later one
+    /// that finds no lock can't say whether there was one.
     async fn unlock(
         &self,
         resources: &[LockResource],
     ) -> Result<Vec<LockResource>, OriginalLockError> {
-        with_reconnect(
+        let unknown = parking_lot::Mutex::new(None);
+        let released = with_reconnect(
             &self.connection,
-            || async { self.client.read().await.unlock(resources).await },
+            || async { self.client.read().await.unlock(resources, &unknown).await },
             |reconnect_id| self.reconnect(reconnect_id),
         )
-        .await
+        .await?;
+        match unknown.into_inner() {
+            Some(err) if released.is_empty() => Err(err),
+            _ => Ok(released),
+        }
     }
 
     async fn acquire(

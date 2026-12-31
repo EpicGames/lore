@@ -18,6 +18,7 @@ use tracing::warn;
 use crate::aws::error::AwsCallError;
 use crate::aws::error::ServiceErrorCode;
 use crate::aws::error::Transient;
+use crate::aws::error::TransportError;
 use crate::aws::error::transient;
 use crate::aws_error::AwsError;
 
@@ -45,6 +46,21 @@ pub(crate) fn store_transient<C: ServiceErrorCode>(
         AwsError::Aws(call_error) => transient(call_error),
         AwsError::UnprocessedKeys { .. } => Some(Transient::Shed),
         AwsError::StalledCursor | AwsError::JoinError => None,
+    }
+}
+
+/// Whether a write that failed with `error` may have applied unseen: where `error` answers a resend
+/// after an attempt that got no answer, or is a failure to refresh the credentials for one, where
+/// [`store_transient`] finds it unavailable, or where the table's reply couldn't be decoded, which
+/// leaves the write's outcome unknown.
+pub(crate) fn maybe_applied<C: ServiceErrorCode>(error: &AwsError<AwsCallError<C>>) -> bool {
+    match error {
+        AwsError::Aws(AwsCallError::Service(error)) if error.resent => true,
+        AwsError::Aws(
+            AwsCallError::Credentials { resent: true, .. }
+            | AwsCallError::Transport(TransportError::Protocol(_)),
+        ) => true,
+        error => store_transient(error) == Some(Transient::Unavailable),
     }
 }
 

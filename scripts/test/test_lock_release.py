@@ -7,6 +7,7 @@ import pytest
 
 from error_types import LockInvalidPath
 from lore import Lore
+from lore_parsers import parse_jsonl
 
 logger = logging.getLogger(__name__)
 
@@ -57,3 +58,28 @@ def test_lock_release(new_lore_repo):
         repo.lock_release("subdir_b/file_b.txt")
 
     assert len(repo.lock_release("subdir_b/file_b.txt", force=True).released) == 1
+
+
+@pytest.mark.smoke
+def test_lock_release_beside_a_file_without_a_lock(new_lore_repo):
+    """Against a server that doesn't serve causal locks, as the smoke server doesn't, a release that
+    names a file without a lock releases the lock on the other and reports that one alone, whichever
+    comes first, and one of files without a lock reports that it found none."""
+    repo: Lore = new_lore_repo()
+    paths = ["a.psd", "b.psd"]
+    repo.write_commit_push("Art", {path: f"{path}\n" for path in paths})
+
+    def release():
+        output = repo.lock_release(paths, json=True)
+        released = [event["path"] for event in parse_jsonl(output, "lockFileRelease")]
+        found_none = [
+            event["notFound"] for event in parse_jsonl(output, "lockFileReleaseBegin")
+        ]
+        return released, found_none
+
+    for held in paths:
+        repo.lock_acquire(held)
+        assert release() == ([held], [0])
+        assert repo.lock_query() == []
+
+    assert release() == ([], [1])

@@ -20,12 +20,13 @@ use super::RULES_LISTING_WHAT_TO_KEEP;
 use super::RULES_NAMING_A_DIRECTORY;
 use super::Release;
 use super::acquire_paths;
-use super::file_release;
 use super::held;
 use super::instance_ignoring;
 use super::instance_with_a_view;
 use super::online;
 use super::paths_in;
+use super::release;
+use super::release_with;
 use crate::call::test_support::recording_callback;
 use crate::check_sweep::globals_at;
 
@@ -35,34 +36,6 @@ const RULES_INCLUDING_BELOW: &str = "*.log\n/dir0/file0.txt\n!/dir0/**/keep.dll\
 /// How many release requests `server` answered, through either service.
 fn release_requests(server: &ScriptedLockServer) -> usize {
     server.releases().len() + server.legacy_requests().1
-}
-
-/// Releases the locks on `paths` in the instance at `root`, forced as `force` says.
-async fn release(root: &Path, force: bool, paths: &[&str]) -> Release {
-    release_with(online(root), root, force, paths).await
-}
-
-/// [`release`] with the global arguments `globals`.
-async fn release_with(
-    globals: LoreGlobalArgs,
-    root: &Path,
-    force: bool,
-    paths: &[&str],
-) -> Release {
-    file_release(
-        LoreGlobalArgs {
-            force: u8::from(force),
-            ..globals
-        },
-        lore::lock::LoreLockFileReleaseArgs {
-            paths: paths_in(root, paths),
-            branch: LoreString::default(),
-            owner: LoreString::default(),
-            owner_id: LoreString::default(),
-            holder: LoreString::default(),
-        },
-    )
-    .await
 }
 
 /// Where the lock on each named file is held, a release of a file outside the view, named alone or

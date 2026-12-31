@@ -305,8 +305,11 @@ async fn forward_status(
     Ok(response)
 }
 
-/// Releases locks in this server's own lock store, and announces the released
-/// resources. Unless `elevated_caller` is set, each lock must be held by the caller.
+/// Releases the locks this server's own lock store holds on `resources`, and answers and announces
+/// the resources whose lock it released. Answers `NOT_FOUND` where none of them has a lock. Unless
+/// `elevated_caller` is set, a lock another user holds when the store checks the resource fails the
+/// request, which releases nothing, and a lock another user takes on a resource the store found
+/// without one is left alone and left out of the answer.
 pub async fn unlock_implementation(
     resources: Vec<lore_proto::lock::Resource>,
     elevated_caller: bool,

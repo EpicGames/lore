@@ -455,7 +455,7 @@ async fn an_original_acquisition_cancelled_while_it_retries_releases_what_it_too
         PATHS[1],
         Status::resource_exhausted("the test throttles this lock"),
     );
-    server.throttle_legacy_unlocks(1);
+    server.fail_next_legacy_unlock(Status::resource_exhausted("the test throttles this unlock"));
     instance_locking(
         root.path(),
         EnvironmentServerConfig {
@@ -798,6 +798,215 @@ async fn file_release(
         }
     }
     release
+}
+
+/// Releases the locks on `paths` in the instance at `root`, forced as `force` says.
+async fn release(root: &std::path::Path, force: bool, paths: &[&str]) -> Release {
+    release_with(online(root), root, force, paths).await
+}
+
+/// [`release`] with the global arguments `globals`.
+async fn release_with(
+    globals: LoreGlobalArgs,
+    root: &std::path::Path,
+    force: bool,
+    paths: &[&str],
+) -> Release {
+    file_release(
+        LoreGlobalArgs {
+            force: u8::from(force),
+            ..globals
+        },
+        lore::lock::LoreLockFileReleaseArgs {
+            paths: paths_in(root, paths),
+            branch: LoreString::default(),
+            owner: LoreString::default(),
+            owner_id: LoreString::default(),
+            holder: LoreString::default(),
+        },
+    )
+    .await
+}
+
+/// The original lock service of `server`, which takes `batch` resources in a request, in the
+/// instance at `root` it is made for, and holds the locks on `held` alone.
+async fn instance_with_original_locks(
+    root: &std::path::Path,
+    server: &Arc<ScriptedLockServer>,
+    batch: usize,
+    held: &[&str],
+) {
+    for path in held {
+        server.hold_legacy(path);
+    }
+    let config = EnvironmentServerConfig {
+        max_lock_batch: Some(batch),
+        ..EnvironmentServerConfig::default()
+    };
+    instance_locking(root, config, server, false).await;
+}
+
+/// Through the original lock service, a release that names a file whose lock isn't held releases
+/// the lock on the other and reports that one alone, whichever is named first, forced or not, with
+/// both files in one request or each in its own.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_original_release_reports_the_lock_released_beside_a_file_without_one() {
+    for batch in [PATHS.len(), 1] {
+        for force in [false, true] {
+            for (held, named) in [
+                (PATHS[0], PATHS),
+                (PATHS[1], PATHS),
+                (PATHS[0], [PATHS[1], PATHS[0]]),
+            ] {
+                let root = TempDir::new("lore-lock-original-release-missing-");
+                let server = ScriptedLockServer::new();
+                instance_with_original_locks(root.path(), &server, batch, &[held]).await;
+
+                let released = release(root.path(), force, &named).await;
+
+                let case = format!("batch {batch}, force {force}, held {held}, named {named:?}");
+                let expected = Release {
+                    status: 0,
+                    reports: vec![(1, 0)],
+                    released: vec![held.to_string()],
+                    left_out: Vec::new(),
+                };
+                assert_eq!(released, expected, "{case}");
+                assert!(server.legacy_held().is_empty(), "{case}");
+                assert_eq!(
+                    server.legacy_requests().1,
+                    PATHS.len().div_ceil(batch),
+                    "{case}"
+                );
+            }
+        }
+    }
+}
+
+/// Through the original lock service, a release of files none of which has a lock succeeds and
+/// reports that it found none, with the files in one request or each in its own.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_original_release_of_files_without_a_lock_reports_none_found() {
+    for batch in [PATHS.len(), 1] {
+        let root = TempDir::new("lore-lock-original-release-none-");
+        let server = ScriptedLockServer::new();
+        instance_with_original_locks(root.path(), &server, batch, &[]).await;
+
+        let released = release(root.path(), false, &PATHS).await;
+
+        let expected = Release {
+            status: 0,
+            reports: vec![(0, 1)],
+            released: Vec::new(),
+            left_out: Vec::new(),
+        };
+        assert_eq!(released, expected, "batch {batch}");
+    }
+}
+
+/// Through the original lock service, a release whose request for one file is refused, as another
+/// user holds its lock, and whose request for the other finds no lock, fails with the refusal and
+/// doesn't report that no lock was found, since one was kept.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_original_release_that_keeps_a_lock_does_not_report_none_found() {
+    let root = TempDir::new("lore-lock-original-release-kept-");
+    let server = ScriptedLockServer::new();
+    server.fail_legacy_unlocks_of(
+        PATHS[0],
+        Status::failed_precondition("another user holds the lock"),
+    );
+    instance_with_original_locks(root.path(), &server, 1, &[PATHS[0]]).await;
+
+    let released = release(root.path(), false, &PATHS).await;
+
+    let expected = Release {
+        status: LoreErrorCode::Internal as i32,
+        reports: Vec::new(),
+        released: Vec::new(),
+        left_out: Vec::new(),
+    };
+    assert_eq!(released, expected);
+    assert_eq!(server.legacy_held(), [PATHS[0]]);
+}
+
+/// Through the original lock service, a release that released the locks but whose answer was lost,
+/// as its connection dropped or the server's lock store became unavailable, fails with that failure
+/// and doesn't report that no lock was found, though the request sent again finds none.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_original_release_whose_answer_is_lost_does_not_report_none_found() {
+    for (status, code) in [
+        (lock_store_unavailable(), LoreErrorCode::Unavailable),
+        (
+            Status::unavailable("going away"),
+            LoreErrorCode::Disconnected,
+        ),
+    ] {
+        let root = TempDir::new("lore-lock-original-release-lost-");
+        let server = ScriptedLockServer::new();
+        server.lose_next_legacy_unlock_answer(status);
+        instance_with_original_locks(root.path(), &server, PATHS.len(), &PATHS).await;
+
+        let released = release(root.path(), false, &PATHS).await;
+
+        let expected = Release {
+            status: code as i32,
+            reports: Vec::new(),
+            released: Vec::new(),
+            left_out: Vec::new(),
+        };
+        assert_eq!(released, expected);
+        assert!(server.legacy_held().is_empty());
+        assert_eq!(server.legacy_requests().1, 2, "the request is sent again");
+    }
+}
+
+/// Through the original lock service, a release whose first request failed and released nothing, as
+/// its connection dropped or the server's lock store was unavailable, reports the locks that the
+/// request sent again releases.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_original_release_reports_what_a_request_sent_again_releases() {
+    for status in [lock_store_unavailable(), Status::unavailable("going away")] {
+        let root = TempDir::new("lore-lock-original-release-again-");
+        let server = ScriptedLockServer::new();
+        server.fail_next_legacy_unlock(status);
+        instance_with_original_locks(root.path(), &server, PATHS.len(), &PATHS).await;
+
+        let released = release(root.path(), false, &PATHS).await;
+
+        let expected = Release {
+            status: 0,
+            reports: vec![(PATHS.len() as u64, 0)],
+            released: PATHS.iter().map(ToString::to_string).collect(),
+            left_out: Vec::new(),
+        };
+        assert_eq!(released, expected);
+        assert!(server.legacy_held().is_empty());
+        assert_eq!(server.legacy_requests().1, 2, "the request is sent again");
+    }
+}
+
+/// Through the original lock service, a release whose request for one file is refused and whose
+/// request for the other releases its lock reports that lock.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_original_release_reports_what_it_released_beside_a_refused_request() {
+    let root = TempDir::new("lore-lock-original-release-in-part-");
+    let server = ScriptedLockServer::new();
+    server.fail_legacy_unlocks_of(
+        PATHS[0],
+        Status::failed_precondition("another user holds the lock"),
+    );
+    instance_with_original_locks(root.path(), &server, 1, &PATHS).await;
+
+    let released = release(root.path(), false, &PATHS).await;
+
+    let expected = Release {
+        status: 0,
+        reports: vec![(1, 0)],
+        released: vec![PATHS[1].to_string()],
+        left_out: Vec::new(),
+    };
+    assert_eq!(released, expected);
+    assert_eq!(server.legacy_held(), [PATHS[0]]);
 }
 
 /// A forced release through the causal lock service reads every message the server answers,

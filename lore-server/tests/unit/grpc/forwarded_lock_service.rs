@@ -346,7 +346,9 @@ mod status_handler {
 }
 
 mod unlock_handler {
+    use lore_base::types::LockResource;
     use lore_proto::lock::ForwardedUnlockRequest;
+    use lore_revision::lock::LockStore;
     use lore_server::grpc::forwarded_lock_service::unlock_handler;
     use rand::random;
     use tonic::Code;
@@ -367,7 +369,9 @@ mod unlock_handler {
                 .withf(move |owner, validate_user, repo, _| {
                     owner == "alice" && *validate_user == validate && *repo == repository
                 })
-                .return_once(|_, _, _, _| Ok(vec![]));
+                .return_once(|_, _, _, resources| Ok(resources.to_vec()));
+            let mut notification = MockNotificationSender::new();
+            notification.expect_resource_unlocked().return_const(());
 
             unlock_handler(
                 forwarded(
@@ -378,7 +382,7 @@ mod unlock_handler {
                     },
                 ),
                 &lock_store,
-                &MockNotificationSender::new(),
+                &notification,
             )
             .await
             .expect("forwarded unlock should succeed");
@@ -417,6 +421,65 @@ mod unlock_handler {
         .expect("forwarded unlock should succeed");
 
         assert_eq!(response.into_inner().resources, one_resource());
+    }
+
+    /// The peer releases the locks held on the resources named, answers those alone, and announces
+    /// those alone.
+    #[tokio::test]
+    async fn answers_and_announces_the_locks_released_beside_a_resource_without_one() {
+        let repository = random::<RepositoryId>();
+        let lock_store = lore_server::lock::store::LocalLockStore::default();
+        let named = crate::grpc::lock_service::resources(3);
+        let held = [&named[0], &named[2]].map(LockResource::from);
+        lock_store
+            .lock_resources("alice", repository, &held)
+            .await
+            .expect("the locks are taken");
+        let mut notification = MockNotificationSender::new();
+        let announced = held.clone();
+        notification
+            .expect_resource_unlocked()
+            .withf(move |_, _, user, resources| user == "alice" && resources == announced)
+            .times(1)
+            .return_const(());
+
+        let response = unlock_handler(
+            forwarded(
+                repository,
+                ForwardedUnlockRequest {
+                    resources: named,
+                    elevated_caller: false,
+                },
+            ),
+            &lock_store,
+            &notification,
+        )
+        .await
+        .expect("the unlock releases what is held");
+
+        let answered = response.into_inner().resources;
+        assert!(answered.iter().map(LockResource::from).eq(held));
+    }
+
+    /// The peer answers an unlock none of whose resources has a lock as not found, and announces
+    /// nothing.
+    #[tokio::test]
+    async fn an_unlock_of_resources_without_a_lock_is_not_found() {
+        let err = unlock_handler(
+            forwarded(
+                random::<RepositoryId>(),
+                ForwardedUnlockRequest {
+                    resources: crate::grpc::lock_service::resources(2),
+                    elevated_caller: false,
+                },
+            ),
+            &lore_server::lock::store::LocalLockStore::default(),
+            &MockNotificationSender::new(),
+        )
+        .await
+        .expect_err("no lock is there to release");
+
+        assert_eq!(err.code(), Code::NotFound);
     }
 
     /// The peer refuses an unlock its own store cannot take, whatever the forwarding server

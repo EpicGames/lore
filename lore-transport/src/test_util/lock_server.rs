@@ -101,16 +101,17 @@ type Held = HashMap<(RepositoryId, Bytes), Bytes>;
 /// `Release` releases only that user's, and it refuses `ForceRelease` when told to, as for a caller
 /// with neither `Owner` nor `Admin`. Its original service holds the lock on each path it is asked
 /// to lock, answering those it didn't hold, and gives up each it is asked to unlock, answering
-/// those it held. It refuses a lock request with the status the test sets once it has answered the
-/// number the test lets through, or when the request names the path the test sets, throttles the
-/// next unlock requests the test names, and fails every unlock request, or each that names the path
-/// the test sets. It counts its requests. Its `Status` reads one scope a stream, and its `Release`
-/// and `Renew` one branch, as [`stream_key`] reads them. Its `Renew` renews that user's locks until
-/// [`RENEWED_UNTIL`], first dropping the lock the test names and leaving out the file it sets, or
-/// fails for the repository the test sets. Its `Release` answers each request's entries last first.
-/// It cuts a `Release` short, leaves a `Release` or `ForceRelease` open after its first answer, and
-/// replaces a result at a confirm when told to, it records each `Query` request, and it fails every
-/// request of both services with the status the test sets.
+/// those it held, or `NOT_FOUND` where it held none. It refuses a lock request with the status the
+/// test sets once it has answered the number the test lets through, or when the request names the
+/// path the test sets, fails every unlock request, each that names the path the test sets, or the
+/// next one, and loses the answer of the next one that releases a lock. It counts its requests. Its
+/// `Status` reads one scope a stream, and its `Release` and `Renew` one branch, as [`stream_key`]
+/// reads them. Its `Renew` renews that user's locks until [`RENEWED_UNTIL`], first dropping the
+/// lock the test names and leaving out the file it sets, or fails for the repository the test sets.
+/// Its `Release` answers each request's entries last first. It cuts a `Release` short, leaves a
+/// `Release` or `ForceRelease` open after its first answer, and replaces a result at a confirm when
+/// told to, it records each `Query` request, and it fails every request of both services with the
+/// status the test sets.
 #[derive(Default)]
 pub struct ScriptedLockServer {
     outcomes: Mutex<HashMap<Bytes, v1::EntryResult>>,
@@ -126,8 +127,9 @@ pub struct ScriptedLockServer {
     serving_scope: Mutex<Option<Bytes>>,
     legacy_held: Mutex<HashSet<String>>,
     legacy_owners: Mutex<Vec<String>>,
-    legacy_unlocks_throttled: Mutex<usize>,
     legacy_unlocks_failing: Mutex<Option<(Option<String>, Status)>>,
+    legacy_unlock_answer_lost: Mutex<Option<Status>>,
+    legacy_unlock_failing_once: Mutex<Option<Status>>,
     legacy_locks: Mutex<usize>,
     legacy_unlocks: Mutex<usize>,
     withholding: std::sync::atomic::AtomicBool,
@@ -448,12 +450,6 @@ impl ScriptedLockServer {
         locked(&self.legacy_owners).clone()
     }
 
-    /// Throttles the next `count` unlock requests of the original service, with
-    /// `RESOURCE_EXHAUSTED` and no reason.
-    pub fn throttle_legacy_unlocks(&self, count: usize) {
-        *locked(&self.legacy_unlocks_throttled) = count;
-    }
-
     /// Fails every unlock request of the original service with `status`, releasing nothing.
     pub fn fail_legacy_unlocks(&self, status: Status) {
         *locked(&self.legacy_unlocks_failing) = Some((None, status));
@@ -463,6 +459,17 @@ impl ScriptedLockServer {
     /// releasing nothing it names.
     pub fn fail_legacy_unlocks_of(&self, path: &str, status: Status) {
         *locked(&self.legacy_unlocks_failing) = Some((Some(path.to_owned()), status));
+    }
+
+    /// Fails the next unlock request of the original service with `status`, releasing nothing.
+    pub fn fail_next_legacy_unlock(&self, status: Status) {
+        *locked(&self.legacy_unlock_failing_once) = Some(status);
+    }
+
+    /// Answers the next unlock request of the original service that releases a lock with `status`,
+    /// as where its answer is lost.
+    pub fn lose_next_legacy_unlock_answer(&self, status: Status) {
+        *locked(&self.legacy_unlock_answer_lost) = Some(status);
     }
 
     /// Holds the lock on `file_id` of `repository` for `branch`.
@@ -1240,19 +1247,21 @@ impl LegacyLockService for Serving {
         {
             return Err(status.clone());
         }
-        {
-            let mut throttled = locked(&self.0.legacy_unlocks_throttled);
-            if *throttled > 0 {
-                *throttled -= 1;
-                return Err(Status::resource_exhausted("the test throttles this unlock"));
-            }
+        if let Some(status) = locked(&self.0.legacy_unlock_failing_once).take() {
+            return Err(status);
         }
         let mut held = locked(&self.0.legacy_held);
         let resources = request
             .resources
             .into_iter()
             .filter(|resource| held.remove(&resource.description))
-            .collect();
+            .collect::<Vec<_>>();
+        if resources.is_empty() {
+            return Err(Status::not_found("none of the resources has a lock"));
+        }
+        if let Some(status) = locked(&self.0.legacy_unlock_answer_lost).take() {
+            return Err(status);
+        }
         Ok(Response::new(legacy::UnlockResponse { resources }))
     }
 

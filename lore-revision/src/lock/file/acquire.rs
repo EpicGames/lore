@@ -452,7 +452,7 @@ fn report_unreleased(taken: &[lock::LockResource], released: &[String], failed: 
 /// arrive, or said the lock store was unavailable, stays held. The acquisition fails with
 /// `Cancelled` where a batch was cancelled, and otherwise with a failed batch's failure, even where
 /// that release fails in part or whole: it reports each lock the release released, logs a release
-/// whose every request failed, and reports each other lock it asked to release not acquired, as
+/// that failed and released none, and reports each other lock it asked to release not acquired, as
 /// [`LoreLockFileNotAcquiredReason::Unknown`], since it may remain held ([`report_unreleased`]).
 async fn acquire_original(
     repository: Arc<RepositoryContext>,

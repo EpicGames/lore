@@ -35,7 +35,7 @@ fn lock_service(lock_store: store::MockMockLockStore) -> LoreLockService {
 }
 
 /// `count` resources on one branch, each with its own full-length hash.
-fn resources(count: usize) -> Vec<Resource> {
+pub(super) fn resources(count: usize) -> Vec<Resource> {
     (0..count)
         .map(|index| {
             let mut hash = [0u8; size_of::<Hash>()];
@@ -822,7 +822,7 @@ mod unlock {
             .withf(move |owner, validate_user, repo, resources| {
                 owner == "caller" && *validate_user && *repo == repository && resources.len() == 1
             })
-            .return_once(|_, _, _, _| Ok(vec![]));
+            .return_once(|_, _, _, resources| Ok(resources.to_vec()));
         let lock_service = lock_service_forwarding(
             lock_store,
             Arc::new(AllowAllRepositoryAuthorizer),
@@ -1070,7 +1070,7 @@ mod actions {
         lock_store
             .expect_unlock_resources()
             .withf(move |_, validate_user, _, _| *validate_user == validate)
-            .return_once(|_, _, _, _| Ok(vec![]));
+            .return_once(|_, _, _, resources| Ok(resources.to_vec()));
         lock_store
     }
 

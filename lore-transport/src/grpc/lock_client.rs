@@ -3,6 +3,7 @@
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
+use lore_base::error::SlowDown;
 use lore_base::lore_debug;
 use lore_base::types::Context;
 use lore_base::types::LockData;
@@ -15,6 +16,7 @@ use lore_proto::lock::StatusRequest;
 use lore_proto::lock::UnlockRequest;
 use lore_proto::lock::lock_service_client::LockServiceClient;
 use lore_proto::lore::lock::v1::causal_lock_service_client::CausalLockServiceClient;
+use parking_lot::Mutex;
 use tonic::Code;
 
 use super::AuthorizedService;
@@ -25,6 +27,7 @@ use super::RequestScopedCounter;
 use super::grpc_retry;
 use super::handle_error_as;
 use crate::error::OriginalLockError;
+use crate::error::may_have_run;
 use crate::error::original_lock_error;
 
 /// The clients of the original lock service, `urc.lock`, and of the causal lock service,
@@ -149,9 +152,15 @@ impl LockService {
         Ok(locks.into_iter().map(Into::into).collect())
     }
 
+    /// Releases the locks held on `resources`, and answers the resources whose lock the remote
+    /// released. The remote answers `NOT_FOUND` where none of them has a lock, which is none here.
+    ///
+    /// Sets `unknown` to the failure of an attempt that may have released the locks all the same
+    /// ([`may_have_run`]).
     pub async fn unlock(
         &self,
         resources: &[LockResource],
+        unknown: &Mutex<Option<OriginalLockError>>,
     ) -> Result<Vec<LockResource>, OriginalLockError> {
         lore_debug!("Releasing resources");
 
@@ -173,7 +182,13 @@ impl LockService {
                     if status.code() == Code::NotFound {
                         return Ok(vec![]);
                     }
-                    handle_error_as(&mut retry, status, original_lock_error).await?;
+                    let may_have_run = may_have_run(&status);
+                    let retried = handle_error_as(&mut retry, status, original_lock_error).await;
+                    if may_have_run {
+                        let failure = retried.as_ref().err().cloned();
+                        *unknown.lock() = Some(failure.unwrap_or_else(|| SlowDown.into()));
+                    }
+                    retried?;
                 }
             }
         };

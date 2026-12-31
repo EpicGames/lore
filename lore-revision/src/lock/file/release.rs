@@ -533,10 +533,13 @@ async fn release_original(
         .map(drop)
 }
 
-/// Releases the locks on `resources` of the repository `repository_id` through the original lock
-/// service on `remote`, in batches sent at once, and reports each released path. Answers the paths
-/// of the locks it released, sorted, the vector the report is built from. Fails only when every
-/// batch fails, so `resources` must not be empty.
+/// Releases the locks held on `resources` of the repository `repository_id` through the original
+/// lock service on `remote`, in batches sent at once, and reports each released path, or that none
+/// of `resources` has a lock. Answers the paths of the locks it released, sorted, the vector the
+/// report is built from. A batch that names a lock another user holds when the server checks it
+/// fails and releases nothing, unless the caller is a repository `Owner` or `Admin`. Fails,
+/// reporting nothing, where a batch fails and no other releases a lock, since the failed batch's
+/// locks may be held.
 pub(crate) async fn unlock_original(
     repository_id: RepositoryId,
     remote: &Arc<lore_transport::Connection>,
@@ -586,9 +589,10 @@ pub(crate) async fn unlock_original(
         lore_error!("Failed to lock-release {num_batch_failed} batch(es) out of {num_batches}");
     }
 
-    if num_batch_success == 0 {
-        return Err(first_batch_error
-            .unwrap_or_else(|| ReleaseError::internal("Failed to release the lock")));
+    if unlocks.is_empty()
+        && let Some(error) = first_batch_error
+    {
+        return Err(error);
     }
 
     lore_debug!("Unlocked {} path(s)", unlocks.len());

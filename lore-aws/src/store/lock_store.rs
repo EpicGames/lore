@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: MIT
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -48,6 +50,7 @@ use crate::dynamodb::TransactDelete;
 use crate::dynamodb::TransactPut;
 use crate::dynamodb::TransactWriteItem;
 use crate::dynamodb::cancellation_reason::interesting_cancellation_reason_filter;
+use crate::store::maybe_applied;
 use crate::store::store_transient;
 use crate::store::with_backoff;
 
@@ -546,10 +549,14 @@ impl DynamoDbLockStore {
         Ok(output)
     }
 
-    /// One attempt at unlocking `resources`, under the request token `token`.
+    /// One attempt at one transaction that unlocks `resources`, at most
+    /// [`TRANSACT_WRITE_ITEMS_CHUNKS`](crate::dynamodb::TRANSACT_WRITE_ITEMS_CHUNKS) of them,
+    /// under the request token `token`: the indices of the resources without a lock, ascending. It
+    /// released every lock where there are none, and otherwise nothing.
     ///
-    /// Every attempt of one unlock sends the same items under the same `token`, so an attempt after
-    /// one that applied unseen is answered with that success instead of finding its locks gone.
+    /// Every attempt of one transaction sends the same items under the same `token`, so an attempt
+    /// after one that applied unseen is answered with that success instead of finding its locks
+    /// gone. Sets `unsure` where this one failed and may have applied ([`maybe_applied`]).
     #[lore_macro::lore_instrument]
     #[tracing::instrument(name = "DynamoDbLockStore::unlock_resources", skip_all)]
     async fn unlock_resources_once(
@@ -559,7 +566,8 @@ impl DynamoDbLockStore {
         repository: RepositoryId,
         resources: &[LockResource],
         token: Uuid,
-    ) -> Result<Vec<LockResource>, LockError> {
+        unsure: &AtomicBool,
+    ) -> Result<Vec<usize>, LockError> {
         let mut write_items = Vec::with_capacity(resources.len());
 
         for resource in resources {
@@ -572,24 +580,28 @@ impl DynamoDbLockStore {
 
             let key = to_item(&lock_key).internal("failed to serialize lock key")?;
 
+            let delete_item = TransactDelete::new(self.table_name.clone(), key);
             let delete_item = if validate_user {
-                TransactDelete::new(self.table_name.clone(), key)
+                delete_item
                     .condition("ownerId = :val")
                     .value(":val", AttributeValue::string(owner_id))
                     .returning_old_on_failure()
             } else {
-                TransactDelete::new(self.table_name.clone(), key)
+                delete_item.condition("attribute_exists(ownerId)")
             };
 
             write_items.push(TransactWriteItem::Delete(delete_item));
         }
 
-        match self
+        let answer = self
             .dynamodb
             .transact_write_items(&self.table_name, write_items, token)
-            .await
-        {
-            Ok(_) => Ok(resources.to_vec()),
+            .await;
+        if answer.as_ref().is_err_and(maybe_applied) {
+            unsure.store(true, Ordering::Relaxed);
+        }
+        match answer {
+            Ok(_) => Ok(Vec::new()),
             Err(AwsError::Aws(error)) => {
                 let span = info_span!(
                     "transact_write_items_error",
@@ -602,12 +614,13 @@ impl DynamoDbLockStore {
                     .as_service_error()
                     .filter(|service| service.code.is_transaction_canceled_exception())
                 {
-                    let mut nothing_to_release = false;
+                    let mut missing = Vec::new();
 
-                    for reason in service
-                        .cancellation_reasons()
-                        .iter()
-                        .filter(interesting_cancellation_reason_filter)
+                    // The service gives one reason per item, in the order of the items, and only
+                    // its place names the resource of one that carries no row.
+                    for (index, reason) in (0..resources.len())
+                        .zip(service.cancellation_reasons())
+                        .filter(|(_, reason)| interesting_cancellation_reason_filter(reason))
                     {
                         let reason_code = reason.code().unwrap_or_default();
                         let batch_statement_error = BatchStatementErrorCode::from(reason_code);
@@ -629,7 +642,7 @@ impl DynamoDbLockStore {
                             // The check failed with no row behind it, so there was no lock to
                             // release. This is the one reason that establishes not-found; the
                             // fall-through below must not claim it without one.
-                            nothing_to_release = true;
+                            missing.push(index);
                         } else if batch_statement_error.is_transient() {
                             debug!(
                                 code = reason_code,
@@ -654,8 +667,8 @@ impl DynamoDbLockStore {
                         }
                     }
 
-                    if nothing_to_release {
-                        return Err(LockNotFound.into());
+                    if !missing.is_empty() {
+                        return Ok(missing);
                     }
 
                     // No reason named a lock this request holds, so the release was not applied;
@@ -701,6 +714,57 @@ impl DynamoDbLockStore {
                 ))
             }
         }
+    }
+
+    /// Unlocks those of `resources`, at most one transaction's worth, that are locked, and answers
+    /// them, none where none is.
+    ///
+    /// Sends one transaction where every one is locked. A resource without a lock cancels it, and
+    /// the others go out in one more. A lock released by someone else between two transactions
+    /// cancels the later one in the same way, and each is smaller than the one before. With
+    /// `validate_user`, a lock another user holds fails the transaction that names it, and one that
+    /// another user takes on a resource already left out is left alone and left out of the answer.
+    ///
+    /// Fails as [`Unavailable`] rather than [`SlowDown`] where an attempt of the transaction may have
+    /// applied, so that a caller knows its locks may be released.
+    async fn unlock_held(
+        &self,
+        owner_id: &str,
+        validate_user: bool,
+        repository: RepositoryId,
+        resources: &[LockResource],
+    ) -> Result<Vec<LockResource>, LockError> {
+        let mut held = resources.to_vec();
+        while !held.is_empty() {
+            let token = Uuid::new_v4();
+            let unsure = AtomicBool::new(false);
+            let missing = with_backoff(is_retried, || {
+                self.unlock_resources_once(
+                    owner_id,
+                    validate_user,
+                    repository,
+                    &held,
+                    token,
+                    &unsure,
+                )
+            })
+            .await
+            .map_err(|error| match error {
+                LockError::SlowDown(shed) if unsure.load(Ordering::Relaxed) => {
+                    LockError::Unavailable(
+                        Unavailable.chain_err(shed, "an attempt may have released the locks"),
+                    )
+                }
+                error => error,
+            })?;
+            if missing.is_empty() {
+                break;
+            }
+            for index in missing.into_iter().rev() {
+                held.remove(index);
+            }
+        }
+        Ok(held)
     }
 }
 
@@ -797,11 +861,21 @@ impl LockStore for DynamoDbLockStore {
         repository: RepositoryId,
         resources: &[LockResource],
     ) -> Result<Vec<LockResource>, LockError> {
-        let token = Uuid::new_v4();
-        with_backoff(is_retried, || {
-            self.unlock_resources_once(owner_id, validate_user, repository, resources, token)
-        })
-        .await
+        let mut released = Vec::new();
+        for batch in resources.chunks(crate::dynamodb::TRANSACT_WRITE_ITEMS_CHUNKS) {
+            let unlocked = self
+                .unlock_held(owner_id, validate_user, repository, batch)
+                .await?;
+            if released.is_empty() {
+                released = unlocked;
+            } else {
+                released.extend(unlocked);
+            }
+        }
+        if released.is_empty() {
+            return Err(LockNotFound.into());
+        }
+        Ok(released)
     }
 
     /// One `DynamoDB` transaction's worth.

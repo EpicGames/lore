@@ -1650,6 +1650,424 @@ async fn an_unlock_sent_again_reuses_its_request_token() {
         .await;
 }
 
+/// The hashes of the lock rows `items` delete, in the order of the transaction.
+fn deleted(items: &[TransactWriteItem]) -> Vec<Hash> {
+    items
+        .iter()
+        .map(|item| {
+            let TransactWriteItem::Delete(delete) = item else {
+                panic!("an unlock only deletes, got {item:?}");
+            };
+            let hash = delete
+                .key
+                .get(HASH_KEY)
+                .and_then(AttributeValue::as_blob)
+                .expect("the row's hash key");
+            Hash::from(hash)
+        })
+        .collect()
+}
+
+/// The rows a transaction deletes, and its request token.
+type SentUnlock = (Vec<Hash>, Uuid);
+
+/// A lock table that applies an unlock as `DynamoDB` applies a transaction of conditional deletes:
+/// whole, or cancelled with one reason per item.
+#[derive(Clone, Default)]
+struct UnlockTable {
+    /// The owner of each lock held, by the hash of its row.
+    held: Arc<std::sync::Mutex<std::collections::HashMap<Hash, String>>>,
+    /// Each transaction the table was sent.
+    sent: Arc<std::sync::Mutex<Vec<SentUnlock>>>,
+}
+
+impl UnlockTable {
+    /// A table where `owner` holds the locks on `resources`.
+    fn holding(owner: &str, resources: &[LockResource]) -> Self {
+        let table = Self::default();
+        table.hold(owner, resources);
+        table
+    }
+
+    fn hold(&self, owner: &str, resources: &[LockResource]) {
+        self.held.lock().unwrap().extend(
+            resources
+                .iter()
+                .map(|resource| (resource.hash, owner.to_string())),
+        );
+    }
+
+    /// The hashes of the rows the table holds, sorted.
+    fn left(&self) -> Vec<Hash> {
+        let mut left: Vec<Hash> = self.held.lock().unwrap().keys().copied().collect();
+        left.sort();
+        left
+    }
+
+    /// The transactions sent so far.
+    fn sent(&self) -> Vec<SentUnlock> {
+        self.sent.lock().unwrap().clone()
+    }
+
+    fn apply(
+        &self,
+        items: &[TransactWriteItem],
+        token: Uuid,
+    ) -> Result<Vec<WriteOutput>, DynamoError> {
+        let rows = deleted(items);
+        self.sent.lock().unwrap().push((rows.clone(), token));
+        let mut held = self.held.lock().unwrap();
+        let reasons: Vec<CancellationReason> = items
+            .iter()
+            .zip(&rows)
+            .map(|(item, row)| {
+                let TransactWriteItem::Delete(delete) = item else {
+                    panic!("an unlock only deletes, got {item:?}");
+                };
+                let caller = delete.values.iter().find_map(|(_, value)| value.as_str());
+                match held.get(row) {
+                    Some(owner) if caller.is_some_and(|caller| caller != owner) => {
+                        reason_with_lock(
+                            "ConditionalCheckFailed",
+                            owner,
+                            RepositoryId::default(),
+                            BranchId::default(),
+                            *row,
+                            "held by another user",
+                        )
+                    }
+                    None if delete.condition_expression.is_some() => {
+                        reason("ConditionalCheckFailed")
+                    }
+                    _ => reason("None"),
+                }
+            })
+            .collect();
+        if reasons.iter().any(|reason| reason.code() != Some("None")) {
+            return Err(transaction_canceled(reasons));
+        }
+        for row in &rows {
+            held.remove(row);
+        }
+        Ok(vec![WriteOutput::default()])
+    }
+
+    /// A lock store over this table.
+    fn store(&self) -> DynamoDbLockStore {
+        let table = self.clone();
+        let mut dynamodb_mock = MockDynamoDb::default();
+        dynamodb_mock.expect_transact_write_items().returning(
+            move |_: &Arc<str>, items: Vec<TransactWriteItem>, token: Uuid| {
+                table.apply(&items, token)
+            },
+        );
+        DynamoDbLockStore {
+            dynamodb: dynamodb_mock.into(),
+            table_name: Arc::from(TABLE_NAME),
+        }
+    }
+}
+
+fn hashes(resources: &[LockResource]) -> Vec<Hash> {
+    resources.iter().map(|resource| resource.hash).collect()
+}
+
+/// An unlock whose every resource is locked is one transaction, whoever's locks the caller may
+/// release.
+#[tokio::test]
+async fn an_unlock_of_held_locks_is_one_transaction() {
+    for validate_user in [true, false] {
+        let named = [one_resource(), one_resource(), one_resource()];
+        let table = UnlockTable::holding("some-owner", &named);
+
+        let released = table
+            .store()
+            .unlock_resources("some-owner", validate_user, RepositoryId::default(), &named)
+            .await
+            .expect("every lock is held");
+
+        assert_eq!(released, named);
+        assert_eq!(table.sent().len(), 1);
+        assert_eq!(table.left(), []);
+    }
+}
+
+/// An unlock of three resources of which one has no lock, whichever it is, sends the other two
+/// again in one more transaction, under a token of its own, and answers those two in the order
+/// named.
+#[tokio::test]
+async fn an_unlock_releases_the_locks_held_beside_a_resource_without_one() {
+    for validate_user in [true, false] {
+        for missing in 0..3 {
+            let named = [one_resource(), one_resource(), one_resource()];
+            let mut locked = named.to_vec();
+            locked.remove(missing);
+            let table = UnlockTable::holding("some-owner", &locked);
+
+            let released = table
+                .store()
+                .unlock_resources("some-owner", validate_user, RepositoryId::default(), &named)
+                .await
+                .expect("the unlock releases what is held");
+
+            assert_eq!(released, locked, "missing {missing}");
+            assert_eq!(table.left(), [], "missing {missing}");
+            let sent = table.sent();
+            assert_eq!(sent.len(), 2, "missing {missing}");
+            assert_eq!(sent[1].0, hashes(&locked), "missing {missing}");
+            assert_ne!(
+                sent[0].1, sent[1].1,
+                "another set of items is another request"
+            );
+        }
+    }
+}
+
+/// An unlock none of whose resources has a lock, one named alone or several, is one transaction and
+/// fails as not found.
+#[tokio::test]
+async fn an_unlock_of_resources_without_a_lock_is_not_found() {
+    for validate_user in [true, false] {
+        for named in [vec![one_resource()], vec![one_resource(), one_resource()]] {
+            let table = UnlockTable::default();
+
+            let error = table
+                .store()
+                .unlock_resources("some-owner", validate_user, RepositoryId::default(), &named)
+                .await
+                .expect_err("no lock is there to release");
+
+            assert!(matches!(error, LockError::LockNotFound(_)), "{error:?}");
+            assert_eq!(table.sent().len(), 1);
+        }
+    }
+}
+
+/// An unlock that names a lock another user holds, wherever it stands beside a lock of the
+/// caller's and a resource without one, is one transaction, fails as not owned and releases
+/// nothing.
+#[tokio::test]
+async fn an_unlock_naming_a_lock_of_another_user_releases_nothing() {
+    for order in [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ] {
+        let named = [one_resource(), one_resource(), one_resource()];
+        let table = UnlockTable::holding("some-owner", &named[..1]);
+        table.hold("another-owner", &named[1..2]);
+        let before = table.left();
+
+        let error = table
+            .store()
+            .unlock_resources(
+                "some-owner",
+                true,
+                RepositoryId::default(),
+                &order.map(|index: usize| named[index].clone()),
+            )
+            .await
+            .expect_err("a lock another user holds fails the unlock");
+
+        assert!(
+            matches!(error, LockError::LockNotOwned(_)),
+            "order {order:?}: {error:?}"
+        );
+        assert_eq!(table.sent().len(), 1, "order {order:?}");
+        assert_eq!(table.left(), before, "order {order:?}");
+    }
+}
+
+/// A lock someone else releases between an unlock's two transactions is left out of a third, and
+/// the answer names only the lock that one released.
+#[tokio::test]
+async fn an_unlock_leaves_out_a_lock_released_between_its_transactions() {
+    let named = [one_resource(), one_resource(), one_resource()];
+    let table = UnlockTable::holding("some-owner", &named[1..]);
+    let released_meanwhile = named[1].hash;
+    let applied = table.clone();
+    let mut dynamodb_mock = MockDynamoDb::default();
+    dynamodb_mock.expect_transact_write_items().returning(
+        move |_: &Arc<str>, items: Vec<TransactWriteItem>, token: Uuid| {
+            let outcome = applied.apply(&items, token);
+            applied.held.lock().unwrap().remove(&released_meanwhile);
+            outcome
+        },
+    );
+    let lock_store = DynamoDbLockStore {
+        dynamodb: dynamodb_mock.into(),
+        table_name: Arc::from(TABLE_NAME),
+    };
+
+    let released = lock_store
+        .unlock_resources("some-owner", true, RepositoryId::default(), &named)
+        .await
+        .expect("the unlock releases what is still held");
+
+    assert_eq!(released, named[2..]);
+    assert_eq!(table.sent().len(), 3);
+    assert_eq!(table.left(), []);
+}
+
+/// A lock another user takes between an unlock's two transactions fails the call as not owned, and
+/// it releases nothing, where the second transaction names the resource. Where the first found the
+/// resource without a lock, the call releases the others and answers them alone, and the other
+/// user's lock stays held.
+#[tokio::test]
+async fn an_unlock_meets_a_lock_another_user_takes_between_its_transactions() {
+    for (taken, fails) in [(2, true), (0, false)] {
+        let named = [one_resource(), one_resource(), one_resource()];
+        let table = UnlockTable::holding("some-owner", &named[1..]);
+        let taken = named[taken].clone();
+        let applied = table.clone();
+        let mut dynamodb_mock = MockDynamoDb::default();
+        dynamodb_mock.expect_transact_write_items().returning(
+            move |_: &Arc<str>, items: Vec<TransactWriteItem>, token: Uuid| {
+                let outcome = applied.apply(&items, token);
+                if applied.sent().len() == 1 {
+                    applied.hold("another-owner", std::slice::from_ref(&taken));
+                }
+                outcome
+            },
+        );
+        let lock_store = DynamoDbLockStore {
+            dynamodb: dynamodb_mock.into(),
+            table_name: Arc::from(TABLE_NAME),
+        };
+        let before = table.left();
+
+        let outcome = lock_store
+            .unlock_resources("some-owner", true, RepositoryId::default(), &named)
+            .await;
+
+        assert_eq!(table.sent().len(), 2);
+        if fails {
+            let error = outcome.expect_err("a lock another user holds fails the unlock");
+            assert!(matches!(error, LockError::LockNotOwned(_)), "{error:?}");
+            assert_eq!(table.left(), before);
+        } else {
+            let released = outcome.expect("the resource was found without a lock");
+            assert_eq!(released, named[1..]);
+            assert_eq!(
+                *table.held.lock().unwrap(),
+                std::collections::HashMap::from([(named[0].hash, "another-owner".to_string())])
+            );
+        }
+    }
+}
+
+/// The transaction an unlock sends for the locks that are held, whose answer is lost, is sent again
+/// under its own token, so the service answers it with the release it already applied.
+#[tokio::test(start_paused = true)]
+async fn an_unlock_that_leaves_out_a_resource_reuses_its_second_token() {
+    let named = [one_resource(), one_resource()];
+    let table = UnlockTable::holding("some-owner", &named[1..]);
+    let applied = table.clone();
+    let mut dynamodb_mock = MockDynamoDb::default();
+    dynamodb_mock.expect_transact_write_items().returning(
+        move |_: &Arc<str>, items: Vec<TransactWriteItem>, token: Uuid| {
+            let replayed = applied.sent().iter().any(|(_, sent)| *sent == token);
+            if replayed {
+                applied.sent.lock().unwrap().push((deleted(&items), token));
+                return Ok(vec![WriteOutput::default()]);
+            }
+            applied.apply(&items, token)?;
+            Err(AwsError::Aws(AwsCallError::Timeout))
+        },
+    );
+    let lock_store = DynamoDbLockStore {
+        dynamodb: dynamodb_mock.into(),
+        table_name: Arc::from(TABLE_NAME),
+    };
+
+    let released = lock_store
+        .unlock_resources("some-owner", true, RepositoryId::default(), &named)
+        .await
+        .expect("the transaction sent again is answered");
+
+    assert_eq!(released, named[1..]);
+    let sent = table.sent();
+    assert_eq!(sent.len(), 3);
+    assert_ne!(sent[0].1, sent[1].1);
+    assert_eq!(sent[1].1, sent[2].1);
+}
+
+/// An unlock whose transaction applied without an answer, and whose every later attempt the table
+/// shed, fails as unavailable, whether this store or the client below it sent the first of them: a
+/// caller that takes a shed call for one that did nothing would find no lock next and take it that
+/// there was none. Paused time, so the ladder isn't slept through.
+#[tokio::test(start_paused = true)]
+async fn an_unlock_that_went_unanswered_and_was_then_shed_is_unavailable() {
+    fn shed(resent: bool) -> DynamoError {
+        AwsError::Aws(AwsCallError::service(ServiceError {
+            resent,
+            status: http::StatusCode::BAD_REQUEST,
+            code: DynamoErrorCode::RequestLimitExceeded,
+            message: None,
+            request_id: None,
+            payload: ErrorPayload::None,
+        }))
+    }
+    let first_failures: [fn() -> DynamoError; 2] =
+        [|| AwsError::Aws(AwsCallError::Timeout), || shed(true)];
+    for first_failure in first_failures {
+        let named = [one_resource()];
+        let table = UnlockTable::holding("some-owner", &named);
+        let applied = table.clone();
+        let mut dynamodb_mock = MockDynamoDb::default();
+        dynamodb_mock.expect_transact_write_items().returning(
+            move |_: &Arc<str>, items: Vec<TransactWriteItem>, token: Uuid| {
+                if !applied.sent().is_empty() {
+                    return Err(shed(false));
+                }
+                applied.apply(&items, token)?;
+                Err(first_failure())
+            },
+        );
+        let lock_store = DynamoDbLockStore {
+            dynamodb: dynamodb_mock.into(),
+            table_name: Arc::from(TABLE_NAME),
+        };
+
+        let error = lock_store
+            .unlock_resources("some-owner", true, RepositoryId::default(), &named)
+            .await
+            .expect_err("no attempt was answered with a release");
+
+        assert!(error.is_unavailable(), "{error:?}");
+        assert_eq!(table.left(), []);
+    }
+}
+
+/// An unlock of more resources than one transaction takes sends them in several, and a resource
+/// without a lock is left out of its own transaction alone.
+#[tokio::test]
+async fn an_unlock_past_one_transaction_leaves_out_the_resource_without_a_lock() {
+    let limit = UnlockTable::default()
+        .store()
+        .max_lock_batch()
+        .expect("the store names its limit");
+    let named: Vec<LockResource> = (0..=limit + 1).map(|_| one_resource()).collect();
+    let missing = limit;
+    let mut locked = named.clone();
+    locked.remove(missing);
+    let table = UnlockTable::holding("some-owner", &locked);
+
+    let released = table
+        .store()
+        .unlock_resources("some-owner", true, RepositoryId::default(), &named)
+        .await
+        .expect("the unlock releases what is held");
+
+    assert_eq!(released, locked);
+    assert_eq!(table.left(), []);
+    let sizes: Vec<usize> = table.sent().iter().map(|(rows, _)| rows.len()).collect();
+    assert_eq!(sizes, [limit, 2, 1]);
+}
+
 /// A lock the caller already holds is dropped from the request and the rest sent again; the answer
 /// names only the locks the retry took.
 #[tokio::test]

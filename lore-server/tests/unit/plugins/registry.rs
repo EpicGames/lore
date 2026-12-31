@@ -296,7 +296,7 @@ impl LockStore for MockLockStore {
         _repository: RepositoryId,
         _resources: &[LockResource],
     ) -> Result<Vec<LockResource>, LockError> {
-        Ok(vec![])
+        Err(lore_base::error::LockNotFound.into())
     }
 }
 
