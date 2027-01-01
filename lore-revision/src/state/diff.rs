@@ -1185,6 +1185,14 @@ async fn add_change_for_solo_from_node(
             .node(from_nodes.repository.clone(), from_named_node.node)
             .await
         && from_node.address.context == check_node.address.context
+        // A newly added folder lists the file as an add, so keep the delete to pair it with.
+        && !to_nodes
+            .state
+            .try_node(to_nodes.repository.clone(), check_node.parent)
+            .await
+            .is_some_and(|parent| {
+                NodeFlags::from_bits_retain(parent.flags).contains(NodeFlags::StagedAdd)
+            })
     {
         // This node was moved, not deleted - skip adding delete change
         // The move will be reported from the "to" side iteration
