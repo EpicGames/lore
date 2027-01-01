@@ -1,14 +1,14 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
+// SPDX-FileCopyrightText: 2026 Nils DEYBACH
 // SPDX-License-Identifier: MIT
 use std::sync::Arc;
 
 use lore_aws::aws::*;
 
-/// Every service client in a process resolves the same identity, so one cache serves them all: a
-/// cache each would refresh each, and an invalidation learned from the service by one would not
-/// reach the others.
+/// Clients using the default credential chain share one credential cache per region, so
+/// refreshes and invalidations apply to every client on that chain.
 #[test]
-fn one_credential_chain_serves_every_client_in_a_region() {
+fn clients_in_the_same_region_share_the_default_credential_cache() {
     let first = default_credentials_chain("eu-west-1").expect("a chain builds");
     let again = default_credentials_chain("eu-west-1").expect("a chain builds");
 

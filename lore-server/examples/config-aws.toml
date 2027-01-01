@@ -23,12 +23,19 @@ mode = "aws"
 # AWS Plugin Configuration
 # ---------------------------------------------------------------------
 [plugins.aws]
+# Optional static-key profile from ~/.aws/credentials (or AWS_SHARED_CREDENTIALS_FILE).
+# Set `dynamodb_profile` here to apply it to every DynamoDB store, or override per store below.
+# Leave unset to use the default AWS credential chain (env vars, IAM role, instance profile).
+# dynamodb_profile = "aws-dynamodb"
 
 # Immutable store settings (S3 + DynamoDB)
 [plugins.aws.immutable_store]
 s3_bucket = "lore-fragments"
 # s3_endpoint_url = "http://localhost:4566"
 # s3_region = "us-east-1"
+# Profile in ~/.aws/credentials (or AWS_SHARED_CREDENTIALS_FILE) for S3-compatible endpoints with
+# their own static keys; leave unset to use the default credential chain
+# s3_profile = "object-storage"
 # Path-style addressing, for S3-compatible stores behind non-AWS hostnames such as MinIO
 # s3_force_path_style = false
 s3_slow_operation_threshold_millis = 5000
@@ -45,6 +52,7 @@ dynamodb_fragment_state_table = "lore-fragment-state"
 # dynamodb_fragment_metadata_table = "lore-fragment-metadata"
 # dynamodb_endpoint_url = "http://localhost:4566"
 # dynamodb_region = "us-east-1"
+# dynamodb_profile = "aws-dynamodb"
 dynamodb_slow_operation_threshold_millis = 2000
 # Backoff for resending the keys a batch read leaves unprocessed. max_attempts counts resends.
 # initial_backoff_ms, max_backoff_ms and max_attempts are required; jitter is optional.
@@ -69,6 +77,7 @@ dynamodb_slow_operation_threshold_millis = 2000
 dynamodb_table = "lore-mutable"
 # dynamodb_endpoint_url = "http://localhost:4566"
 # dynamodb_region = "us-east-1"
+# dynamodb_profile = "aws-dynamodb"
 dynamodb_slow_operation_threshold_millis = 2000
 timeout_millis = 15000
 
@@ -80,6 +89,7 @@ dynamodb_table = "lore-locks"
 # causal_dynamodb_table = "lore-causal-locks"
 # dynamodb_endpoint_url = "http://localhost:4566"
 # dynamodb_region = "us-east-1"
+# dynamodb_profile = "aws-dynamodb"
 dynamodb_slow_operation_threshold_millis = 1000
 timeout_millis = 15000
 # As for the immutable store.

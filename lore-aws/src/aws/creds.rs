@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
+// SPDX-FileCopyrightText: 2026 Nils DEYBACH
 // SPDX-License-Identifier: MIT
 //! Where credentials come from, and how they stay fresh.
 //!
@@ -206,15 +207,39 @@ impl ProvideCredentials for EnvProvider {
 
 /// Static keys from `~/.aws/credentials`, or `AWS_SHARED_CREDENTIALS_FILE`.
 ///
-/// Static keys only. A profile asking for a role, a process or an SSO session is refused with the
-/// workaround named, because silently skipping it would look like "no credentials found" to someone
-/// whose configuration is right for the AWS CLI.
+/// [`ProfileProvider::default`] reads `AWS_PROFILE` (or `default`) and declines with
+/// [`CredentialsError::NotProvided`] when the file or profile is absent, so the default chain can
+/// continue. [`ProfileProvider::named`] uses only that profile and fails with
+/// [`CredentialsError::Failed`] if the file cannot be read or the profile lacks static keys.
+///
+/// Static keys only: a profile asking for a role, a process or an SSO session is refused with
+/// [`CredentialsError::Unsupported`].
 #[derive(Debug, Default)]
-pub struct ProfileProvider;
+pub struct ProfileProvider {
+    profile: Option<String>,
+}
 
 impl ProfileProvider {
+    /// Select only this profile, regardless of `AWS_PROFILE`.
+    #[lore_macro::test_pub]
+    pub(crate) fn named(profile: String) -> Self {
+        Self {
+            profile: Some(profile),
+        }
+    }
+
+    fn unavailable(&self, reason: impl fmt::Display) -> CredentialsError {
+        match &self.profile {
+            Some(name) => CredentialsError::Failed {
+                provider: "profile",
+                detail: format!("profile {name:?}: {reason}"),
+            },
+            None => CredentialsError::NotProvided("profile"),
+        }
+    }
+
     fn credentials_path() -> Option<PathBuf> {
-        if let Ok(path) = std::env::var("AWS_SHARED_CREDENTIALS_FILE")
+        if let Some(path) = std::env::var_os("AWS_SHARED_CREDENTIALS_FILE")
             && !path.is_empty()
         {
             return Some(PathBuf::from(path));
@@ -236,13 +261,24 @@ impl ProfileProvider {
 #[async_trait]
 impl ProvideCredentials for ProfileProvider {
     async fn provide(&self) -> Result<Credentials, CredentialsError> {
-        let path = Self::credentials_path().ok_or(CredentialsError::NotProvided("profile"))?;
-        // No file is the ordinary case in a container, so it declines rather than failing.
-        let Ok(contents) = tokio::fs::read_to_string(&path).await else {
-            return Err(CredentialsError::NotProvided("profile"));
+        let path = Self::credentials_path()
+            .ok_or_else(|| self.unavailable("no shared credentials file path"))?;
+        let contents = tokio::fs::read_to_string(&path).await.map_err(|error| {
+            self.unavailable(format_args!("cannot read {}: {error}", path.display()))
+        })?;
+        let Some(name) = &self.profile else {
+            return parse_profile(&contents, &Self::profile_name());
         };
-
-        parse_profile(&contents, &Self::profile_name())
+        if name.trim().is_empty() {
+            return Err(self.unavailable("the profile name is empty"));
+        }
+        match parse_profile(&contents, name) {
+            Err(CredentialsError::NotProvided(_)) => Err(self.unavailable(format_args!(
+                "missing profile or incomplete static keys in {}",
+                path.display()
+            ))),
+            result => result,
+        }
     }
 
     fn name(&self) -> &'static str {
@@ -268,7 +304,16 @@ fn parse_profile(contents: &str, wanted: &str) -> Result<Credentials, Credential
             continue;
         }
 
-        if let Some(section) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+        if let Some(header) = line.strip_prefix('[') {
+            // Even a malformed header ends the previous profile. Its keys must stay separate.
+            in_profile = false;
+            let Some((section, suffix)) = header.split_once(']') else {
+                continue;
+            };
+            let suffix = suffix.trim_start();
+            if !suffix.is_empty() && !suffix.starts_with(['#', ';']) {
+                continue;
+            }
             let section = section.trim();
             let name = section.strip_prefix("profile ").unwrap_or(section).trim();
             in_profile = name == wanted;
@@ -307,9 +352,9 @@ fn parse_profile(contents: &str, wanted: &str) -> Result<Credentials, Credential
             Some(key) => Err(CredentialsError::Unsupported {
                 provider: "profile",
                 detail: format!(
-                    "profile {wanted:?} uses {key}, which this client does not resolve; run \
-                     `eval \"$(aws configure export-credentials --profile {wanted} --format env)\"` \
-                     and let the environment provider take it"
+                    "profile {wanted:?} uses {key}, which this client does not resolve; \
+                     use static keys or leave the client's profile setting unset and export \
+                     credentials with `aws configure export-credentials --profile {wanted} --format env`"
                 ),
             }),
             None => Err(CredentialsError::NotProvided("profile")),

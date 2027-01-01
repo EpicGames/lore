@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
+// SPDX-FileCopyrightText: 2026 Nils DEYBACH
 // SPDX-License-Identifier: MIT
 //! AWS store plugin factories.
 //!
@@ -89,6 +90,10 @@ pub struct AwsImmutableStorePluginConfig {
     #[serde(default)]
     pub s3_region: Option<String>,
 
+    /// Profile in the shared credentials file. Unset, S3 uses the default credential chain.
+    #[serde(default)]
+    pub s3_profile: Option<String>,
+
     /// `DynamoDB` table name for storing fragment associations.
     pub dynamodb_fragments_table: String,
 
@@ -128,6 +133,10 @@ pub struct AwsImmutableStorePluginConfig {
     /// Optional `DynamoDB` region.
     #[serde(default)]
     pub dynamodb_region: Option<String>,
+
+    /// Profile in the shared credentials file. Unset, `DynamoDB` uses the default credential chain.
+    #[serde(default)]
+    pub dynamodb_profile: Option<String>,
 
     /// Slow operation threshold in milliseconds for S3 operations.
     #[serde(default = "default_slow_threshold")]
@@ -205,6 +214,10 @@ pub struct AwsMutableStorePluginConfig {
     #[serde(default)]
     pub dynamodb_region: Option<String>,
 
+    /// Profile in the shared credentials file. Unset, `DynamoDB` uses the default credential chain.
+    #[serde(default)]
+    pub dynamodb_profile: Option<String>,
+
     /// Slow operation threshold in milliseconds for `DynamoDB` operations.
     #[serde(default = "default_slow_threshold")]
     pub dynamodb_slow_operation_threshold_millis: u64,
@@ -241,6 +254,10 @@ pub struct AwsLockStorePluginConfig {
     /// Optional `DynamoDB` region.
     #[serde(default)]
     pub dynamodb_region: Option<String>,
+
+    /// Profile for both lock tables in the shared credentials file. Unset, both use the default chain.
+    #[serde(default)]
+    pub dynamodb_profile: Option<String>,
 
     /// Slow operation threshold in milliseconds for `DynamoDB` operations.
     #[serde(default = "default_slow_threshold")]
@@ -333,6 +350,7 @@ impl ImmutableStorePluginFactory for AwsImmutableStorePluginFactory {
                     .for_store(StoreKind::Immutable)
                     .maybe_endpoint(plugin_config.s3_endpoint_url.clone())
                     .maybe_region(plugin_config.s3_region.clone())
+                    .maybe_profile(plugin_config.s3_profile)
                     .with_timeout_config(
                         TimeoutConfig::builder()
                             .operation_timeout(Duration::from_millis(plugin_config.timeout_millis))
@@ -357,6 +375,7 @@ impl ImmutableStorePluginFactory for AwsImmutableStorePluginFactory {
                     .for_store(StoreKind::Immutable)
                     .maybe_endpoint(plugin_config.dynamodb_endpoint_url.clone())
                     .maybe_region(plugin_config.dynamodb_region.clone())
+                    .maybe_profile(plugin_config.dynamodb_profile)
                     .with_timeout_config(
                         TimeoutConfig::builder()
                             .operation_timeout(Duration::from_millis(plugin_config.timeout_millis))
@@ -479,6 +498,7 @@ impl MutableStorePluginFactory for AwsMutableStorePluginFactory {
                     .for_store(StoreKind::Mutable)
                     .maybe_endpoint(plugin_config.dynamodb_endpoint_url.clone())
                     .maybe_region(plugin_config.dynamodb_region.clone())
+                    .maybe_profile(plugin_config.dynamodb_profile)
                     .with_timeout_config(
                         TimeoutConfig::builder()
                             .operation_timeout(Duration::from_millis(plugin_config.timeout_millis))
@@ -610,6 +630,7 @@ fn lock_store_client(
                 .for_store(StoreKind::Lock)
                 .maybe_endpoint(plugin_config.dynamodb_endpoint_url.clone())
                 .maybe_region(plugin_config.dynamodb_region.clone())
+                .maybe_profile(plugin_config.dynamodb_profile.clone())
                 .with_timeout_config(
                     TimeoutConfig::builder()
                         .operation_timeout(Duration::from_millis(plugin_config.timeout_millis))

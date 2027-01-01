@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
+// SPDX-FileCopyrightText: 2026 Nils DEYBACH
 // SPDX-License-Identifier: MIT
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
@@ -101,6 +102,35 @@ aws_secret_access_key = secret-dev
         &*parse_profile(file, "dev").unwrap().access_key_id,
         "AKIDDEV"
     );
+}
+
+#[test]
+fn section_headers_with_trailing_comments_or_errors_stay_isolated() {
+    for header in ["[other] # comment", "[other] ; comment"] {
+        let file = format!(
+            "[objects]\naws_access_key_id = A\n{header}\n\
+             aws_access_key_id = X\naws_secret_access_key = B\n"
+        );
+        assert!(
+            parse_profile(&file, "objects")
+                .unwrap_err()
+                .is_not_provided()
+        );
+        assert_eq!(&*parse_profile(&file, "other").unwrap().access_key_id, "X");
+    }
+
+    for header in ["[other", "[other] invalid"] {
+        let file = format!(
+            "[objects]\naws_access_key_id = A\n{header}\n\
+             aws_access_key_id = X\naws_secret_access_key = B\n"
+        );
+        assert!(
+            parse_profile(&file, "objects")
+                .unwrap_err()
+                .is_not_provided()
+        );
+        assert!(parse_profile(&file, "other").unwrap_err().is_not_provided());
+    }
 }
 
 /// A profile that is right for the AWS CLI but unsupported here is refused as unsupported rather
