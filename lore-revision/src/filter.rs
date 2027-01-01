@@ -642,14 +642,25 @@ pub fn parse_filter(bytes: &[u8], path: &Path) -> Result<FilterInstance, FilterE
     let mut filter = FilterInstance::default();
     let mut has_include = false;
     let mut has_exclude = false;
-    for (_, negated, glob) in authored_rules(&text) {
-        if negated {
-            filter.add_inclusion(glob)?;
-            has_include = true;
+    for (line, negated, glob) in authored_rules(&text) {
+        let added = if negated {
+            filter.add_inclusion(glob)
         } else {
-            filter.add_exclusion(glob)?;
-            has_exclude = true;
-        }
+            filter.add_exclusion(glob)
+        };
+        added.map_err(|error| {
+            let rule = if negated {
+                format!("!{glob}")
+            } else {
+                glob.to_string()
+            };
+            FilterError::internal_with_context(
+                error,
+                &format!("{}: line {line}: {rule}", path.display()),
+            )
+        })?;
+        has_include |= negated;
+        has_exclude |= !negated;
     }
 
     if has_include && !has_exclude {
