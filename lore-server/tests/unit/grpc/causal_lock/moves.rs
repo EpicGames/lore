@@ -794,6 +794,12 @@ async fn a_confirm_whose_moves_fail_announces_the_locks_it_reserved() {
 /// an older one's reservation of file 1, on a branch of its own, while the source branch releases
 /// file 0, with `meanwhile` run before the older one confirms. Answers the last result of each file
 /// and the confirm's counts, with the `NotTaken` batches.
+///
+/// Each retry of a yield reserves file 0 again, and the retry that settles can read it before the
+/// release and file 1 after the older one's confirm, leaving the move granted with no new result
+/// for file 0. So the older one confirms only once the store has reserved file 0 for the
+/// transaction, the first reservation it makes after the older one's. A stream that only moves
+/// locks never yields: its conflicts are final.
 async fn yield_after_a_move(
     fixture: &Fixture,
     opening: fn(&Fixture, BranchId) -> lock_v1::Open,
@@ -821,8 +827,10 @@ async fn yield_after_a_move(
     fixture.entry(&older, 1).await;
     assert_eq!(outcome(&older.result().await), Outcome::Granted);
 
+    let open = opening(fixture, from);
+    let yields = !open.moves_only;
     let mut newer = fixture
-        .open(&service, opening(fixture, from), |request| request)
+        .open(&service, open, |request| request)
         .await
         .expect("the acquisition opens");
     fixture.entry(&newer, 0).await;
@@ -831,6 +839,9 @@ async fn yield_after_a_move(
     fixture.entry(&newer, 1).await;
     until(|| async { store.completed_reservations() >= 3 }).await;
     end_lock(fixture, from, 0).await;
+    if yields {
+        until(|| async { store.reserved_count() >= 2 }).await;
+    }
     meanwhile(&fixture.service()).await;
     older.confirm().await;
     assert_eq!(older.confirmed().await.1.granted, 1);
