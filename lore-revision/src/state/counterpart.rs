@@ -3,6 +3,7 @@
 //! The node of one tree that is a given node of another, for trees that may not share node IDs.
 
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use lore_base::types::Context;
@@ -20,6 +21,7 @@ use crate::node::NodeIDExt;
 use crate::node::ROOT_NODE;
 use crate::repository::RepositoryContext;
 use crate::state::BlockCursor;
+use crate::state::ChangeStream;
 use crate::state::PathStop;
 use crate::state::State;
 use crate::state::StateError;
@@ -174,6 +176,61 @@ impl MovedFiles<'_> {
                 }
                 Ok(None)
             }
+        }
+    }
+}
+
+/// What [`find_files_by_id`] found.
+#[derive(Default)]
+pub(crate) struct FilesFound {
+    /// The files of the first tree, with their nodes in it.
+    pub(crate) from: FileIds,
+    /// The files of the second tree, with their nodes in it.
+    pub(crate) to: FileIds,
+    /// Whether every file was found, which stopped the diff there.
+    pub(crate) every: bool,
+}
+
+/// Looks for files by their file ID in one diff of the whole of `from` against the whole of `to`,
+/// two trees of `repository`, that stops once it found every one: those `in_from` names on the side
+/// of `from`, and those `in_to` names on the side of `to`. A tree holds one node per file ID, so a
+/// file the two trees hold at different paths is at a path where the other tree holds another node
+/// or nothing, which the diff names. A file both trees hold at one path isn't found.
+pub(crate) async fn find_files_by_id(
+    repository: &Arc<RepositoryContext>,
+    from: &Arc<State>,
+    to: &Arc<State>,
+    mut in_from: HashSet<Context>,
+    mut in_to: HashSet<Context>,
+) -> Result<FilesFound, StateError> {
+    let mut found = FilesFound {
+        from: FileIds::with_capacity(in_from.len()),
+        to: FileIds::with_capacity(in_to.len()),
+        every: false,
+    };
+    let (walk_repository, from, to) = (repository.clone(), from.clone(), to.clone());
+    let mut walk = ChangeStream::spawn(async move |changes| {
+        super::diff_for_delta(walk_repository, from, to, &changes).await
+    });
+    loop {
+        let Some(change) = walk.next().await else {
+            walk.finish().await?;
+            return Ok(found);
+        };
+        if let Some((file_id, node)) = side_file(&change.from)
+            && in_from.remove(&file_id)
+        {
+            found.from.insert(file_id, node);
+        }
+        if let Some((file_id, node)) = side_file(&change.to)
+            && in_to.remove(&file_id)
+        {
+            found.to.insert(file_id, node);
+        }
+        if in_from.is_empty() && in_to.is_empty() {
+            found.every = true;
+            walk.abandon().await;
+            return Ok(found);
         }
     }
 }

@@ -12,6 +12,8 @@ use bytes::BufMut;
 use bytes::Bytes;
 use bytes::BytesMut;
 use lore_error_set::prelude::*;
+use lore_storage::ReadOptions;
+use lore_storage::WriteOptions;
 use serde::Serialize;
 
 use crate::errors::*;
@@ -545,9 +547,8 @@ impl DependencyData {
 /// Load dependency data for a node from its file metadata.
 ///
 /// Reads the `NodeFileMetadata` for the given node, deserializes the
-/// `Metadata`, and extracts the dependency blob stored under `key`.
-/// Handles both inline (`MetadataType::Binary`) and indirect
-/// (`MetadataType::Address`) storage transparently.
+/// `Metadata`, and extracts the dependency blob stored under `key`
+/// ([`read_value`]).
 ///
 /// Returns an empty `DependencyData` if the node has no metadata or
 /// the key is not present.
@@ -563,55 +564,67 @@ pub async fn load_dependency_data(
     else {
         return Ok(DependencyData::new());
     };
+    let decode = |blob: &[u8]| Ok(DependencyData::deserialize(blob)?);
+    let options = read_options(&repository, DEPENDENCY_BLOB_MAX_SIZE);
+    let data = read_value(&repository, &metadata, key, options, decode).await?;
+    Ok(data.unwrap_or_default())
+}
 
-    let (value_bytes, metadata_type) = match metadata.get_typed(key) {
-        Ok(result) => result,
-        Err(crate::metadata::MetadataError::FileNotFound(_)) => return Ok(DependencyData::new()),
-        Err(err) => {
-            return Err(DependencyError::internal_with_context(
-                err,
-                "reading dependency metadata key",
-            ));
-        }
+/// What a read of a list asks: it keeps what it fetches in the local store, and refuses more than
+/// `most` bytes as `Oversized`, reading none of it.
+fn read_options(repository: &RepositoryContext, most: usize) -> ReadOptions {
+    immutable::read_options_from_repository(repository)
+        .with_cache()
+        .with_max_content_size(most as u64)
+}
+
+/// What `decode` makes of the value `metadata` holds under `key`, stored inline
+/// (`MetadataType::Binary`) or in the immutable store (`MetadataType::Address`), `None` where it
+/// holds none. Reads one in the immutable store with `options` ([`read_options`]).
+async fn read_value<T>(
+    repository: &Arc<RepositoryContext>,
+    metadata: &Metadata,
+    key: &str,
+    options: ReadOptions,
+    decode: impl FnOnce(&[u8]) -> Result<T, DependencyError>,
+) -> Result<Option<T>, DependencyError> {
+    let Some((value_bytes, metadata_type)) = metadata
+        .find_typed(key)
+        .forward_any::<DependencyError>("reading dependency metadata key")?
+    else {
+        return Ok(None);
     };
 
     match metadata_type {
-        MetadataType::Binary => Ok(DependencyData::deserialize(value_bytes)?),
+        MetadataType::Binary => decode(value_bytes).map(Some),
         MetadataType::Address => {
             let address = Metadata::to_address(value_bytes)
                 .forward::<DependencyError>("parsing dependency address")?;
-            let options = immutable::read_options_from_repository(&repository)
-                .with_cache()
-                .with_max_content_size(DEPENDENCY_BLOB_MAX_SIZE as u64);
-            let blob = immutable::read(repository, address, None, options)
+            let blob = immutable::read(repository.clone(), address, None, options)
                 .await
                 .forward::<DependencyError>("reading dependency blob from immutable store")?;
-            Ok(DependencyData::deserialize(&blob)?)
+            decode(&blob).map(Some)
         }
         _ => Err(Internal::msg("unexpected metadata type for dependency key").into()),
     }
 }
 
-/// Store dependency data for a node in its file metadata.
+/// Sets the dependency list `metadata` holds under `key` to `data` ([`write_value`]). An empty
+/// `data` removes the key.
 ///
-/// Uses an optimistic locking loop to handle concurrent metadata
-/// modifications. The dependency blob is stored inline
-/// (`MetadataType::Binary`) when at or below [`DEPENDENCY_INLINE_THRESHOLD`],
-/// or written to the immutable store with an `Address` reference
-/// (`MetadataType::Address`) when larger.
-///
-/// When `data` is empty, the metadata key is removed entirely.
-pub async fn store_dependency_data(
-    repository: Arc<RepositoryContext>,
-    state: &State,
-    node_id: NodeID,
+/// Refuses a list above [`DEPENDENCY_BLOB_MAX_SIZE`] as `InvalidArguments`:
+/// [`load_dependency_data`] reads none that large back.
+async fn write_list(
+    repository: &Arc<RepositoryContext>,
+    metadata: &mut Metadata,
     key: &str,
     data: &DependencyData,
 ) -> Result<(), DependencyError> {
-    // Reject blobs that would exceed the read-side cap before writing. The
-    // deserializer caps loads at DEPENDENCY_BLOB_MAX_SIZE, so storing
-    // anything larger would be a write we could never read back — fail at
-    // the setter rather than trap the data.
+    if data.is_empty() {
+        metadata.remove_key(key);
+        return Ok(());
+    }
+
     let serialized_size = data.serialized_size();
     if serialized_size > DEPENDENCY_BLOB_MAX_SIZE {
         return Err(DependencyError::from(lore_base::error::InvalidArguments {
@@ -620,7 +633,50 @@ pub async fn store_dependency_data(
             ),
         }));
     }
+    let options = immutable::write_options_from_repository(repository.clone());
+    write_value(
+        repository,
+        metadata,
+        (key, data.serialize()),
+        options.with_local_cache_priority(),
+    )
+    .await
+}
 
+/// Sets the value `metadata` holds under `key` to `value`: inline (`MetadataType::Binary`) at or
+/// below [`DEPENDENCY_INLINE_THRESHOLD`], and above it in the immutable store with its `Address` as the
+/// value (`MetadataType::Address`), by a write with `options`.
+async fn write_value(
+    repository: &Arc<RepositoryContext>,
+    metadata: &mut Metadata,
+    (key, value): (&str, Bytes),
+    options: WriteOptions,
+) -> Result<(), DependencyError> {
+    if value.len() <= DEPENDENCY_INLINE_THRESHOLD {
+        return metadata
+            .set_binary(key, &value)
+            .forward::<DependencyError>("setting inline dependency blob");
+    }
+    let address = immutable::write(repository.clone(), Context::default(), value, options)
+        .await
+        .forward::<DependencyError>("writing dependency blob to immutable store")?;
+    metadata
+        .set_address(key, address)
+        .forward::<DependencyError>("setting dependency address in metadata")
+}
+
+/// Store dependency data for a node in its file metadata.
+///
+/// Uses an optimistic locking loop to handle concurrent metadata
+/// modifications. The dependency blob is stored as [`write_list`] stores it:
+/// when `data` is empty, the metadata key is removed entirely.
+pub async fn store_dependency_data(
+    repository: Arc<RepositoryContext>,
+    state: &State,
+    node_id: NodeID,
+    key: &str,
+    data: &DependencyData,
+) -> Result<(), DependencyError> {
     let metadata_node = node::node_to_file_metadata(node_id);
     let metadata_block_index = NodeFileMetadataBlock::index(metadata_node);
     let metadata_node_index = NodeFileMetadata::index(metadata_node);
@@ -644,29 +700,7 @@ pub async fn store_dependency_data(
                 .forward::<DependencyError>("deserializing metadata for store")?
         };
 
-        if data.is_empty() {
-            metadata.remove_key(key);
-        } else {
-            let blob = data.serialize();
-            if blob.len() <= DEPENDENCY_INLINE_THRESHOLD {
-                metadata
-                    .set_binary(key, &blob)
-                    .forward::<DependencyError>("setting inline dependency blob")?;
-            } else {
-                let address = immutable::write(
-                    repository.clone(),
-                    Context::default(),
-                    blob,
-                    immutable::write_options_from_repository(repository.clone())
-                        .with_local_cache_priority(),
-                )
-                .await
-                .forward::<DependencyError>("writing dependency blob to immutable store")?;
-                metadata
-                    .set_address(key, address)
-                    .forward::<DependencyError>("setting dependency address in metadata")?;
-            }
-        }
+        write_list(&repository, &mut metadata, key, data).await?;
 
         let metadata_hash_updated = metadata
             .serialize(repository.clone())

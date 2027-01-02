@@ -1647,6 +1647,40 @@ async fn branch_merge_metadata(
     .await
 }
 
+/// The revision a cherry-pick or a revert takes, of its diff from `base` to `source`, and the key its
+/// metadata names it under: a revert's diff takes the reverted revision as its base.
+fn taken_revision(merge_type: MergeType, (source, base): (Hash, Hash)) -> (&'static str, Hash) {
+    if merge_type == MergeType::Revert {
+        (metadata::REVERTED_FROM, base)
+    } else {
+        (metadata::CHERRY_PICKED_FROM, source)
+    }
+}
+
+/// The metadata a cherry-pick or a revert stages in `repository`: the keys `inherit` carries of
+/// `source_metadata`, that of the revision whose changes it takes, and the revision `taken` under its
+/// key.
+async fn taken_metadata(
+    repository: &Arc<RepositoryContext>,
+    source_metadata: Hash,
+    inherit: &MetadataInherit,
+    (key, taken): (&str, Hash),
+) -> Result<Metadata, MergeError> {
+    let mut metadata = if inherit.is_empty() || source_metadata.is_zero() {
+        Metadata::new()
+    } else {
+        let mut metadata = Metadata::deserialize(repository.clone(), source_metadata)
+            .await
+            .forward::<MergeError>("deserializing source revision metadata")?;
+        metadata.retain_inherited(inherit);
+        metadata
+    };
+    metadata
+        .set_hash(key, taken)
+        .forward::<MergeError>("setting the revision a cherry-pick or a revert takes")?;
+    Ok(metadata)
+}
+
 /// The commit a merge start or merge into makes of a revision it merges, in the same call.
 #[derive(Clone, Copy)]
 struct MergeCommit<'a> {
@@ -7653,75 +7687,31 @@ async fn apply_prepared_diff(
                         .forward::<MergeError>("serializing metadata")?,
                 );
             }
-            MergeType::CherryPick => {
+            MergeType::CherryPick | MergeType::Revert => {
                 state_staged.set_parent_self(parent_self);
                 state_staged.set_parent_other(Hash::default());
 
-                merge_metadata(
+                merge_file_metadata(
                     repository.clone(),
                     changes.clone(),
                     state_from.clone(),
                     state_staged.clone(),
-                    inherit,
                 )
                 .await?;
-
-                // Set CHERRY_PICKED_FROM metadata
-                let metadata_hash = state_staged.metadata_hash();
-                let mut metadata = if metadata_hash.is_zero() {
-                    Metadata::new()
-                } else {
-                    Metadata::deserialize(repository.clone(), metadata_hash)
+                let source = state_from.metadata_hash();
+                let taken = taken_revision(merge_type, (parent_other, base));
+                let metadata = taken_metadata(&repository, source, inherit, taken).await?;
+                state_staged.set_metadata_hash(
+                    metadata
+                        .serialize(repository.clone())
                         .await
-                        .forward::<MergeError>("deserializing metadata")?
-                };
-
-                metadata
-                    .set_hash(metadata::CHERRY_PICKED_FROM, parent_other)
-                    .forward::<MergeError>("setting cherry-picked-from metadata")?;
-
-                let new_metadata_hash = metadata
-                    .serialize(repository.clone())
-                    .await
-                    .forward::<MergeError>("serializing metadata")?;
-
-                state_staged.set_metadata_hash(new_metadata_hash);
-                state_staged.set_cherry_pick();
-            }
-            MergeType::Revert => {
-                state_staged.set_parent_self(parent_self);
-                state_staged.set_parent_other(Hash::default());
-
-                merge_metadata(
-                    repository.clone(),
-                    changes.clone(),
-                    state_from.clone(),
-                    state_staged.clone(),
-                    inherit,
-                )
-                .await?;
-
-                let metadata_hash = state_staged.metadata_hash();
-                let mut metadata = if metadata_hash.is_zero() {
-                    Metadata::new()
+                        .forward::<MergeError>("serializing metadata")?,
+                );
+                if merge_type == MergeType::Revert {
+                    state_staged.set_revert();
                 } else {
-                    Metadata::deserialize(repository.clone(), metadata_hash)
-                        .await
-                        .forward::<MergeError>("deserializing metadata")?
-                };
-
-                // A revert's diff takes the reverted revision as its base.
-                metadata
-                    .set_hash(metadata::REVERTED_FROM, base)
-                    .forward::<MergeError>("setting reverted-from metadata")?;
-
-                let new_metadata_hash = metadata
-                    .serialize(repository.clone())
-                    .await
-                    .forward::<MergeError>("serializing metadata")?;
-
-                state_staged.set_metadata_hash(new_metadata_hash);
-                state_staged.set_revert();
+                    state_staged.set_cherry_pick();
+                }
             }
         }
     }

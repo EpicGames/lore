@@ -50,10 +50,10 @@ pub(crate) use counterpart::FileIds;
 pub(crate) use counterpart::Matched;
 pub(crate) use counterpart::MovedFiles;
 pub(crate) use counterpart::find_counterpart_node;
+pub(crate) use counterpart::find_files_by_id;
 pub(crate) use counterpart::node_at_path;
 pub(crate) use counterpart::path_counterpart;
 pub(crate) use counterpart::same_file_counterpart;
-pub(crate) use counterpart::side_file;
 pub(crate) use diff::DiffFlags;
 pub use diff::DiffWalkStats;
 pub use diff::GraftOracle;
@@ -3954,21 +3954,25 @@ impl State {
 
     /// The address of the file metadata this tree records for `node`, zero where it records none.
     ///
-    /// Answers [`Self::block_file_metadata`]'s future itself, mapped, so the caller's future holds
-    /// no second copy of the arguments.
+    /// Reads no block for a tree that stores none for it, and keeps the one it reads
+    /// ([`Self::try_block_file_metadata_existing`]), as a caller asks for one node after another.
+    ///
+    /// Answers that function's future itself, mapped, so the caller's future holds no second copy
+    /// of the arguments.
     pub fn file_metadata_hash(
         &self,
         repository: Arc<RepositoryContext>,
         node: NodeID,
     ) -> impl Future<Output = Result<Hash, StateError>> + Send + '_ {
         let metadata_node = node_to_file_metadata(node);
+        let block_index = NodeFileMetadataBlock::index(metadata_node);
         futures::FutureExt::map(
-            self.block_file_metadata(repository, NodeFileMetadataBlock::index(metadata_node)),
+            self.try_block_file_metadata_existing(repository, block_index),
             move |block| {
-                Ok(block?
-                    .read()
-                    .node(NodeFileMetadata::index(metadata_node))
-                    .metadata)
+                Ok(block?.map_or_else(Hash::default, |block| {
+                    let block = block.read();
+                    block.node(NodeFileMetadata::index(metadata_node)).metadata
+                }))
             },
         )
     }
@@ -15754,33 +15758,7 @@ pub(crate) async fn apply_tree_changes(
     }
     crate::change::sort_by_path(changes);
 
-    for change in changes
-        .iter()
-        .rev()
-        .filter(|change| change.action == FileAction::Delete)
-    {
-        stage_realized_delete(&repository, &target_state, change, true)
-            .await
-            .forward_any::<StateError>("staging a merged delete")?;
-    }
-
-    stage_destination_ancestors(&repository, &target_state, changes, true)
-        .await
-        .forward_any::<StateError>("staging the parents of the merged changes")?;
-
-    for change in changes
-        .iter()
-        .filter(|change| change.action != FileAction::Delete)
-    {
-        if !change.to.mapping.node.is_valid_node_id() {
-            continue;
-        }
-        let mut node = change.to.get_node().await?;
-        node.mode = change.to.mode;
-        stage_realized_change(&repository, &target_state, change, node, true)
-            .await
-            .forward_any::<StateError>("staging a merged change")?;
-    }
+    stage_tree_changes(&repository, &target_state, changes).await?;
 
     let mut held = None;
     for change in changes
@@ -15799,6 +15777,43 @@ pub(crate) async fn apply_tree_changes(
         .or(held);
     }
 
+    Ok(())
+}
+
+/// Stages `changes`, sorted by path, on `target_state` as [`apply_tree_changes`] says, without their
+/// file metadata.
+pub(crate) async fn stage_tree_changes(
+    repository: &Arc<RepositoryContext>,
+    target_state: &Arc<State>,
+    changes: &[NodeChange],
+) -> Result<(), StateError> {
+    for change in changes
+        .iter()
+        .rev()
+        .filter(|change| change.action == FileAction::Delete)
+    {
+        stage_realized_delete(repository, target_state, change, true)
+            .await
+            .forward_any::<StateError>("staging a merged delete")?;
+    }
+
+    stage_destination_ancestors(repository, target_state, changes, true)
+        .await
+        .forward_any::<StateError>("staging the parents of the merged changes")?;
+
+    for change in changes
+        .iter()
+        .filter(|change| change.action != FileAction::Delete)
+    {
+        if !change.to.mapping.node.is_valid_node_id() {
+            continue;
+        }
+        let mut node = change.to.get_node().await?;
+        node.mode = change.to.mode;
+        stage_realized_change(repository, target_state, change, node, true)
+            .await
+            .forward_any::<StateError>("staging a merged change")?;
+    }
     Ok(())
 }
 

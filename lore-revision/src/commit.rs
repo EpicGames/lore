@@ -8947,11 +8947,9 @@ struct SecondParentFiles {
 }
 
 /// Looks for files by their file ID in one diff of `state` against its second parent
-/// `state_parent` that stops once it found every one: each file of `unfound`, on the second
-/// parent's side of the changes, and the file of each change of `missed`, the second parent's
-/// changes noted with their file's ID ([`SecondParentDelta`]), on the side of `state`. A tree holds
-/// one node per file ID, so a file the two trees hold at different paths is at a path where the
-/// other tree holds another node or nothing, which the diff names.
+/// `state_parent` ([`state::find_files_by_id`]): each file of `unfound` in the second parent, and
+/// the file of each change of `missed`, the second parent's changes noted with their file's ID
+/// ([`SecondParentDelta`]), in `state`.
 async fn second_parent_files(
     repository: &Arc<RepositoryContext>,
     state: &Arc<State>,
@@ -8959,49 +8957,28 @@ async fn second_parent_files(
     unfound: &[Unfound],
     missed: &[(u32, Context)],
 ) -> Result<SecondParentFiles, CommitError> {
-    let mut in_parent: state::FileIds = unfound
-        .iter()
-        .map(|file| (file.file_id, file.node))
-        .collect();
-    let mut in_merge: HashSet<Context> = missed.iter().map(|&(_, file_id)| file_id).collect();
     #[cfg(feature = "test-util")]
     test_util::count_second_parent_diff(repository.id);
-    let (walk_repository, from, to) = (repository.clone(), state.clone(), state_parent.clone());
-    let mut walk = state::ChangeStream::spawn(async move |changes| {
-        state::diff_for_delta(walk_repository, from, to, &changes).await
-    });
-    let mut found = SecondParentFiles {
-        in_parent: HashMap::with_capacity(in_parent.len()),
-        in_merge: state::FileIds::with_capacity(in_merge.len()),
-    };
-    let found_every_file = loop {
-        let Some(change) = walk.next().await else {
-            break false;
-        };
-        if let Some((file_id, node_parent)) = state::side_file(&change.to)
-            && let Some(node_id) = in_parent.remove(&file_id)
-        {
-            found.in_parent.insert(node_id, node_parent);
-        }
-        if let Some((file_id, node_id)) = state::side_file(&change.from)
-            && in_merge.remove(&file_id)
-        {
-            found.in_merge.insert(file_id, node_id);
-        }
-        if in_parent.is_empty() && in_merge.is_empty() {
-            break true;
-        }
-    };
-    if found_every_file {
-        #[cfg(feature = "test-util")]
+    let found = state::find_files_by_id(
+        repository,
+        state,
+        state_parent,
+        missed.iter().map(|&(_, file_id)| file_id).collect(),
+        unfound.iter().map(|file| file.file_id).collect(),
+    )
+    .await
+    .forward_any::<CommitError>("Failed diffing the merge against its second parent")?;
+    #[cfg(feature = "test-util")]
+    if found.every {
         test_util::count_second_parent_diff_stop(repository.id);
-        walk.abandon().await;
-    } else {
-        walk.finish()
-            .await
-            .forward_any::<CommitError>("Failed diffing the merge against its second parent")?;
     }
-    Ok(found)
+    Ok(SecondParentFiles {
+        in_parent: unfound
+            .iter()
+            .filter_map(|file| Some((file.node, *found.to.get(&file.file_id)?)))
+            .collect(),
+        in_merge: found.from,
+    })
 }
 
 /// Whether a change of a parent's delta records on its counterpart `node`, found as `matched`
