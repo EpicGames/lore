@@ -437,39 +437,44 @@ impl SocketWriter {
     }
 
     /// Takes over writing whenever a sender hands it the write side, until the socket closes.
-    pub async fn drain(self: Arc<Self>) {
-        loop {
-            self.wake.notified().await;
+    pub fn drain(self: Arc<Self>) -> impl Future<Output = ()> {
+        /// The body of [`SocketWriter::drain`].
+        #[cfg_attr(debug_assertions, inline(never))]
+        pub async fn drain(this: Arc<SocketWriter>) {
             loop {
-                if self.is_closed() {
-                    return;
-                }
-                let unwritten = {
-                    let mut pending = self.pending.lock();
-                    while let Some(message) = self.incoming.pop() {
-                        pending.encode(message, true);
+                this.wake.notified().await;
+                loop {
+                    if this.is_closed() {
+                        return;
                     }
-                    pending.seal();
-                    !pending.queue.is_empty()
-                };
-                if !unwritten {
-                    self.writing.swap(false, Ordering::SeqCst);
-                    if self.incoming.is_empty() || self.writing.swap(true, Ordering::SeqCst) {
-                        break;
+                    let unwritten = {
+                        let mut pending = this.pending.lock();
+                        while let Some(message) = this.incoming.pop() {
+                            pending.encode(message, true);
+                        }
+                        pending.seal();
+                        !pending.queue.is_empty()
+                    };
+                    if !unwritten {
+                        this.writing.swap(false, Ordering::SeqCst);
+                        if this.incoming.is_empty() || this.writing.swap(true, Ordering::SeqCst) {
+                            break;
+                        }
+                        continue;
                     }
-                    continue;
-                }
-                let writable = tokio::select! {
-                    biased;
-                    () = self.closed() => return,
-                    writable = self.writable() => writable,
-                };
-                if writable.is_err() || self.write_pending(None).is_err() {
-                    self.close();
-                    return;
+                    let writable = tokio::select! {
+                        biased;
+                        () = this.closed() => return,
+                        writable = this.writable() => writable,
+                    };
+                    if writable.is_err() || this.write_pending(None).is_err() {
+                        this.close();
+                        return;
+                    }
                 }
             }
         }
+        drain(self)
     }
 }
 

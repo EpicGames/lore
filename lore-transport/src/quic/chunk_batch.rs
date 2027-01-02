@@ -28,19 +28,30 @@ impl ChunkBatch {
     /// bytes, then more of at most `max_length` bytes each, while it holds fewer than `max_chunks`
     /// chunks and fewer than `max_bytes` bytes, as [`RecvStream::read_chunks_unordered`] reads
     /// them, without ordering.
-    pub async fn next(
+    pub fn next(
         &mut self,
         stream: &mut RecvStream,
         max_length: usize,
         max_bytes: usize,
         max_chunks: usize,
-    ) -> Result<Option<Chunk>, ReadError> {
-        if self.chunks.is_empty() {
-            stream
-                .read_chunks_unordered(max_length, max_bytes, max_chunks, &mut self.chunks)
-                .await?;
-            self.chunks.reverse();
+    ) -> impl Future<Output = Result<Option<Chunk>, ReadError>> {
+        /// The body of [`ChunkBatch::next`].
+        #[cfg_attr(debug_assertions, inline(never))]
+        pub async fn next(
+            this: &mut ChunkBatch,
+            stream: &mut RecvStream,
+            max_length: usize,
+            max_bytes: usize,
+            max_chunks: usize,
+        ) -> Result<Option<Chunk>, ReadError> {
+            if this.chunks.is_empty() {
+                stream
+                    .read_chunks_unordered(max_length, max_bytes, max_chunks, &mut this.chunks)
+                    .await?;
+                this.chunks.reverse();
+            }
+            Ok(this.chunks.pop())
         }
-        Ok(self.chunks.pop())
+        next(self, stream, max_length, max_bytes, max_chunks)
     }
 }

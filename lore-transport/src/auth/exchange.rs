@@ -136,6 +136,7 @@ pub async fn expire_refusal(
 
 /// Forgets the refusals [`exchange`] remembers for `identity` at any auth service, for a login
 /// after which the auth service may answer otherwise, whichever way its URL was written.
+#[cfg_attr(debug_assertions, inline(never))]
 pub async fn forget_refusals(identity: &str) {
     cache()
         .lock()
@@ -364,6 +365,7 @@ async fn login_token_for_auth_service(
 /// [`REFUSAL_LIFETIME`], or until a login forgets it with [`forget_refusals`], and given again
 /// without asking it. Asking the auth service drops the refusals past their lifetime. Other
 /// failures are not remembered.
+#[cfg_attr(debug_assertions, inline(never))]
 pub async fn exchange(
     auth_endpoint: &AuthEndpoint,
     identity: &str,
@@ -799,6 +801,7 @@ async fn resolve_auth_exchange(
 ///
 /// If `identity` and `access_token` are empty, iterates over available stored identities for
 /// `auth_endpoint` and uses the first one that authenticates (and, with a repository, authorizes).
+#[cfg_attr(debug_assertions, inline(never))]
 pub async fn auth_exchange(
     auth_endpoint: &AuthEndpoint,
     remote_domain: &str,
@@ -853,6 +856,7 @@ pub async fn try_auth_exchange(
 /// `NotAuthorized` or a refresh grant that could not be sent. Otherwise fails with
 /// `NotAuthenticated`: no identity is stored, or none has a token for `remote_domain` that is
 /// unexpired or could be refreshed, or the exchange refused every login token.
+#[cfg_attr(debug_assertions, inline(never))]
 pub async fn auth_exchange_for_stored_identity(
     auth_endpoint: &AuthEndpoint,
     remote_domain: &str,

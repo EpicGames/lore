@@ -639,31 +639,46 @@ impl GRPCConnection {
         Ok(auth)
     }
 
-    pub async fn repository_authz(
+    pub fn repository_authz(
         &self,
         auth_endpoint: &AuthEndpoint,
         identity: &str,
         repository: RepositoryId,
         credentials: &Arc<SuppliedCredentials>,
-    ) -> GRPCAuthRef {
-        let key =
-            Self::auth_cache_key(auth_endpoint, identity, repository.to_string(), credentials);
+    ) -> impl Future<Output = GRPCAuthRef> {
+        /// The body of [`GRPCConnection::repository_authz`].
+        #[cfg_attr(debug_assertions, inline(never))]
+        pub async fn repository_authz(
+            this: &GRPCConnection,
+            auth_endpoint: &AuthEndpoint,
+            identity: &str,
+            repository: RepositoryId,
+            credentials: &Arc<SuppliedCredentials>,
+        ) -> GRPCAuthRef {
+            let key = GRPCConnection::auth_cache_key(
+                auth_endpoint,
+                identity,
+                repository.to_string(),
+                credentials,
+            );
 
-        if let Some(auth) = self.auth.get(&key) {
-            return auth.clone();
+            if let Some(auth) = this.auth.get(&key) {
+                return auth.clone();
+            }
+
+            let auth = GRPCAuth::new(
+                auth_endpoint,
+                this.remote_url.host_str().unwrap_or_default(),
+                identity,
+                repository,
+                credentials,
+            )
+            .await;
+
+            this.auth.insert(key, auth.clone());
+            auth
         }
-
-        let auth = GRPCAuth::new(
-            auth_endpoint,
-            self.remote_url.host_str().unwrap_or_default(),
-            identity,
-            repository,
-            credentials,
-        )
-        .await;
-
-        self.auth.insert(key, auth.clone());
-        auth
+        repository_authz(self, auth_endpoint, identity, repository, credentials)
     }
 
     /// Obtains auth for a non-repository resource. The caller-supplied
@@ -964,6 +979,7 @@ fn unreached(remote: &str, reason: &dyn std::fmt::Display) -> ProtocolError {
     disconnected
 }
 
+#[cfg_attr(debug_assertions, inline(never))]
 pub async fn connect(
     connection: Weak<Connection>,
     remote_url: &str,

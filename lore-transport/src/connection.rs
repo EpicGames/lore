@@ -527,6 +527,7 @@ fn refusal_is_final(err: &ProtocolError) -> bool {
 /// such as the CLI or a program using the storage API, passes `None`, and a connection it
 /// establishes runs the one `LORE_QUIC_CONGESTION_ALGORITHM` names.
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(debug_assertions, inline(never))]
 pub async fn connect(
     remote_url: &str,
     identity: &str,
@@ -1481,12 +1482,21 @@ impl Connection {
         result
     }
 
-    pub async fn ensure_revision_connected(self: &Arc<Self>) -> Result<(), ProtocolError> {
-        let result = self.revision_ready.wait().await;
-        if result.is_err() {
-            self.mark_failed();
+    pub fn ensure_revision_connected(
+        self: &Arc<Self>,
+    ) -> impl Future<Output = Result<(), ProtocolError>> {
+        /// The body of [`Connection::ensure_revision_connected`].
+        #[cfg_attr(debug_assertions, inline(never))]
+        pub async fn ensure_revision_connected(
+            this: &Arc<Connection>,
+        ) -> Result<(), ProtocolError> {
+            let result = this.revision_ready.wait().await;
+            if result.is_err() {
+                this.mark_failed();
+            }
+            result
         }
-        result
+        ensure_revision_connected(self)
     }
 
     pub async fn ensure_lock_connected(self: &Arc<Self>) -> Result<(), ProtocolError> {
@@ -1628,14 +1638,23 @@ impl Connection {
     /// A session over the pool [`session_pool`](Self::session_pool) pins for `partition`,
     /// which runs each operation on the next session of the pool, so a caller's operations
     /// spread over every storage connection.
-    pub async fn session(
+    pub fn session(
         self: &Arc<Self>,
         partition: Partition,
         correlation_id: &str,
-    ) -> Result<Arc<StorageSession>, ProtocolError> {
-        Ok(Arc::new(StorageSession::pooled(
-            self.session_pool(partition, correlation_id).await?,
-        )))
+    ) -> impl Future<Output = Result<Arc<StorageSession>, ProtocolError>> {
+        /// The body of [`Connection::session`].
+        #[cfg_attr(debug_assertions, inline(never))]
+        pub async fn session(
+            this: &Arc<Connection>,
+            partition: Partition,
+            correlation_id: &str,
+        ) -> Result<Arc<StorageSession>, ProtocolError> {
+            Ok(Arc::new(StorageSession::pooled(
+                this.session_pool(partition, correlation_id).await?,
+            )))
+        }
+        session(self, partition, correlation_id)
     }
 
     /// The pool of sessions pinned here for `partition`, as long as it serves `correlation_id`.
@@ -1646,26 +1665,35 @@ impl Connection {
     /// A caller that needs one session per unit of work — a commit needs one per
     /// file — should hold the pool and [`pick`](SessionPool::pick) from it rather
     /// than calling [`session`](Self::session) each time.
-    pub async fn session_pool(
+    pub fn session_pool(
         self: &Arc<Self>,
         partition: Partition,
         correlation_id: &str,
-    ) -> Result<Arc<SessionPool>, ProtocolError> {
-        self.ensure_storage_connected().await?;
-        if let Some(pool) = self.session_cache.get(partition, correlation_id) {
-            return Ok(pool);
+    ) -> impl Future<Output = Result<Arc<SessionPool>, ProtocolError>> {
+        /// The body of [`Connection::session_pool`].
+        #[cfg_attr(debug_assertions, inline(never))]
+        pub async fn session_pool(
+            this: &Arc<Connection>,
+            partition: Partition,
+            correlation_id: &str,
+        ) -> Result<Arc<SessionPool>, ProtocolError> {
+            this.ensure_storage_connected().await?;
+            if let Some(pool) = this.session_cache.get(partition, correlation_id) {
+                return Ok(pool);
+            }
+            let connector = this.storage_connector()?;
+            let pool = connector
+                .session_pool(partition, correlation_id, this.clone())
+                .await?;
+            this.session_cache.hold(partition, pool.clone());
+            // Retiring marks the connection before it drops the pins, so this drops a pool pinned
+            // while the connection was being retired, since a pin would hold it.
+            if this.retired.load(Ordering::Relaxed) {
+                this.session_cache.clear();
+            }
+            Ok(pool)
         }
-        let connector = self.storage_connector()?;
-        let pool = connector
-            .session_pool(partition, correlation_id, self.clone())
-            .await?;
-        self.session_cache.hold(partition, pool.clone());
-        // Retiring marks the connection before it drops the pins, so this drops a pool pinned
-        // while the connection was being retired, since a pin would hold it.
-        if self.retired.load(Ordering::Relaxed) {
-            self.session_cache.clear();
-        }
-        Ok(pool)
+        session_pool(self, partition, correlation_id)
     }
 
     /// The pool of sessions the connector has for `(partition, correlation_id)`, or a new one,
@@ -1673,16 +1701,25 @@ impl Connection {
     ///
     /// Shares no helper with [`session_pool`](Self::session_pool): awaiting one from both would
     /// hold its arguments twice in that future.
-    pub async fn unpinned_session_pool(
+    pub fn unpinned_session_pool(
         self: &Arc<Self>,
         partition: Partition,
         correlation_id: &str,
-    ) -> Result<Arc<SessionPool>, ProtocolError> {
-        self.ensure_storage_connected().await?;
-        let connector = self.storage_connector()?;
-        connector
-            .session_pool(partition, correlation_id, self.clone())
-            .await
+    ) -> impl Future<Output = Result<Arc<SessionPool>, ProtocolError>> {
+        /// The body of [`Connection::unpinned_session_pool`].
+        #[cfg_attr(debug_assertions, inline(never))]
+        pub async fn unpinned_session_pool(
+            this: &Arc<Connection>,
+            partition: Partition,
+            correlation_id: &str,
+        ) -> Result<Arc<SessionPool>, ProtocolError> {
+            this.ensure_storage_connected().await?;
+            let connector = this.storage_connector()?;
+            connector
+                .session_pool(partition, correlation_id, this.clone())
+                .await
+        }
+        unpinned_session_pool(self, partition, correlation_id)
     }
 
     /// Mark every pinned `SessionPool` stale and drop it, so the next
@@ -1701,50 +1738,75 @@ impl Connection {
     /// fresh pool is started (which fans `session_start` across all connections in
     /// parallel) and dropped unpinned; the server keeps `authorized_repos` permanent
     /// for the connection's lifetime, so the registration outlives the sessions.
-    pub async fn ensure_partition_authorized(
+    pub fn ensure_partition_authorized(
         self: &Arc<Self>,
         partition: Partition,
         correlation_id: &str,
-    ) -> Result<(), ProtocolError> {
-        self.ensure_storage_connected().await?;
-        let connector = self.storage_connector()?;
-        if connector.is_partition_authorized(partition) {
-            return Ok(());
-        }
-        if connector.is_partition_refused(partition) {
-            return Err(ProtocolError::from(lore_base::error::NotAuthorized));
-        }
-        match connector
-            .session_pool(partition, correlation_id, self.clone())
-            .await
-        {
-            Ok(_pool) => Ok(()),
-            Err(err) => {
-                if refusal_is_final(&err) {
-                    connector.mark_partition_refused(partition);
+    ) -> impl Future<Output = Result<(), ProtocolError>> {
+        /// The body of [`Connection::ensure_partition_authorized`].
+        #[cfg_attr(debug_assertions, inline(never))]
+        pub async fn ensure_partition_authorized(
+            this: &Arc<Connection>,
+            partition: Partition,
+            correlation_id: &str,
+        ) -> Result<(), ProtocolError> {
+            this.ensure_storage_connected().await?;
+            let connector = this.storage_connector()?;
+            if connector.is_partition_authorized(partition) {
+                return Ok(());
+            }
+            if connector.is_partition_refused(partition) {
+                return Err(ProtocolError::from(lore_base::error::NotAuthorized));
+            }
+            match connector
+                .session_pool(partition, correlation_id, this.clone())
+                .await
+            {
+                Ok(_pool) => Ok(()),
+                Err(err) => {
+                    if refusal_is_final(&err) {
+                        connector.mark_partition_refused(partition);
+                    }
+                    Err(err)
                 }
-                Err(err)
             }
         }
+        ensure_partition_authorized(self, partition, correlation_id)
     }
 
-    pub async fn revision(
+    pub fn revision(
         self: &Arc<Self>,
         repository: RepositoryId,
-    ) -> Result<Arc<dyn Revision>, ProtocolError> {
-        self.ensure_revision_connected().await?;
-        self.connected_revision(repository).await
+    ) -> impl Future<Output = Result<Arc<dyn Revision>, ProtocolError>> {
+        /// The body of [`Connection::revision`].
+        #[cfg_attr(debug_assertions, inline(never))]
+        pub async fn revision(
+            this: &Arc<Connection>,
+            repository: RepositoryId,
+        ) -> Result<Arc<dyn Revision>, ProtocolError> {
+            this.ensure_revision_connected().await?;
+            this.connected_revision(repository).await
+        }
+        revision(self, repository)
     }
 
     /// [`Self::revision`], giving up the wait for the revision service to connect at a cancel of
     /// the current call, with `Cancelled`. The service's connect runs on as the connection's work,
     /// and the next caller takes its outcome.
-    pub async fn revision_unless_cancelled(
+    pub fn revision_unless_cancelled(
         self: &Arc<Self>,
         repository: RepositoryId,
-    ) -> Result<Arc<dyn Revision>, ProtocolError> {
-        unless_cancelled(self.ensure_revision_connected()).await??;
-        self.connected_revision(repository).await
+    ) -> impl Future<Output = Result<Arc<dyn Revision>, ProtocolError>> {
+        /// The body of [`Connection::revision_unless_cancelled`].
+        #[cfg_attr(debug_assertions, inline(never))]
+        pub async fn revision_unless_cancelled(
+            this: &Arc<Connection>,
+            repository: RepositoryId,
+        ) -> Result<Arc<dyn Revision>, ProtocolError> {
+            unless_cancelled(this.ensure_revision_connected()).await??;
+            this.connected_revision(repository).await
+        }
+        revision_unless_cancelled(self, repository)
     }
 
     /// The revision service for `repository` on this connection, whose revision service has
@@ -1771,60 +1833,85 @@ impl Connection {
         Ok(revision)
     }
 
-    pub async fn repository(self: &Arc<Self>) -> Result<Arc<dyn Repository>, ProtocolError> {
-        self.ensure_repository_connected().await?;
+    pub fn repository(
+        self: &Arc<Self>,
+    ) -> impl Future<Output = Result<Arc<dyn Repository>, ProtocolError>> {
+        /// The body of [`Connection::repository`].
+        #[cfg_attr(debug_assertions, inline(never))]
+        pub async fn repository(
+            this: &Arc<Connection>,
+        ) -> Result<Arc<dyn Repository>, ProtocolError> {
+            this.ensure_repository_connected().await?;
 
-        let lock = self.repository.lock().await;
-        if let Some(repository) = lock.as_ref() {
-            return Ok(repository.clone());
+            let lock = this.repository.lock().await;
+            if let Some(repository) = lock.as_ref() {
+                return Ok(repository.clone());
+            }
+
+            Err(ProtocolError::internal("not connected"))
         }
-
-        Err(ProtocolError::internal("not connected"))
+        repository(self)
     }
 
-    pub async fn admin(
+    pub fn admin(
         self: &Arc<Self>,
         repository: RepositoryId,
-    ) -> Result<Arc<dyn Admin>, ProtocolError> {
-        if let Some(entry) = self.admin.get(&repository) {
-            return Ok(entry.value().clone());
+    ) -> impl Future<Output = Result<Arc<dyn Admin>, ProtocolError>> {
+        /// The body of [`Connection::admin`].
+        #[cfg_attr(debug_assertions, inline(never))]
+        pub async fn admin(
+            this: &Arc<Connection>,
+            repository: RepositoryId,
+        ) -> Result<Arc<dyn Admin>, ProtocolError> {
+            if let Some(entry) = this.admin.get(&repository) {
+                return Ok(entry.value().clone());
+            }
+            let admin = this
+                .protocol
+                .admin(
+                    Arc::downgrade(this),
+                    this.remote_url.as_str(),
+                    &this.auth_endpoint,
+                    this.identity.as_str(),
+                    repository,
+                    &this.credentials,
+                )
+                .await?;
+            this.admin.insert(repository, admin.clone());
+            Ok(admin)
         }
-        let admin = self
-            .protocol
-            .admin(
-                Arc::downgrade(self),
-                self.remote_url.as_str(),
-                &self.auth_endpoint,
-                self.identity.as_str(),
-                repository,
-                &self.credentials,
-            )
-            .await?;
-        self.admin.insert(repository, admin.clone());
-        Ok(admin)
+        admin(self, repository)
     }
 
-    pub async fn lock(
+    pub fn lock(
         self: &Arc<Self>,
         repository: RepositoryId,
-    ) -> Result<Arc<dyn Lock>, ProtocolError> {
-        self.ensure_lock_connected().await?;
-        if let Some(entry) = self.lock.get(&repository) {
-            return Ok(entry.value().clone());
+    ) -> impl Future<Output = Result<Arc<dyn Lock>, ProtocolError>> {
+        /// The body of [`Connection::lock`].
+        #[cfg_attr(debug_assertions, inline(never))]
+        pub async fn lock(
+            this: &Arc<Connection>,
+            repository: RepositoryId,
+        ) -> Result<Arc<dyn Lock>, ProtocolError> {
+            this.ensure_lock_connected().await?;
+            if let Some(entry) = this.lock.get(&repository) {
+                return Ok(entry.value().clone());
+            }
+            let lock = this
+                .protocol
+                .lock(
+                    Arc::downgrade(this),
+                    this.remote_url.as_str(),
+                    &this.auth_endpoint,
+                    this.identity.as_str(),
+                    repository,
+                    &this.credentials,
+                )
+                .await?;
+            this.lock.insert(repository, lock.clone());
+            Ok(lock)
         }
-        let lock = self
-            .protocol
-            .lock(
-                Arc::downgrade(self),
-                self.remote_url.as_str(),
-                &self.auth_endpoint,
-                self.identity.as_str(),
-                repository,
-                &self.credentials,
-            )
-            .await?;
-        self.lock.insert(repository, lock.clone());
-        Ok(lock)
+        lock(self, repository)
     }
 
     /// The lock service of `repository` for a caller that sends no identity, whatever identity the
@@ -1833,37 +1920,56 @@ impl Connection {
     /// server refuses its requests. Makes no request, and builds a client on each call. The gRPC
     /// connection keeps the authorization of each repository so asked for, and the task that
     /// refreshes it, for as long as it lives.
-    pub async fn lock_without_identity(
+    pub fn lock_without_identity(
         self: &Arc<Self>,
         repository: RepositoryId,
-    ) -> Result<Arc<dyn Lock>, ProtocolError> {
-        self.ensure_lock_connected().await?;
-        self.protocol
-            .lock(
-                Arc::downgrade(self),
-                self.environment.lock_url(self.remote_url.as_str()),
-                &AuthEndpoint::none(),
-                "",
-                repository,
-                &Arc::new(SuppliedCredentials::default()),
-            )
-            .await
+    ) -> impl Future<Output = Result<Arc<dyn Lock>, ProtocolError>> {
+        /// The body of [`Connection::lock_without_identity`].
+        #[cfg_attr(debug_assertions, inline(never))]
+        pub async fn lock_without_identity(
+            this: &Arc<Connection>,
+            repository: RepositoryId,
+        ) -> Result<Arc<dyn Lock>, ProtocolError> {
+            this.ensure_lock_connected().await?;
+            this.protocol
+                .lock(
+                    Arc::downgrade(this),
+                    this.environment.lock_url(this.remote_url.as_str()),
+                    &AuthEndpoint::none(),
+                    "",
+                    repository,
+                    &Arc::new(SuppliedCredentials::default()),
+                )
+                .await
+        }
+        lock_without_identity(self, repository)
     }
 
-    pub async fn connect_module(&self, module: RepositoryId) -> Result<Arc<Self>, ProtocolError> {
-        // TODO(vri): UCS-19226 - Links: Connection reuse for already connected links
-        let (identity_token, access_token) = self.credentials.tokens();
-        connect(
-            self.remote_url.as_str(),
-            self.identity.as_str(),
-            module,
-            MAX_STORAGE_CONNECTIONS,
-            &identity_token,
-            &access_token,
-            self.auth_mode,
-            Some(self.congestion_algorithm),
-        )
-        .await
+    pub fn connect_module(
+        &self,
+        module: RepositoryId,
+    ) -> impl Future<Output = Result<Arc<Self>, ProtocolError>> {
+        /// The body of [`Connection::connect_module`].
+        #[cfg_attr(debug_assertions, inline(never))]
+        pub async fn connect_module(
+            this: &Connection,
+            module: RepositoryId,
+        ) -> Result<Arc<Connection>, ProtocolError> {
+            // TODO(vri): UCS-19226 - Links: Connection reuse for already connected links
+            let (identity_token, access_token) = this.credentials.tokens();
+            connect(
+                this.remote_url.as_str(),
+                this.identity.as_str(),
+                module,
+                MAX_STORAGE_CONNECTIONS,
+                &identity_token,
+                &access_token,
+                this.auth_mode,
+                Some(this.congestion_algorithm),
+            )
+            .await
+        }
+        connect_module(self, module)
     }
 }
 

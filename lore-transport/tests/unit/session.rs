@@ -4,6 +4,9 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
+use bytes::Bytes;
+use lore_base::types::Address;
+use lore_base::types::Fragment;
 use lore_transport::error::ProtocolError;
 use lore_transport::session::*;
 
@@ -67,6 +70,28 @@ async fn a_throttled_lazy_session_resolves_again() {
     assert!(first.is_err_and(|err| err.is_slow_down()));
     assert!(second.is_err_and(|err| err.is_slow_down()));
     assert_eq!(calls.load(Ordering::Relaxed), 2);
+}
+
+/// A `put` holds the arguments it takes by value once: its future is at most a `get`'s, which
+/// resolves the session as a `put` does, plus the arguments and the references and padding of the
+/// block that owns them.
+#[test]
+fn a_put_holds_its_arguments_once() {
+    let session = counting_session(
+        Arc::new(AtomicUsize::new(0)),
+        ProtocolError::internal("never polled"),
+    );
+    let address = Address::default();
+    let get = session.get(&address);
+    let put = session.put(address, Fragment::default(), None);
+    let arguments = size_of::<Address>() + size_of::<Fragment>() + size_of::<Option<Bytes>>();
+    assert!(
+        size_of_val(&put) <= size_of_val(&get) + arguments + size_of::<[usize; 8]>(),
+        "the put holds {} bytes, a get {} and the arguments {}",
+        size_of_val(&put),
+        size_of_val(&get),
+        arguments
+    );
 }
 
 mod pooled {

@@ -292,138 +292,272 @@ impl StorageSession {
     /// the first time and nothing afterwards. Answers `false` rather than erroring because a caller
     /// asking this is choosing whether to name a source at all, and trades a copy the server would
     /// refuse for a cached lookup.
-    pub async fn can_copy_from(&self, partition: Partition) -> bool {
-        let Ok((connection, own, correlation_id)) = self
-            .with_resolved(false, |r| {
-                (r.connection.clone(), r.partition, r.correlation_id.clone())
-            })
-            .await
-        else {
-            return false;
-        };
-        if own == partition {
-            return true;
+    pub fn can_copy_from(&self, partition: Partition) -> impl Future<Output = bool> {
+        /// The body of [`StorageSession::can_copy_from`].
+        #[cfg_attr(debug_assertions, inline(never))]
+        pub async fn can_copy_from(this: &StorageSession, partition: Partition) -> bool {
+            let Ok((connection, own, correlation_id)) = this
+                .with_resolved(false, |r| {
+                    (r.connection.clone(), r.partition, r.correlation_id.clone())
+                })
+                .await
+            else {
+                return false;
+            };
+            if own == partition {
+                return true;
+            }
+            connection
+                .ensure_partition_authorized(partition, &correlation_id)
+                .await
+                .is_ok()
         }
-        connection
-            .ensure_partition_authorized(partition, &correlation_id)
-            .await
-            .is_ok()
+        can_copy_from(self, partition)
     }
 
-    pub async fn get(&self, address: &Address) -> Result<(Fragment, Bytes), ProtocolError> {
-        let (storage, session_id) = self.ensure().await?;
-        storage.get(session_id, address).await
-    }
-
-    pub async fn get_priority(
+    pub fn get(
         &self,
         address: &Address,
-    ) -> Result<(Fragment, Bytes), ProtocolError> {
-        let (storage, session_id) = self.ensure().await?;
-        storage.get_priority(session_id, address).await
+    ) -> impl Future<Output = Result<(Fragment, Bytes), ProtocolError>> {
+        /// The body of [`StorageSession::get`].
+        #[cfg_attr(debug_assertions, inline(never))]
+        pub async fn get(
+            this: &StorageSession,
+            address: &Address,
+        ) -> Result<(Fragment, Bytes), ProtocolError> {
+            let (storage, session_id) = this.ensure().await?;
+            storage.get(session_id, address).await
+        }
+        get(self, address)
     }
 
-    pub async fn put(
+    pub fn get_priority(
+        &self,
+        address: &Address,
+    ) -> impl Future<Output = Result<(Fragment, Bytes), ProtocolError>> {
+        /// The body of [`StorageSession::get_priority`].
+        #[cfg_attr(debug_assertions, inline(never))]
+        pub async fn get_priority(
+            this: &StorageSession,
+            address: &Address,
+        ) -> Result<(Fragment, Bytes), ProtocolError> {
+            let (storage, session_id) = this.ensure().await?;
+            storage.get_priority(session_id, address).await
+        }
+        get_priority(self, address)
+    }
+
+    pub fn put(
         &self,
         address: Address,
         fragment: Fragment,
-        payload: Option<Bytes>,
-    ) -> Result<(), ProtocolError> {
-        let (storage, session_id) = self.ensure().await?;
-        storage.put(session_id, address, fragment, payload).await
+        mut payload: Option<Bytes>,
+    ) -> impl Future<Output = Result<(), ProtocolError>> {
+        /// The body of [`StorageSession::put`], which takes `payload` out where it sends it.
+        #[cfg_attr(debug_assertions, inline(never))]
+        pub async fn put(
+            this: &StorageSession,
+            address: &Address,
+            fragment: &Fragment,
+            payload: &mut Option<Bytes>,
+        ) -> Result<(), ProtocolError> {
+            let (storage, session_id) = this.ensure().await?;
+            storage
+                .put(session_id, *address, *fragment, payload.take())
+                .await
+        }
+        async move { put(self, &address, &fragment, &mut payload).await }
     }
 
-    pub async fn query(&self, address: &[Address]) -> Result<Bytes, ProtocolError> {
-        let (storage, session_id) = self.ensure().await?;
-        storage.query(session_id, address).await
+    pub fn query(&self, address: &[Address]) -> impl Future<Output = Result<Bytes, ProtocolError>> {
+        /// The body of [`StorageSession::query`].
+        #[cfg_attr(debug_assertions, inline(never))]
+        pub async fn query(
+            this: &StorageSession,
+            address: &[Address],
+        ) -> Result<Bytes, ProtocolError> {
+            let (storage, session_id) = this.ensure().await?;
+            storage.query(session_id, address).await
+        }
+        query(self, address)
     }
 
-    pub async fn verify(
+    pub fn verify(
         &self,
         address: &Address,
         heal: bool,
-    ) -> Result<VerifyResult, ProtocolError> {
-        let (storage, session_id) = self.ensure().await?;
-        storage.verify(session_id, address, heal).await
+    ) -> impl Future<Output = Result<VerifyResult, ProtocolError>> {
+        /// The body of [`StorageSession::verify`].
+        #[cfg_attr(debug_assertions, inline(never))]
+        pub async fn verify(
+            this: &StorageSession,
+            address: &Address,
+            heal: bool,
+        ) -> Result<VerifyResult, ProtocolError> {
+            let (storage, session_id) = this.ensure().await?;
+            storage.verify(session_id, address, heal).await
+        }
+        verify(self, address, heal)
     }
 
-    pub async fn copy(
+    pub fn copy(
         &self,
         source_partition: Partition,
         source_address: Address,
         target_context: Context,
-    ) -> Result<(), ProtocolError> {
-        let (storage, session_id) = self.ensure().await?;
-        storage
-            .copy(session_id, source_partition, source_address, target_context)
-            .await
+    ) -> impl Future<Output = Result<(), ProtocolError>> {
+        /// The body of [`StorageSession::copy`].
+        #[cfg_attr(debug_assertions, inline(never))]
+        pub async fn copy(
+            this: &StorageSession,
+            source_partition: &Partition,
+            source_address: &Address,
+            target_context: &Context,
+        ) -> Result<(), ProtocolError> {
+            let (storage, session_id) = this.ensure().await?;
+            storage
+                .copy(
+                    session_id,
+                    *source_partition,
+                    *source_address,
+                    *target_context,
+                )
+                .await
+        }
+        async move { copy(self, &source_partition, &source_address, &target_context).await }
     }
 
     /// Fetch only fragment metadata (`flags`, `size_payload`, `size_content`) for `address`.
     /// The wire request is identical to `get`; the server's response carries no payload bytes.
     /// Use this when the caller needs metadata without paying the payload transfer cost — e.g.
     /// the storage API's `query` op for remote-hit metadata lookups.
-    pub async fn get_metadata(&self, address: &Address) -> Result<Fragment, ProtocolError> {
-        let (storage, session_id) = self.ensure().await?;
-        storage.get_metadata(session_id, address).await
+    pub fn get_metadata(
+        &self,
+        address: &Address,
+    ) -> impl Future<Output = Result<Fragment, ProtocolError>> {
+        /// The body of [`StorageSession::get_metadata`].
+        #[cfg_attr(debug_assertions, inline(never))]
+        pub async fn get_metadata(
+            this: &StorageSession,
+            address: &Address,
+        ) -> Result<Fragment, ProtocolError> {
+            let (storage, session_id) = this.ensure().await?;
+            storage.get_metadata(session_id, address).await
+        }
+        get_metadata(self, address)
     }
 
-    pub async fn mutable_load(&self, key: &Hash, key_type: KeyType) -> Result<Hash, ProtocolError> {
-        let (storage, session_id) = self.ensure().await?;
-        storage.mutable_load(session_id, key, key_type).await
+    pub fn mutable_load(
+        &self,
+        key: &Hash,
+        key_type: KeyType,
+    ) -> impl Future<Output = Result<Hash, ProtocolError>> {
+        /// The body of [`StorageSession::mutable_load`].
+        #[cfg_attr(debug_assertions, inline(never))]
+        pub async fn mutable_load(
+            this: &StorageSession,
+            key: &Hash,
+            key_type: KeyType,
+        ) -> Result<Hash, ProtocolError> {
+            let (storage, session_id) = this.ensure().await?;
+            storage.mutable_load(session_id, key, key_type).await
+        }
+        mutable_load(self, key, key_type)
     }
 
     /// `mutable_load` + `get` in one round trip, always reading the key as
     /// [`KeyType::Resolve`]. Returns `(resolved_hash, fragment, payload)`.
     /// `flags` is a `get_resolved_flags` bitmask; 0 for default behaviour.
-    pub async fn get_resolved(
+    pub fn get_resolved(
         &self,
         key: &Hash,
         context: &Context,
         flags: u32,
-    ) -> Result<(Hash, Fragment, Bytes), ProtocolError> {
-        let (storage, session_id) = self.ensure().await?;
-        storage.get_resolved(session_id, key, context, flags).await
+    ) -> impl Future<Output = Result<(Hash, Fragment, Bytes), ProtocolError>> {
+        /// The body of [`StorageSession::get_resolved`].
+        #[cfg_attr(debug_assertions, inline(never))]
+        pub async fn get_resolved(
+            this: &StorageSession,
+            key: &Hash,
+            context: &Context,
+            flags: u32,
+        ) -> Result<(Hash, Fragment, Bytes), ProtocolError> {
+            let (storage, session_id) = this.ensure().await?;
+            storage.get_resolved(session_id, key, context, flags).await
+        }
+        get_resolved(self, key, context, flags)
     }
 
     /// `put` + `mutable_store` in one round trip: store the fragment, then map `key` to
     /// `address.hash` under [`KeyType::Resolve`]. The write side of [`Self::get_resolved`].
-    pub async fn put_resolved(
+    pub fn put_resolved(
         &self,
         key: &Hash,
         address: Address,
         fragment: Fragment,
         payload: Option<Bytes>,
-    ) -> Result<(), ProtocolError> {
-        let (storage, session_id) = self.ensure().await?;
-        storage
-            .put_resolved(session_id, key, address, fragment, payload)
-            .await
+    ) -> impl Future<Output = Result<(), ProtocolError>> {
+        /// The body of [`StorageSession::put_resolved`].
+        #[cfg_attr(debug_assertions, inline(never))]
+        pub async fn put_resolved(
+            this: &StorageSession,
+            key: &Hash,
+            address: Address,
+            fragment: Fragment,
+            payload: Option<Bytes>,
+        ) -> Result<(), ProtocolError> {
+            let (storage, session_id) = this.ensure().await?;
+            storage
+                .put_resolved(session_id, key, address, fragment, payload)
+                .await
+        }
+        put_resolved(self, key, address, fragment, payload)
     }
 
-    pub async fn mutable_store(
+    pub fn mutable_store(
         &self,
         key: Hash,
         value: Hash,
         key_type: KeyType,
-    ) -> Result<(), ProtocolError> {
-        let (storage, session_id) = self.ensure().await?;
-        storage
-            .mutable_store(session_id, key, value, key_type)
-            .await
+    ) -> impl Future<Output = Result<(), ProtocolError>> {
+        /// The body of [`StorageSession::mutable_store`].
+        #[cfg_attr(debug_assertions, inline(never))]
+        pub async fn mutable_store(
+            this: &StorageSession,
+            key: Hash,
+            value: Hash,
+            key_type: KeyType,
+        ) -> Result<(), ProtocolError> {
+            let (storage, session_id) = this.ensure().await?;
+            storage
+                .mutable_store(session_id, key, value, key_type)
+                .await
+        }
+        mutable_store(self, key, value, key_type)
     }
 
-    pub async fn mutable_compare_and_swap(
+    pub fn mutable_compare_and_swap(
         &self,
         key: Hash,
         expected: Hash,
         value: Hash,
         key_type: KeyType,
-    ) -> Result<Hash, ProtocolError> {
-        let (storage, session_id) = self.ensure().await?;
-        storage
-            .mutable_compare_and_swap(session_id, key, expected, value, key_type)
-            .await
+    ) -> impl Future<Output = Result<Hash, ProtocolError>> {
+        /// The body of [`StorageSession::mutable_compare_and_swap`].
+        #[cfg_attr(debug_assertions, inline(never))]
+        pub async fn mutable_compare_and_swap(
+            this: &StorageSession,
+            key: Hash,
+            expected: Hash,
+            value: Hash,
+            key_type: KeyType,
+        ) -> Result<Hash, ProtocolError> {
+            let (storage, session_id) = this.ensure().await?;
+            storage
+                .mutable_compare_and_swap(session_id, key, expected, value, key_type)
+                .await
+        }
+        mutable_compare_and_swap(self, key, expected, value, key_type)
     }
 }
 
@@ -745,14 +879,47 @@ impl StorageConnector {
     /// stops it when its last reference drops: a losing racer's as its pool drops, and a failed
     /// or dropped start's as each start task ends, which it runs to even when this future is
     /// dropped.
-    pub async fn session_pool(
+    pub fn session_pool(
         &self,
+        partition: Partition,
+        correlation_id: &str,
+        connection: Arc<Connection>,
+    ) -> impl Future<Output = Result<Arc<SessionPool>, ProtocolError>> {
+        bodies::session_pool(self, partition, correlation_id, connection)
+    }
+
+    /// Direct access to the underlying connections.
+    pub fn connections(&self) -> &[Arc<dyn Storage>] {
+        &self.connections
+    }
+
+    /// Returns the next connection index via round-robin.
+    pub fn next_connection_index(&self) -> usize {
+        self.counter.fetch_add(1, Ordering::Relaxed) % self.connections.len()
+    }
+
+    /// Gracefully close every underlying storage connection, draining in-flight
+    /// streams before sending the transport close frame.
+    pub async fn close_all(&self) {
+        for storage in &self.connections {
+            storage.close().await;
+        }
+    }
+}
+
+mod bodies {
+    use super::*;
+
+    /// The body of [`StorageConnector::session_pool`].
+    #[cfg_attr(debug_assertions, inline(never))]
+    pub async fn session_pool(
+        this: &StorageConnector,
         partition: Partition,
         correlation_id: &str,
         connection: Arc<Connection>,
     ) -> Result<Arc<SessionPool>, ProtocolError> {
         // Fast path: live pool exists.
-        if let Some(pool) = self
+        if let Some(pool) = this
             .pools
             .get(&partition)
             .and_then(|entry| entry.upgrade())
@@ -762,10 +929,10 @@ impl StorageConnector {
         }
 
         // Slow path: start one session per connection in parallel. No lock held.
-        self.session_starts.fetch_add(1, Ordering::Relaxed);
+        this.session_starts.fetch_add(1, Ordering::Relaxed);
         let correlation: Arc<str> = Arc::from(correlation_id);
         let mut tasks = DetachingJoinSet::default();
-        for storage in self.connections.iter().cloned() {
+        for storage in this.connections.iter().cloned() {
             let correlation = correlation.clone();
             let connection = connection.clone();
             lore_spawn_net!(tasks, async move {
@@ -790,13 +957,13 @@ impl StorageConnector {
         // server keeps the partition in `authorized_repos` permanently — `session_stop` only
         // touches the per-session map, not the authorization set. So this is the right point
         // to mark the partition as authorized for any future fast-path query.
-        self.mark_partition_authorized(partition);
+        this.mark_partition_authorized(partition);
 
         let pool = Arc::new(SessionPool::new(correlation, sessions));
 
         #[allow(clippy::disallowed_methods)]
         // Synchronous entry check; no await while lock is held.
-        let winner = match self.pools.entry(partition) {
+        let winner = match this.pools.entry(partition) {
             dashmap::mapref::entry::Entry::Occupied(mut entry) => {
                 if let Some(alive) = entry
                     .get()
@@ -815,23 +982,5 @@ impl StorageConnector {
             }
         };
         Ok(winner)
-    }
-
-    /// Direct access to the underlying connections.
-    pub fn connections(&self) -> &[Arc<dyn Storage>] {
-        &self.connections
-    }
-
-    /// Returns the next connection index via round-robin.
-    pub fn next_connection_index(&self) -> usize {
-        self.counter.fetch_add(1, Ordering::Relaxed) % self.connections.len()
-    }
-
-    /// Gracefully close every underlying storage connection, draining in-flight
-    /// streams before sending the transport close frame.
-    pub async fn close_all(&self) {
-        for storage in &self.connections {
-            storage.close().await;
-        }
     }
 }

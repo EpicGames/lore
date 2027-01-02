@@ -22,6 +22,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use futures::StreamExt;
 use futures::TryFutureExt;
+use futures::future::BoxFuture;
 use futures::stream::FuturesUnordered;
 use lore_base::error::Disconnected;
 use lore_base::error::NotAuthorized;
@@ -605,20 +606,25 @@ impl QuicConnection {
         self.response_observer.set(observer).is_ok()
     }
 
-    pub async fn create_initial_stream(&self) -> Result<(), QuicClientError> {
-        {
-            let mut connection = self.connection.write().await;
+    pub fn create_initial_stream(&self) -> impl Future<Output = Result<(), QuicClientError>> {
+        /// The body of [`QuicConnection::create_initial_stream`].
+        #[cfg_attr(debug_assertions, inline(never))]
+        pub async fn create_initial_stream(this: &QuicConnection) -> Result<(), QuicClientError> {
+            {
+                let mut connection = this.connection.write().await;
 
-            let (send, recv) = connection
-                .connection
-                .open_bi()
-                .await
-                .map_err(|_err| QuicClientError::StreamOpen)?;
-            connection.push_stream(send, recv, self);
-            lore_trace!("Created initial connect bidirectional stream");
+                let (send, recv) = connection
+                    .connection
+                    .open_bi()
+                    .await
+                    .map_err(|_err| QuicClientError::StreamOpen)?;
+                connection.push_stream(send, recv, this);
+                lore_trace!("Created initial connect bidirectional stream");
+            }
+
+            Ok(())
         }
-
-        Ok(())
+        create_initial_stream(self)
     }
 
     pub async fn has_streams(&self) -> bool {
@@ -1051,6 +1057,7 @@ fn client_crypto_config(
     Ok(cfg)
 }
 
+#[cfg_attr(debug_assertions, inline(never))]
 pub async fn connect(
     config: &EndpointConfig,
     certificate_settings: CertificateSettings,
@@ -1325,176 +1332,34 @@ async fn connect_to_addr(
     }
 }
 
-pub async fn reconnect<AuthErrorType>(
+/// Replaces the connection of `epoch` with a new one to the same server, authorized again through
+/// `auth_adapter`, unless another caller replaced it already.
+///
+/// Not an `async fn`, which would hold a second copy of its arguments.
+#[allow(clippy::manual_async_fn)]
+pub fn reconnect<AuthErrorType>(
     config: EndpointConfig,
     alpn: &str,
     auth_adapter: Arc<dyn AuthAdapter<ErrorType = AuthErrorType>>,
     transport_config: TransportConfig,
     connection: Arc<QuicConnection>,
     epoch: u32,
-) -> Result<(), ReconnectError>
+) -> impl Future<Output = Result<(), ReconnectError>>
 where
     AuthErrorType: std::error::Error + Send + Sync,
 {
-    let remote_url = &config.remote_url;
-    let Ok(_permit) = connection.reconnect_guard.acquire().await else {
-        return Err(ReconnectError::from(Disconnected));
-    };
-
-    let epoch_current = connection.epoch.load(Ordering::Relaxed);
-    if epoch_current == 0 {
-        // Reconnection failed, give up
-        return Err(ReconnectError::from(Disconnected));
-    }
-    if epoch < epoch_current {
-        // Something else reconnected
-        return Ok(());
-    }
-
-    let elapsed = connection.created.elapsed().as_millis() as u64;
-    {
-        let quinn = connection.connection.read().await;
-        let connection_id = quinn.connection.stable_id();
-        lore_warn!(
-            "QUIC lost connection {connection_id} to {remote_url} after {:.2}s: {:?} (last send: {:.2}s, last recv: {:.2}s)",
-            elapsed as f64 / 1000.0,
-            quinn.connection.close_reason(),
-            elapsed.saturating_sub(connection.last_send.load(Ordering::Relaxed)) as f64 / 1000.0,
-            elapsed.saturating_sub(connection.last_recv.load(Ordering::Relaxed)) as f64 / 1000.0
-        );
-
-        lore_debug!(
-            "QUIC connection {connection_id} stats: {:?}",
-            quinn.connection.stats()
-        );
-
-        quinn.connection.close(0u32.into(), b"lost connection");
-    }
-
-    if let Some(max_reconnects) = connection.max_reconnects
-        // will be 1 for the initial successful initial connect, therefore if greater
-        // than the max is when we have reached the limit
-        && epoch_current > max_reconnects
-    {
-        lore_info!("Total reconnects to {remote_url} exhausted - not reconnecting");
-        // Indicate that any pending commands entering their retry flow should give up
-        connection.epoch.store(0, Ordering::Relaxed);
-        return Err(ReconnectError::from(Disconnected));
-    }
-
-    let mut retry_count = 1;
-    let mut retry = crate::util::retry(
-        RECONNECT_START_DELAY,
-        RECONNECT_MAX_DELAY,
-        RECONNECT_MAX_ATTEMPTS,
-    );
-
-    loop {
-        lore_info!(
-            "Reconnecting to {} attempt {retry_count} / {RECONNECT_MAX_ATTEMPTS}",
-            remote_url
-        );
-
-        let start = Instant::now();
-
-        match connect(
+    async move {
+        bodies::reconnect(
             &config,
-            auth_adapter.client_certs(),
             alpn,
-            transport_config.clone(),
+            &|| auth_adapter.client_certs(),
+            &|connection| auth_adapter.reconnect_authorize(connection),
+            &transport_config,
+            &connection,
+            epoch,
         )
         .await
-        {
-            Ok(quic_connection) => {
-                lore_debug!(
-                    "QUIC reconnected to {remote_url} in {}ms",
-                    start.elapsed().as_millis()
-                );
-
-                let connection_id = quic_connection.stable_id();
-
-                {
-                    let mut held = connection.connection.write().await;
-                    for reader in held.reader.drain(..) {
-                        let _ = reader.task.await;
-                    }
-
-                    held.reader = vec![];
-                    held.writer = vec![];
-                    held.connection = quic_connection;
-                    connection.generation.fetch_add(1, Ordering::Relaxed);
-                }
-
-                let restart_flow = connection
-                    .create_initial_stream()
-                    .and_then(|_| auth_adapter.reconnect_authorize(connection.clone()));
-                match restart_flow.await {
-                    Ok(_) => {
-                        connection.stream_count.store(1, Ordering::Relaxed);
-                        // Indicate that the reconnect attempt was successful and let any
-                        // pending commands see that they can just early out and resend
-                        let epoch_current = 1 + connection.epoch.fetch_add(1, Ordering::Relaxed);
-
-                        lore_debug!(
-                            "QUIC reconnection {connection_id} to {remote_url} complete in {}ms ({epoch} -> {epoch_current})",
-                            start.elapsed().as_millis()
-                        );
-
-                        break;
-                    }
-                    Err(
-                        QuicClientError::StreamOpen
-                        | QuicClientError::Terminated
-                        | QuicClientError::SlowDown,
-                    ) => {
-                        lore_debug!("Reconnect authorization failed, retry");
-                        if !retry.wait().await {
-                            lore_debug!("Reconnect attempts exhausted, giving up");
-                            {
-                                let connection = connection.connection.write().await;
-                                connection.connection.close(0u32.into(), b"failed connect");
-                            }
-                            // Indicate that any pending commands entering this flow should give up
-                            connection.epoch.store(0, Ordering::Relaxed);
-                            return Err(ReconnectError::from(Disconnected));
-                        }
-                    }
-                    Err(err) => {
-                        {
-                            let connection = connection.connection.read().await;
-                            connection
-                                .connection
-                                .close(0u32.into(), b"failed authorization");
-                        }
-                        // Indicate that any pending commands entering this flow should give up
-                        connection.epoch.store(0, Ordering::Relaxed);
-
-                        lore_error!("Failed to reconnect, authorization failed: {err}");
-                        return Err(ReconnectError::from(NotAuthorized));
-                    }
-                }
-            }
-            Err(err) => {
-                lore_debug!("Reconnect attempt failed: {err}");
-                if !retry.wait().await {
-                    lore_debug!("Reconnect attempts exhausted, giving up");
-                    {
-                        let connection = connection.connection.write().await;
-                        connection.connection.close(0u32.into(), b"failed connect");
-                    }
-                    // Indicate that any pending commands entering this flow should give up
-                    connection.epoch.store(0, Ordering::Relaxed);
-                    return Err(ReconnectError::from(Disconnected));
-                }
-            }
-        }
-
-        retry_count += 1;
     }
-
-    lore_info!("Reconnected to {}", remote_url);
-
-    Ok(())
 }
 
 /// Open an additional stream on the connection and return the index to send on.
@@ -2175,4 +2040,181 @@ pub async fn send_without_response(
     )
     .await
     .map(|_| ())
+}
+
+mod bodies {
+    use super::*;
+
+    /// The body of [`reconnect`], which asks `client_certs` for the certificates of each attempt
+    /// and `reconnect_authorize` for the authorization of the connection it makes.
+    #[cfg_attr(debug_assertions, inline(never))]
+    pub async fn reconnect<'a>(
+        config: &EndpointConfig,
+        alpn: &str,
+        client_certs: &(dyn Fn() -> CertificateSettings + Send + Sync),
+        reconnect_authorize: &'a (
+                dyn Fn(Arc<QuicConnection>) -> BoxFuture<'a, Result<(), QuicClientError>>
+                    + Send
+                    + Sync
+            ),
+        transport_config: &TransportConfig,
+        connection: &Arc<QuicConnection>,
+        epoch: u32,
+    ) -> Result<(), ReconnectError> {
+        let remote_url = &config.remote_url;
+        let Ok(_permit) = connection.reconnect_guard.acquire().await else {
+            return Err(ReconnectError::from(Disconnected));
+        };
+
+        let epoch_current = connection.epoch.load(Ordering::Relaxed);
+        if epoch_current == 0 {
+            // Reconnection failed, give up
+            return Err(ReconnectError::from(Disconnected));
+        }
+        if epoch < epoch_current {
+            // Something else reconnected
+            return Ok(());
+        }
+
+        let elapsed = connection.created.elapsed().as_millis() as u64;
+        {
+            let quinn = connection.connection.read().await;
+            let connection_id = quinn.connection.stable_id();
+            lore_warn!(
+                "QUIC lost connection {connection_id} to {remote_url} after {:.2}s: {:?} (last send: {:.2}s, last recv: {:.2}s)",
+                elapsed as f64 / 1000.0,
+                quinn.connection.close_reason(),
+                elapsed.saturating_sub(connection.last_send.load(Ordering::Relaxed)) as f64
+                    / 1000.0,
+                elapsed.saturating_sub(connection.last_recv.load(Ordering::Relaxed)) as f64
+                    / 1000.0
+            );
+
+            lore_debug!(
+                "QUIC connection {connection_id} stats: {:?}",
+                quinn.connection.stats()
+            );
+
+            quinn.connection.close(0u32.into(), b"lost connection");
+        }
+
+        if let Some(max_reconnects) = connection.max_reconnects
+            // will be 1 for the initial successful initial connect, therefore if greater
+            // than the max is when we have reached the limit
+            && epoch_current > max_reconnects
+        {
+            lore_info!("Total reconnects to {remote_url} exhausted - not reconnecting");
+            // Indicate that any pending commands entering their retry flow should give up
+            connection.epoch.store(0, Ordering::Relaxed);
+            return Err(ReconnectError::from(Disconnected));
+        }
+
+        let mut retry_count = 1;
+        let mut retry = crate::util::retry(
+            RECONNECT_START_DELAY,
+            RECONNECT_MAX_DELAY,
+            RECONNECT_MAX_ATTEMPTS,
+        );
+
+        loop {
+            lore_info!(
+                "Reconnecting to {} attempt {retry_count} / {RECONNECT_MAX_ATTEMPTS}",
+                remote_url
+            );
+
+            let start = Instant::now();
+
+            match connect(config, client_certs(), alpn, transport_config.clone()).await {
+                Ok(quic_connection) => {
+                    lore_debug!(
+                        "QUIC reconnected to {remote_url} in {}ms",
+                        start.elapsed().as_millis()
+                    );
+
+                    let connection_id = quic_connection.stable_id();
+
+                    {
+                        let mut held = connection.connection.write().await;
+                        for reader in held.reader.drain(..) {
+                            let _ = reader.task.await;
+                        }
+
+                        held.reader = vec![];
+                        held.writer = vec![];
+                        held.connection = quic_connection;
+                        connection.generation.fetch_add(1, Ordering::Relaxed);
+                    }
+
+                    let restart_flow = connection
+                        .create_initial_stream()
+                        .and_then(|_| reconnect_authorize(connection.clone()));
+                    match restart_flow.await {
+                        Ok(_) => {
+                            connection.stream_count.store(1, Ordering::Relaxed);
+                            // Indicate that the reconnect attempt was successful and let any
+                            // pending commands see that they can just early out and resend
+                            let epoch_current =
+                                1 + connection.epoch.fetch_add(1, Ordering::Relaxed);
+
+                            lore_debug!(
+                                "QUIC reconnection {connection_id} to {remote_url} complete in {}ms ({epoch} -> {epoch_current})",
+                                start.elapsed().as_millis()
+                            );
+
+                            break;
+                        }
+                        Err(
+                            QuicClientError::StreamOpen
+                            | QuicClientError::Terminated
+                            | QuicClientError::SlowDown,
+                        ) => {
+                            lore_debug!("Reconnect authorization failed, retry");
+                            if !retry.wait().await {
+                                lore_debug!("Reconnect attempts exhausted, giving up");
+                                {
+                                    let connection = connection.connection.write().await;
+                                    connection.connection.close(0u32.into(), b"failed connect");
+                                }
+                                // Indicate that any pending commands entering this flow should give up
+                                connection.epoch.store(0, Ordering::Relaxed);
+                                return Err(ReconnectError::from(Disconnected));
+                            }
+                        }
+                        Err(err) => {
+                            {
+                                let connection = connection.connection.read().await;
+                                connection
+                                    .connection
+                                    .close(0u32.into(), b"failed authorization");
+                            }
+                            // Indicate that any pending commands entering this flow should give up
+                            connection.epoch.store(0, Ordering::Relaxed);
+
+                            lore_error!("Failed to reconnect, authorization failed: {err}");
+                            return Err(ReconnectError::from(NotAuthorized));
+                        }
+                    }
+                }
+                Err(err) => {
+                    lore_debug!("Reconnect attempt failed: {err}");
+                    if !retry.wait().await {
+                        lore_debug!("Reconnect attempts exhausted, giving up");
+                        {
+                            let connection = connection.connection.write().await;
+                            connection.connection.close(0u32.into(), b"failed connect");
+                        }
+                        // Indicate that any pending commands entering this flow should give up
+                        connection.epoch.store(0, Ordering::Relaxed);
+                        return Err(ReconnectError::from(Disconnected));
+                    }
+                }
+            }
+
+            retry_count += 1;
+        }
+
+        lore_info!("Reconnected to {}", remote_url);
+
+        Ok(())
+    }
 }

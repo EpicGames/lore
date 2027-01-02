@@ -130,28 +130,33 @@ impl Stream {
     ///
     /// Runs on the runtime's reactor rather than blocking a thread, so a peer that stays silent
     /// holds no blocking worker.
-    pub async fn drain_before_close(self, within: Duration) {
-        let _ = self.socket.shutdown(std::net::Shutdown::Write);
-        let Ok(stream) = self.into_async() else {
-            return;
-        };
-        let _ = tokio::time::timeout(within, async {
-            loop {
-                if stream.readable().await.is_err() {
-                    return;
+    pub fn drain_before_close(self, within: Duration) -> impl Future<Output = ()> {
+        /// The body of [`Stream::drain_before_close`].
+        #[cfg_attr(debug_assertions, inline(never))]
+        pub async fn drain_before_close(this: Stream, within: Duration) {
+            let _ = this.socket.shutdown(std::net::Shutdown::Write);
+            let Ok(stream) = this.into_async() else {
+                return;
+            };
+            let _ = tokio::time::timeout(within, async {
+                loop {
+                    if stream.readable().await.is_err() {
+                        return;
+                    }
+                    let mut discarded = [0; 8 << 10];
+                    match stream.try_read(&mut discarded) {
+                        Ok(0) => return,
+                        Ok(_) => {}
+                        Err(err)
+                            if err.kind() == io::ErrorKind::WouldBlock
+                                || err.kind() == io::ErrorKind::Interrupted => {}
+                        Err(_) => return,
+                    }
                 }
-                let mut discarded = [0; 8 << 10];
-                match stream.try_read(&mut discarded) {
-                    Ok(0) => return,
-                    Ok(_) => {}
-                    Err(err)
-                        if err.kind() == io::ErrorKind::WouldBlock
-                            || err.kind() == io::ErrorKind::Interrupted => {}
-                    Err(_) => return,
-                }
-            }
-        })
-        .await;
+            })
+            .await;
+        }
+        drain_before_close(self, within)
     }
 }
 

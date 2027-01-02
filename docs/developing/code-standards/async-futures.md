@@ -31,6 +31,7 @@ A future awaited inline is part of its parent's state, so a byte a callee holds 
 - Implement a trait declared with `#[async_trait]` with `#[lore_macro::async_trait_impl]` in place of `#[async_trait]`, where the impl is for a type of its own crate, has no generic parameters and isn't a test double ([ADR-00074](../decisions/00074-an-async-trait-impl-proves-its-futures-send-under-no-where-clauses.md)). It proves each method's future `Send` in an inherent function with no where-clauses, where the compiler shares the proof with every other such function, rather than under the method's where-clauses, where it proves the whole future again. A call allocates one box either way. Write a trait's default `async fn` whose future is large in the form `#[async_trait]` gives it, returning a box made in such a function.
 - Spawn or box a large future in a function with no type parameters and no where-clauses, and leave `+ Send` off an `impl Future` that a generic function returns, so the proof is made where it is shared.
 - Await another crate's high-level operation, one expected to take 10 ms or more, through a plain, non-generic form in the crate that defines it, so its future is compiled once, there, in a build with debug assertions ([ADR-00072](../decisions/00072-a-crate-awaits-another-crates-operation-through-a-boxed-or-stacked-form.md)). Write the form once, as a function whose body builds the operation's future and that returns `impl Future<Output = T>`, with `#[lore_macro::boxed_in_debug]` or `#[lore_macro::stacked_in_debug]`. Where debug assertions are off, as in `release`, the shipped build, the function is as written and its callers compile the future again, as they would awaiting the operation itself. Where the caller awaits the operation once per client command or C API call and boxes it to keep its own future small in the builds with debug assertions, the form is `*_boxed_in_debug`, which with debug assertions returns the future boxed; without them the caller holds the future inline, as awaiting the operation directly does. Where the caller boxes the future as a cold path, the form is `*_boxed`, which boxes it in every build, as do the `*_boxed` forms written before the switch. Otherwise, per command, per item or per request alike, the form is `*_stacked_in_debug`, which with debug assertions is an `#[inline(never)]` function that returns `lore_base::stack_future::StackFuture`, built with `StackFuture::new`, whose buffer is `returned_size` of the function whose future it stores, that future's exact size on every build. Make it `extern "C"` where that removes a copy at its callers in the `dev` disassembly; the version without debug assertions has no ABI. A caller that awaits a `*_stacked_in_debug` form in its own state copies the future there once, in a build with debug assertions. An operation generic over its caller's future or closure takes them in its stacked form as `Pin<&mut (dyn Future<Output = ()> + Send)>`, `&mut (dyn FnMut(..) + Send)` and `fn` pointers, as `move_root_stacked_in_debug` does, in both versions.
+- Compile the body of a public async function that other crates await, and that is too large for LLVM to inline at an ordinary call, only in its own crate: mark a non-generic `pub async fn` with `#[cfg_attr(debug_assertions, inline(never))]` ([ADR-00081](../decisions/00081-a-crate-compiles-the-body-of-its-public-async-functions-once.md)). On a method, a generic function or a `fn` that returns an `async move` block, the attribute leaves the body compiled in every caller. Such a function returns, without awaiting it, the future of a marked `pub async fn` nested in it or in a private module, which takes the receiver as `this`. Where it runs per item and takes an argument larger than a pointer by value that it uses after an await, and holding that argument once makes its future smaller, it returns an `async move` block that owns its arguments and lends them to the marked body: each by `&`, or by `&mut` for what the body takes out, or, where they are many and no other code calls the body, all as one struct by one reference. The block awaits the body's future without pinning it in place: with debug assertions the marked body's constructor isn't inlined, so the await can copy the future into the block, a copy `release` doesn't make. Leave unmarked a function small enough to be inlined, one that only forwards to another future, and a generic one whose body can't be separated. Where debug assertions are off, as in `release`, the body is compiled in its callers.
 - Build large shared data in its allocation with `Arc::new_uninit` and a write per field, as `State::new_shared` does. `Arc::new(value)` can build `value` on the stack and copy it.
 
 ```rust
@@ -51,6 +52,40 @@ pub async fn block_file_metadata(
     }
 
     Box::pin(self.block_file_metadata_load(repository, block_index)).await
+}
+```
+
+```rust
+pub fn get(&self, address: &Address) -> impl Future<Output = Result<(Fragment, Bytes), ProtocolError>> {
+    /// The body of [`StorageSession::get`].
+    #[cfg_attr(debug_assertions, inline(never))]
+    pub async fn get(this: &StorageSession, address: &Address) -> Result<(Fragment, Bytes), ProtocolError> {
+        let (storage, session_id) = this.ensure().await?;
+        storage.get(session_id, address).await
+    }
+    get(self, address)
+}
+
+pub fn put(
+    &self,
+    address: Address,
+    fragment: Fragment,
+    mut payload: Option<Bytes>,
+) -> impl Future<Output = Result<(), ProtocolError>> {
+    /// The body of [`StorageSession::put`], which takes `payload` out where it sends it.
+    #[cfg_attr(debug_assertions, inline(never))]
+    pub async fn put(
+        this: &StorageSession,
+        address: &Address,
+        fragment: &Fragment,
+        payload: &mut Option<Bytes>,
+    ) -> Result<(), ProtocolError> {
+        let (storage, session_id) = this.ensure().await?;
+        storage
+            .put(session_id, *address, *fragment, payload.take())
+            .await
+    }
+    async move { put(self, &address, &fragment, &mut payload).await }
 }
 ```
 

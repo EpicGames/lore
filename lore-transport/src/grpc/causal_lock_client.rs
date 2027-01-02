@@ -118,15 +118,20 @@ impl AcquireRequests {
     /// A slot for one message, once the queue has room for it, so the message is built only once
     /// it can be queued. Fails as `Disconnected` where the requests are closed or the call has
     /// ended, which the server's half then reports the cause of.
-    pub async fn reserve(&self) -> Result<AcquirePermit<'_>, CausalLockError> {
-        let Some(requests) = &self.0 else {
-            return Err(CausalLockError::from(lore_base::error::Disconnected));
-        };
-        requests
-            .reserve()
-            .await
-            .map(AcquirePermit)
-            .map_err(|_closed| CausalLockError::from(lore_base::error::Disconnected))
+    pub fn reserve(&self) -> impl Future<Output = Result<AcquirePermit<'_>, CausalLockError>> {
+        /// The body of [`AcquireRequests::reserve`].
+        #[cfg_attr(debug_assertions, inline(never))]
+        pub async fn reserve(this: &AcquireRequests) -> Result<AcquirePermit<'_>, CausalLockError> {
+            let Some(requests) = &this.0 else {
+                return Err(CausalLockError::from(lore_base::error::Disconnected));
+            };
+            requests
+                .reserve()
+                .await
+                .map(AcquirePermit)
+                .map_err(|_closed| CausalLockError::from(lore_base::error::Disconnected))
+        }
+        reserve(self)
     }
 
     /// Sends `msg` once the queue has room for it, failing as [`Self::reserve`] does.
@@ -145,12 +150,22 @@ impl AcquireRequests {
 impl AcquireResponses {
     /// The next message the server sends, `None` once it ends the stream without a failure, or for
     /// a message whose content this client doesn't know.
-    pub async fn next(&mut self) -> Result<Option<acquire_response::Msg>, AcquireFailure> {
-        match self.0.next().await {
-            None => Ok(None),
-            Some(Ok(response)) => Ok(response.msg),
-            Some(Err(status)) => Err(AcquireFailure::of(status)),
+    #[allow(clippy::should_implement_trait)]
+    pub fn next(
+        &mut self,
+    ) -> impl Future<Output = Result<Option<acquire_response::Msg>, AcquireFailure>> {
+        /// The body of [`AcquireResponses::next`].
+        #[cfg_attr(debug_assertions, inline(never))]
+        pub async fn next(
+            this: &mut AcquireResponses,
+        ) -> Result<Option<acquire_response::Msg>, AcquireFailure> {
+            match this.0.next().await {
+                None => Ok(None),
+                Some(Ok(response)) => Ok(response.msg),
+                Some(Err(status)) => Err(AcquireFailure::of(status)),
+            }
         }
+        next(self)
     }
 }
 
