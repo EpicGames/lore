@@ -7,6 +7,7 @@ use std::sync::atomic::Ordering;
 use bytes::Bytes;
 use futures::StreamExt;
 use lore_base::error::AddressNotFound;
+use lore_base::test_util::closed_port_url;
 use lore_base::types::Hash;
 use lore_transport::error::ProtocolError;
 use lore_transport::error::branch_create_error;
@@ -655,9 +656,7 @@ async fn a_call_that_never_reached_the_remote_has_not_run() {
 
 /// A channel to an address where nothing listens.
 fn channel_nobody_answers() -> tonic::transport::Channel {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a free port");
-    let address = listener.local_addr().expect("the listener's address");
-    tonic::transport::Endpoint::from_shared(format!("http://{address}"))
+    tonic::transport::Endpoint::from_shared(closed_port_url("http"))
         .expect("the endpoint")
         .connect_lazy()
 }

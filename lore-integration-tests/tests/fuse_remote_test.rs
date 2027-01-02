@@ -395,6 +395,9 @@ mod needs_fuse {
     struct Server {
         url: String,
         stop: TestServerStop,
+        /// Copies of the server's sockets. They keep its port from other tests' listeners once it
+        /// has stopped, and answer nothing.
+        _held: (std::net::TcpListener, std::net::UdpSocket),
     }
 
     impl Server {
@@ -420,6 +423,10 @@ mod needs_fuse {
     ) -> Server {
         let (listener, udp) = bind_matched_pair();
         let addr = listener.local_addr().expect("tcp local addr");
+        let held = (
+            listener.try_clone().expect("the listener copies"),
+            udp.try_clone().expect("the socket copies"),
+        );
         let (cert_path, key_path, _ca) =
             lore_server::quic::tests::server_certs().expect("test certs");
         let quic = QuinnServer::start(
@@ -440,6 +447,7 @@ mod needs_fuse {
         Server {
             url: format!("lore://{addr}"),
             stop: spawn_grpc_server(listener, immutable, mutable).with_quic(quic),
+            _held: held,
         }
     }
 

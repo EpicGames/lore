@@ -18,7 +18,6 @@ same login against a real provider is the fixture repository's job.
 
 import logging
 import os
-import socket
 import stat
 import sys
 import time
@@ -808,19 +807,14 @@ def test_removing_one_authorization_revokes_nothing(oidc_env, make_repo):
     assert provider.user.user_id in repo.run(urc_args=["auth", "list"])
 
 
-def closed_port() -> int:
-    with socket.socket() as listener:
-        listener.bind(("127.0.0.1", 0))
-        return listener.getsockname()[1]
-
-
 @pytest.mark.smoke
 @pytest.mark.runs_in_process(ADVERTISES_ANOTHER_DOCUMENT)
 def test_logout_at_an_unreachable_provider_still_removes_the_login(oidc_env, make_repo):
     """A revocation endpoint that cannot be reached fails the logout, which
     says so, and the login is removed all the same."""
     provider = oidc_env.provider
-    provider.revocation_endpoint = f"http://127.0.0.1:{closed_port()}/revoke"
+    # Nothing listens on port 1, and the OS never assigns it to a listener.
+    provider.revocation_endpoint = "http://127.0.0.1:1/revoke"
     repo = logged_in_repo(oidc_env, make_repo)
 
     with pytest.raises(LoreException) as failed:

@@ -149,8 +149,13 @@ async fn check_http_server_lifetime(health_only: bool, cancel: bool) {
     lore_base::runtime::LORE_CONTEXT
         .scope(execution, async move {
             // The server takes the bound listener, so no other listener can take its port first.
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            // The copy keeps the port from other listeners once the server has stopped: a request
+            // then waits on the copy, which accepts none, until the client's timeout.
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
             let address = listener.local_addr().unwrap();
+            let _held = listener.try_clone().unwrap();
+            let listener = tokio::net::TcpListener::from_std(listener).unwrap();
             let settings = LoreHttpServerSettings {
                 health_only,
                 ..LoreHttpServerSettings::test_default()

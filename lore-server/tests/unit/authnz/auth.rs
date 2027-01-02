@@ -57,6 +57,7 @@ mod auth_service_channel {
     use lore_proto::lore::user::v1::repository_registry_service_server::RepositoryRegistryServiceServer;
     use lore_server::authnz::auth::repository_registry_client;
     use tokio::net::TcpListener;
+    use tokio::net::TcpSocket;
     use tokio::sync::oneshot;
     use tokio_stream::wrappers::TcpListenerStream;
     use tonic::Code;
@@ -170,10 +171,12 @@ mod auth_service_channel {
     /// and the next call dials again.
     #[tokio::test]
     async fn a_failed_dial_is_retried_by_the_next_call() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap();
-        let channel = channel(&listener);
-        drop(listener);
+        // The socket holds its port from the start and listens only after the first call. Until
+        // then Linux and Windows refuse a dial, and macOS leaves it to its connect timeout.
+        let socket = TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let address = socket.local_addr().unwrap();
+        let channel = auth_channel(&format!("http://{address}"));
 
         let err = register(&channel)
             .await
@@ -181,7 +184,7 @@ mod auth_service_channel {
         assert_eq!(err.code(), Code::Unavailable, "{err:?}");
 
         let (registry, _accepted, _stop, _stopped) =
-            serve(std::net::TcpListener::bind(address).unwrap());
+            serve(socket.listen(1).unwrap().into_std().unwrap());
         register(&channel)
             .await
             .expect("the next call dials again and reaches the registry");

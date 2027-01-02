@@ -20,7 +20,6 @@
 //! would in a server. Each run reports the client-observed latency and the CPU time per request of
 //! its process: both ends for `local`, the client alone for `drive`.
 use std::net::SocketAddr;
-use std::net::UdpSocket;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
@@ -149,13 +148,6 @@ async fn start_server(
             .await?;
     }
 
-    // Port 0 asks the OS for a free port, for the server to bind.
-    let address = if address.port() == 0 {
-        UdpSocket::bind(address)?.local_addr()?
-    } else {
-        address
-    };
-
     let mut services = ServiceStore::default();
     services.add_service(
         ReplicationStoreClient::ALPN,
@@ -182,6 +174,7 @@ async fn start_server(
             .stream_handler_factory(Box::new(ReplicationOnly(services)))
             .build()?,
     )?;
+    let address = server.socket_addrs()?[0];
     Ok((address, server))
 }
 

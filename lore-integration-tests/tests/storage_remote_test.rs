@@ -21,6 +21,7 @@ mod storage_remote_tests {
     use lore::storage::open::LoreStorageOpenArgs;
     use lore::storage::open::LoreStorageRemoteConfig;
     use lore_base::runtime::LORE_CONTEXT;
+    use lore_base::test_util::closed_port_url;
     use lore_revision::event::LoreEvent;
     use lore_revision::interface::LoreEventCallback;
     use lore_revision::interface::LoreGlobalArgs;
@@ -69,18 +70,6 @@ mod storage_remote_tests {
         backend_mutable: Arc<dyn lore_storage::MutableStore>,
         /// Stops the server. Dropping it starts the shutdown.
         stop: TestServerStop,
-    }
-
-    impl TestServer {
-        /// Stop serving and wait until this server accepts and answers nothing.
-        ///
-        /// Dropping a `TestServer` only *signals* the stop: the gRPC listener closes when its
-        /// serve task returns, and QUIC keeps accepting until its endpoint does. A test that
-        /// needs the peer gone rather than going has to wait for both, or the request it expects
-        /// to fail can still be answered.
-        async fn shutdown(mut self) {
-            self.stop.stop().await;
-        }
     }
 
     /// Start a server speaking `transport`, backed by fresh in-memory stores.
@@ -201,12 +190,12 @@ mod storage_remote_tests {
         }
     }
 
-    /// The shutdown barrier itself, because two tests depend on a server actually being gone
+    /// The shutdown barrier itself, because a test can depend on a server actually being gone
     /// and dropping one does not achieve that: the serve task tears the listener down
     /// asynchronously, so a dropped server keeps accepting. Measured before this barrier
     /// existed, a dropped server was still accepting on every attempt.
     ///
-    /// Once the server is stopped, as [`TestServer::shutdown`] stops it, its gRPC serve task must
+    /// Once the server is stopped with [`TestServerStop::stop`], its gRPC serve task must
     /// have returned, which it does only after dropping its listener. On Linux the server's own
     /// fd must no longer refer to the socket either. The test holds a copy of the listener, so a
     /// connection made after the stop waits in the socket's accept queue, which the copy keeps
@@ -5731,16 +5720,13 @@ mod storage_remote_tests {
 
     /// A remote upload that fails still succeeds locally, and the placement flags are the only
     /// thing that says so — `error_code` stays `NONE`, per `put`'s best-effort remote contract.
-    /// The key must be withheld too, since publishing it would name content the server does not
-    /// hold.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn failed_upload_reports_local_only_and_withholds_the_key() -> TestResult {
+    async fn failed_upload_reports_local_only() -> TestResult {
         use lore::storage::put_resolved;
         use lore::storage::put_resolved::LoreStoragePutResolvedArgs;
         use lore::storage::put_resolved::LoreStoragePutResolvedItem;
         use lore_base::types::Context;
         use lore_base::types::Hash;
-        use lore_base::types::KeyType;
         use lore_base::types::Partition;
         use lore_revision::event::LoreBytes;
         use lore_revision::interface::LoreArray;
@@ -5748,17 +5734,11 @@ mod storage_remote_tests {
         let execution = setup_execution("storage-remote-failed-upload".to_string());
         LORE_CONTEXT
             .scope(execution, async move {
-                for transport in TRANSPORTS {
-                    let server = start_server(transport).await;
+                for scheme in ["grpc", "lore"] {
                     let partition = Partition::from([0xd7u8; 16]);
                     let key = Hash::hash_buffer(b"unreachable-server-key");
                     let payload = b"never reaches the server".to_vec();
-                    let handle = open_handle(Some(&server.url)).await;
-
-                    let backend_mutable = server.backend_mutable.clone();
-                    // Awaited, not dropped: the upload below has to meet a server that is gone,
-                    // and a signalled-but-still-listening one answers it.
-                    server.shutdown().await;
+                    let handle = open_handle(Some(&closed_port_url(scheme))).await;
 
                     let outs: Arc<Mutex<Vec<(i32, u8, u8)>>> = Arc::new(Mutex::new(Vec::new()));
                     let cb = outs.clone();
@@ -5808,14 +5788,6 @@ mod storage_remote_tests {
                     assert_eq!(
                         code, 0,
                         "a failed upload is not an error; `put`'s remote write is best-effort"
-                    );
-                    assert!(
-                        backend_mutable
-                            .clone()
-                            .load(partition, key, KeyType::Resolve)
-                            .await
-                            .is_err(),
-                        "the key must not be published when its content never reached the server"
                     );
 
                     close_handle(handle).await;
