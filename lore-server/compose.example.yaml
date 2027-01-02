@@ -1,0 +1,16 @@
+# Minimal loreserver deployment with local filesystem storage.
+# This does not configure authorization, telemetry, replication, or a durable
+# QUIC certificate. See DOCKER.md before exposing the server to other machines.
+services:
+  loreserver:
+    image: ghcr.io/epicgames/lore/loreserver:latest
+    ports:
+      - "41337:41337/tcp" # gRPC
+      - "41337:41337/udp" # QUIC
+      - "41339:41339/tcp" # HTTP
+    volumes:
+      - lore-data:/data
+    restart: unless-stopped
+
+volumes:
+  lore-data:
