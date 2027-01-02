@@ -185,20 +185,16 @@ enum Response {
     Moving(Box<HandedBack>),
 }
 
-/// Writes the hello and `message` over `connection`, checks the answer to the hello, and reads the
-/// first message. Blocking.
+/// Writes the hello over `connection`, checks the service's answer to it, writes `message` where
+/// the answer accepts the hello, and reads the first message. Blocking.
 fn request(
     mut connection: UdsStream,
     message: MessageToServer,
 ) -> Result<Response, ServiceCallError> {
-    let sent = write_hello(connection.writer())
-        .and_then(|()| write_message(connection.writer(), &message));
-    // The answer is read before a failed write is reported: a service of an earlier build that
-    // refuses the hello closes the connection without reading the call, which fails the write of
-    // a call larger than the socket buffers.
-    blocking_check_answer(connection.reader(), sent)?;
-    let first = blocking_read_message(connection.reader())
-        .forward::<ServiceCallError>("receiving message")?;
+    let mut reader = connection.try_clone().internal("cloning connection")?;
+    blocking_send_call(connection.writer(), reader.reader(), &message)?;
+    let first =
+        blocking_read_message(reader.reader()).forward::<ServiceCallError>("receiving message")?;
     if let Some((MessageToClient::ExternalRootMove, _)) = first {
         return Ok(Response::Moving(Box::new(HandedBack {
             globals: message.globals,
@@ -209,10 +205,29 @@ fn request(
     Ok(Response::Serving(connection, first))
 }
 
+/// Writes a call to the service: the hello, then, once the service has answered it with this
+/// build's schemas, `message`. Blocking.
+///
+/// The call is written only after the answer, so a service that refuses the hello closes the
+/// connection with nothing of this side unread. A socket closed with data unread resets the
+/// connection on Windows, which can discard the refusal before the client reads it, and the
+/// client then never learns that it should stop the service of the other build. The answer
+/// costs the call one round trip over the local socket.
+#[lore_macro::test_pub]
+fn blocking_send_call<Writer: Write, Reader: Read>(
+    writer: &mut Writer,
+    reader: &mut Reader,
+    message: &MessageToServer,
+) -> Result<(), ServiceCallError> {
+    let sent = write_hello(writer);
+    blocking_check_answer(reader, sent)?;
+    write_message(writer, message).forward::<ServiceCallError>("sending message")
+}
+
 /// Reads the service's answer to the hello a call opened with, then reports `sent`, the write of
-/// the hello and the call. Fails with `ServiceUnavailable` where the service refused the call, its
-/// schemas differ from this build's, or it closed the connection without answering, giving a
-/// failed write in the reason for the last.
+/// the hello. Fails with `ServiceUnavailable` where the service refused the call, its schemas
+/// differ from this build's, or it closed the connection without answering, giving a failed
+/// write in the reason for the last.
 #[lore_macro::test_pub]
 fn blocking_check_answer<Reader: Read>(
     reader: &mut Reader,
@@ -238,8 +253,8 @@ fn blocking_check_answer<Reader: Read>(
 }
 
 /// The failure of a request whose service closed the connection without answering it:
-/// `ServiceUnavailable`, whose reason gives the failure of `sent`, the write of the request, where
-/// it failed.
+/// `ServiceUnavailable`, whose reason gives the failure of `sent`, the write of the hello or the
+/// stop, where it failed.
 #[cold]
 fn unanswered(sent: Result<(), MessageError>) -> ServiceCallError {
     let Err(err) = sent else {

@@ -229,6 +229,42 @@ fn a_claim_is_refused_while_a_service_holds_the_socket() {
     assert!(freed, "a released socket can be claimed");
 }
 
+/// A client writes its call only once its hello is answered, so the held socket answers the
+/// hello alone: with the move reply for a call of this build, and with a refusal for a call of
+/// a build whose schemas differ. Neither client sends a call.
+#[test]
+fn a_hello_alone_is_answered() {
+    let name = socket_name("occupy-hello-alone");
+    let occupied = OccupiedSocket::claim(&name, Duration::from_secs(2))
+        .expect("the claim is made")
+        .expect("no service holds the socket");
+
+    let mut client = UdsStream::connect(&name).expect("connect to the held socket");
+    write_hello(client.writer()).expect("send a hello");
+    let answered = answered_with_the_move_reply(&mut client);
+
+    let mut other_build = UdsStream::connect(&name).expect("connect to the held socket");
+    // A hello's frame: the protocol, the size of two schemas, the hello's kind, and schemas that
+    // no build has.
+    let mut hello = vec![3, 16, 0, 0, 0, 1];
+    hello.extend_from_slice(&[0x11; 16]);
+    other_build
+        .writer()
+        .write_all(&hello)
+        .expect("send a hello of another build");
+    let refusal = blocking_read_answer(other_build.reader());
+
+    lore::runtime().block_on(occupied.release());
+    remove_claim_lock(&name);
+    assert!(answered, "a hello alone gets the move reply");
+    assert_eq!(
+        refusal.ok(),
+        Some(Answer::Refusal(
+            lore::remote::call::EXTERNAL_ROOT_MOVING.to_string()
+        ))
+    );
+}
+
 /// A stop on the held socket is refused with `ServiceUnavailable` and the move as its reason, as
 /// no service runs to stop.
 #[test]
@@ -256,7 +292,7 @@ fn a_stop_is_refused_with_the_move() {
 }
 
 /// A call of a build whose schemas differ, which couldn't read the move reply, is refused with
-/// the move as the reason, once its whole request is read.
+/// the move as the reason.
 #[test]
 fn a_call_of_another_build_is_refused_with_the_move() {
     let name = socket_name("occupy-other-build");
