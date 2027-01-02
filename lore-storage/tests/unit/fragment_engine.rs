@@ -205,15 +205,18 @@ async fn a_file_holding_less_than_its_measured_size_is_rejected() {
     .await
     .expect("create test store");
 
-    let err = write_fragmented_from_file(
+    let destination = lore_storage::write::WriteDestination {
         store,
-        Partition::from([1u8; 16]),
-        Context::from([1u8; 16]),
+        partition: Partition::from([1u8; 16]),
+        session: None,
+        writes: lore_storage::write_tracker::WriteContext::none(),
+    };
+    let err = write_fragmented_from_file(
+        &destination,
+        &Context::from([1u8; 16]),
         file,
         4 * FRAGMENT_SIZE_THRESHOLD,
-        WriteOptions::default().hash_only(),
-        None,
-        lore_storage::write_tracker::WriteContext::none(),
+        &WriteOptions::default().hash_only(),
         None,
     )
     .await

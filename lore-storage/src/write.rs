@@ -32,7 +32,6 @@ use crate::content::VirtualContent;
 use crate::content::WindowRead;
 use crate::error::StorageError;
 use crate::errors::SlowDown;
-use crate::fragment_engine::write_fragmented;
 use crate::fragment_flags::FragmentFlags;
 use crate::hash;
 use crate::immutable_store::ImmutableStore;
@@ -41,7 +40,6 @@ use crate::immutable_store::query_one;
 use crate::mutable_store::MutableStore;
 use crate::options::ReadOptions;
 use crate::options::WriteOptions;
-use crate::read::load_fragment;
 use crate::read_flight::leading_word;
 use crate::store_types::StoreGetData;
 use crate::store_types::StoreMatch;
@@ -59,33 +57,17 @@ use crate::write_tracker::WriteContext;
 use crate::write_tracker::WriteTracker;
 
 /// Write a single raw fragment to the local store with retry backoff.
-pub async fn write_raw(
+///
+/// Not an `async fn`, which would hold a second copy of its arguments.
+#[allow(clippy::manual_async_fn)]
+pub fn write_raw(
     store: Arc<dyn ImmutableStore>,
     partition: Partition,
     address: Address,
     fragment: Fragment,
     payload: Option<Bytes>,
-) -> Result<(), StorageError> {
-    let mut retry = crate::store_retry();
-    loop {
-        match store
-            .clone()
-            .put(partition, address, fragment, payload.clone(), false)
-            .await
-        {
-            Ok(_) => {
-                return Ok(());
-            }
-            Err(StoreError::SlowDown(_)) => {
-                if !retry.wait().await {
-                    return Err(StorageError::from(SlowDown));
-                }
-            }
-            Err(err) => {
-                return Err(err).forward("store put failed");
-            }
-        }
-    }
+) -> impl Future<Output = Result<(), StorageError>> {
+    async move { bodies::write_raw(&store, &partition, &address, &fragment, &payload).await }
 }
 
 /// Writes in flight, keyed by the store object, partition and address: each entry holds the token
@@ -296,50 +278,66 @@ pub(crate) enum UploadOutcome {
     Throttled,
 }
 
-/// The store, partition and address targeted by a write, and the optional session used to make the
-/// address durable.
+/// Where a write stores content and what it reports into: the store and partition, the optional
+/// session that makes the content durable on the peer, and the operation's tracker and counters.
+/// An operation, or a task it spawns, owns one, and every level of the write below it borrows it.
 #[lore_macro::test_pub]
-pub(crate) struct WriteTarget {
-    store: Arc<dyn ImmutableStore>,
-    partition: Partition,
-    address: Address,
-    session: Option<Arc<StorageSession>>,
+#[derive(Clone)]
+pub(crate) struct WriteDestination {
+    pub(crate) store: Arc<dyn ImmutableStore>,
+    pub(crate) partition: Partition,
+    pub(crate) session: Option<Arc<StorageSession>>,
+    pub(crate) writes: WriteContext,
 }
 
-impl WriteTarget {
-    #[lore_macro::test_pub]
-    pub(crate) fn new(
-        store: Arc<dyn ImmutableStore>,
-        partition: Partition,
-        address: Address,
-        session: Option<Arc<StorageSession>>,
-    ) -> Self {
+impl WriteDestination {
+    /// The destination of a leader task a tracker spawns: this one with its counters and without
+    /// its tracker, which awaits the task and requires its own handle to be the only one left.
+    fn for_leader(&self) -> Self {
         Self {
-            store,
-            partition,
+            store: self.store.clone(),
+            partition: self.partition,
+            session: self.session.clone(),
+            writes: WriteContext::counted(self.writes.stats()),
+        }
+    }
+}
+
+/// The destination and address targeted by a write.
+#[lore_macro::test_pub]
+#[derive(Clone, Copy)]
+pub(crate) struct WriteTarget<'a> {
+    destination: &'a WriteDestination,
+    address: &'a Address,
+}
+
+impl<'a> WriteTarget<'a> {
+    #[lore_macro::test_pub]
+    pub(crate) fn new(destination: &'a WriteDestination, address: &'a Address) -> Self {
+        Self {
+            destination,
             address,
-            session,
         }
     }
 
     fn upload_key(&self) -> UploadKey {
         UploadKey::of(
-            self.session.as_deref(),
-            &self.store,
-            self.partition,
+            self.destination.session.as_deref(),
+            &self.destination.store,
+            self.destination.partition,
             self.address.hash,
         )
     }
 }
 
 /// A guard for an in-flight upload that other writes of the same content wait on. It borrows the
-/// write's target, preventing another session or store from taking the object addresses held by
-/// its key while the entry exists. The guard is held until the write's terminal entry is in the
-/// store. When dropped, it notifies waiting writes of the outcome marked on it, however the write
-/// ends.
+/// write's destination, which owns the store and session whose object addresses its key holds, so
+/// no other store or session takes those addresses while the entry exists. The guard is held until
+/// the write's terminal entry is in the store. When dropped, it notifies waiting writes of the
+/// outcome marked on it, however the write ends.
 #[lore_macro::test_pub]
 pub(crate) struct UploadGuard<'a> {
-    target: &'a WriteTarget,
+    target: WriteTarget<'a>,
     landed: bool,
     held_local: bool,
     throttled: bool,
@@ -397,7 +395,7 @@ impl Drop for UploadGuard<'_> {
         };
         let outcome = if self.landed {
             UploadOutcome::Landed {
-                address: self.target.address,
+                address: *self.target.address,
                 held_local: self.held_local,
             }
         } else if self.throttled {
@@ -434,7 +432,7 @@ impl UploadKey {
 /// install it.
 #[lore_macro::test_pub]
 pub(crate) fn try_acquire_upload(
-    target: &WriteTarget,
+    target: WriteTarget<'_>,
 ) -> Result<UploadGuard<'_>, watch::Receiver<UploadEnd>> {
     let key = target.upload_key();
     let uploads =
@@ -512,27 +510,33 @@ enum UploadTurn<'a> {
 }
 
 /// Takes the one upload of `target`'s content, or waits for the upload in flight.
-async fn upload_turn(target: &WriteTarget) -> UploadTurn<'_> {
-    let receiver = match try_acquire_upload(target) {
-        Ok(guard) => return UploadTurn::Upload(Some(guard)),
-        Err(receiver) => receiver,
-    };
-    match upload_outcome(receiver).await {
-        Some(UploadOutcome::Landed {
-            address: uploaded,
-            held_local,
-        }) => UploadTurn::Landed {
-            source: CopySource {
-                partition: target.partition,
+///
+/// Not an `async fn`, which would hold a second copy of its arguments.
+#[inline]
+#[allow(clippy::manual_async_fn)]
+fn upload_turn<'a>(target: WriteTarget<'a>) -> impl Future<Output = UploadTurn<'a>> + 'a {
+    async move {
+        let receiver = match try_acquire_upload(target) {
+            Ok(guard) => return UploadTurn::Upload(Some(guard)),
+            Err(receiver) => receiver,
+        };
+        match upload_outcome(receiver).await {
+            Some(UploadOutcome::Landed {
                 address: uploaded,
+                held_local,
+            }) => UploadTurn::Landed {
+                source: CopySource {
+                    partition: target.destination.partition,
+                    address: uploaded,
+                },
+                stored_local: held_local,
             },
-            stored_local: held_local,
-        },
-        Some(UploadOutcome::Throttled) => UploadTurn::Throttled,
-        // The upload failed or was dropped. Every write that waited on it sends its own upload at
-        // once, as it would have with no upload in flight: the failure costs the waiters only the
-        // time they waited.
-        None => UploadTurn::Upload(None),
+            Some(UploadOutcome::Throttled) => UploadTurn::Throttled,
+            // The upload failed or was dropped. Every write that waited on it sends its own upload at
+            // once, as it would have with no upload in flight: the failure costs the waiters only the
+            // time they waited.
+            None => UploadTurn::Upload(None),
+        }
     }
 }
 
@@ -584,8 +588,10 @@ pub struct StoreResult {
 /// clears the local mapping first, inverting the publish ordering: if the remote call then
 /// fails, the read falls through to the remote, which still holds the live mapping, rather than
 /// this store serving a mapping the server has already dropped.
-#[allow(clippy::too_many_arguments)]
-pub async fn write_resolved(
+///
+/// Not an `async fn`, which would hold a second copy of its arguments.
+#[allow(clippy::too_many_arguments, clippy::manual_async_fn)]
+pub fn write_resolved(
     store: Arc<dyn ImmutableStore>,
     mutable: Arc<dyn MutableStore>,
     partition: Partition,
@@ -595,37 +601,32 @@ pub async fn write_resolved(
     flags: WriteOptions,
     remote_session: Option<Arc<StorageSession>>,
     writes: WriteContext,
-) -> Result<StoreResult, StorageError> {
-    if key.is_zero() {
-        return Err(StorageError::internal(
-            "a zero key cannot be published; it is the mutable store's tombstone value",
-        ));
-    }
-
-    if flags.hash_only {
-        return Err(StorageError::internal(
-            "a resolved write publishes a mapping, so it cannot address content without storing it",
-        ));
-    }
-
-    if buffer.is_empty() {
-        return retract_resolved_mapping(mutable, partition, key, context, remote_session).await;
-    }
-
-    let written = write_resolved_content(
-        store,
-        partition,
+) -> impl Future<Output = Result<StoreResult, StorageError>> {
+    let mut write = ResolvedWrite {
+        destination: WriteDestination {
+            store,
+            partition,
+            session: remote_session,
+            writes,
+        },
+        mutable,
         key,
         context,
-        buffer,
+        buffer: Payload::Shared(buffer),
         flags,
-        remote_session.clone(),
-        writes,
-        None,
-    )
-    .await?;
+    };
+    async move { bodies::write_resolved(&mut write).await }
+}
 
-    publish_resolved_mapping(mutable, partition, key, written, remote_session).await
+/// The arguments of a [`write_resolved`], which its future holds and lends to its body as one
+/// reference.
+struct ResolvedWrite {
+    destination: WriteDestination,
+    mutable: Arc<dyn MutableStore>,
+    key: Hash,
+    context: Context,
+    buffer: Payload<'static>,
+    flags: WriteOptions,
 }
 
 /// Store `buffer`, fusing a `KeyType::Resolve` mapping to `key` into whichever remote command
@@ -646,61 +647,63 @@ pub async fn write_resolved(
 ///
 /// `permit` is the caller's memory reservation for `buffer`, or `None` to let the write reserve
 /// its own.
-#[allow(clippy::too_many_arguments)]
-async fn write_resolved_content(
-    store: Arc<dyn ImmutableStore>,
-    partition: Partition,
-    key: Hash,
-    context: Context,
-    buffer: Bytes,
-    flags: WriteOptions,
-    remote_session: Option<Arc<StorageSession>>,
-    writes: WriteContext,
-    permit: Option<OwnedSemaphorePermit>,
-) -> Result<StoreResult, StorageError> {
-    if remote_session.is_none() {
-        return write_content(
-            store, partition, context, buffer, flags, None, writes, permit,
-        )
-        .await;
-    }
+///
+/// Not an `async fn`, which would hold a second copy of its arguments.
+#[inline]
+#[allow(clippy::manual_async_fn)]
+fn write_resolved_content<'a>(
+    destination: &'a WriteDestination,
+    key: &'a Hash,
+    context: &'a Context,
+    buffer: &'a mut Payload<'_>,
+    flags: &'a WriteOptions,
+    permit: &'a mut Option<OwnedSemaphorePermit>,
+) -> impl Future<Output = Result<StoreResult, StorageError>> + 'a {
+    async move {
+        if destination.session.is_none() {
+            return bodies::write_content(destination, context, buffer, flags, permit).await;
+        }
 
-    if buffer.len() <= crate::compress::FRAGMENT_SIZE_THRESHOLD {
-        return write_content_publishing(
-            store,
-            partition,
+        if buffer.as_slice().len() <= crate::compress::FRAGMENT_SIZE_THRESHOLD {
+            return write_content_publishing(destination, context, buffer, flags, permit, key)
+                .await;
+        }
+
+        let size_content = buffer.as_slice().len() as u64;
+        let publish = FusedPublish::new(*key);
+        let shared = buffer.take().into_shared();
+        let written = crate::fragment_engine::bodies::write_fragmented(
+            destination,
             context,
-            buffer,
+            &shared,
             flags,
-            remote_session,
-            writes,
             permit,
-            key,
+            Some(&publish),
         )
         .await;
+        drop(permit.take());
+        drop(shared);
+        fragmented_result(written, size_content, publish.published())
     }
+}
 
-    let size_content = buffer.len() as u64;
-    let publish = FusedPublish::new(key);
-    let (address, stored_local, stored_durable) = write_fragmented(
-        store,
-        partition,
-        context,
-        buffer,
-        flags,
-        remote_session,
-        writes,
-        permit,
-        Some(publish.clone()),
-    )
-    .await?;
+/// What a write of `size_content` bytes, content larger than one fragment, answers once its
+/// fragmented write has answered `written`: where the content came to rest, and whether the upload
+/// of its top-level fragment carried a key (`published`).
+#[inline]
+fn fragmented_result(
+    written: Result<(Address, bool, bool), StorageError>,
+    size_content: u64,
+    published: bool,
+) -> Result<StoreResult, StorageError> {
+    let (address, stored_local, stored_durable) = written?;
     Ok(StoreResult {
         address,
         size_content,
         stored_local,
         stored_durable,
         deduplicated: false,
-        published: publish.published(),
+        published,
     })
 }
 
@@ -715,39 +718,45 @@ async fn write_resolved_content(
 /// `stored_local` is true because the local mapping is gone by the time this returns;
 /// `stored_durable` reports whether the remote was told, which only a caller that supplied a
 /// session can expect.
-async fn retract_resolved_mapping(
-    mutable: Arc<dyn MutableStore>,
+///
+/// Not an `async fn`, which would hold a second copy of its arguments.
+#[inline]
+#[allow(clippy::manual_async_fn)]
+fn retract_resolved_mapping<'a>(
+    mutable: &'a Arc<dyn MutableStore>,
     partition: Partition,
-    key: Hash,
-    context: Context,
-    remote_session: Option<Arc<StorageSession>>,
-) -> Result<StoreResult, StorageError> {
-    let address = Address {
-        hash: Hash::default(),
-        context,
-    };
-    mutable
-        .store(partition, key, Hash::default(), KeyType::Resolve)
-        .await
-        .map_err(|err| {
-            StorageError::internal_with_context(err, "failed to remove local resolve mapping")
-        })?;
-    let mut remote_cleared = false;
-    if let Some(session) = remote_session {
-        session
-            .put_resolved(&key, address, Fragment::default(), None)
+    key: &'a Hash,
+    context: &'a Context,
+    remote_session: Option<&'a StorageSession>,
+) -> impl Future<Output = Result<StoreResult, StorageError>> + 'a {
+    async move {
+        let address = Address {
+            hash: Hash::default(),
+            context: *context,
+        };
+        Arc::clone(mutable)
+            .store(partition, *key, Hash::default(), KeyType::Resolve)
             .await
-            .map_err(|err| crate::error::protocol_error_to_storage(err, address))?;
-        remote_cleared = true;
+            .map_err(|err| {
+                StorageError::internal_with_context(err, "failed to remove local resolve mapping")
+            })?;
+        let mut remote_cleared = false;
+        if let Some(session) = remote_session {
+            session
+                .put_resolved(key, address, Fragment::default(), None)
+                .await
+                .map_err(|err| crate::error::protocol_error_to_storage(err, address))?;
+            remote_cleared = true;
+        }
+        Ok(StoreResult {
+            address,
+            size_content: 0,
+            stored_local: true,
+            stored_durable: remote_cleared,
+            deduplicated: false,
+            published: false,
+        })
     }
-    Ok(StoreResult {
-        address,
-        size_content: 0,
-        stored_local: true,
-        stored_durable: remote_cleared,
-        deduplicated: false,
-        published: false,
-    })
 }
 
 /// Publish `key` as a `KeyType::Resolve` mapping to the content `written` came to rest at — the
@@ -764,88 +773,103 @@ async fn retract_resolved_mapping(
 ///
 /// The local mapping is stored unconditionally: it is what makes the content readable back on this
 /// host, and it names content the local store took.
-async fn publish_resolved_mapping(
-    mutable: Arc<dyn MutableStore>,
+///
+/// Not an `async fn`, which would hold a second copy of its arguments.
+#[inline]
+#[allow(clippy::manual_async_fn)]
+fn publish_resolved_mapping<'a>(
+    mutable: &'a Arc<dyn MutableStore>,
     partition: Partition,
-    key: Hash,
+    key: &'a Hash,
     written: StoreResult,
-    remote_session: Option<Arc<StorageSession>>,
-) -> Result<StoreResult, StorageError> {
-    let address = written.address;
+    remote_session: Option<&'a StorageSession>,
+) -> impl Future<Output = Result<StoreResult, StorageError>> + 'a {
+    async move {
+        let address = written.address;
 
-    if let Some(session) = remote_session {
-        if written.published {
-            lore_base::lore_trace!("Key {key} published with the upload of {address}");
-        } else if written.stored_durable {
-            session
-                .mutable_store(key, address.hash, KeyType::Resolve)
+        if let Some(session) = remote_session {
+            if written.published {
+                lore_base::lore_trace!("Key {key} published with the upload of {address}");
+            } else if written.stored_durable {
+                session
+                    .mutable_store(*key, address.hash, KeyType::Resolve)
+                    .await
+                    .map_err(|err| crate::error::protocol_error_to_storage(err, address))?;
+            } else {
+                lore_base::lore_warn!(
+                    "Key {key} not published remotely: content {address} is not stored remotely"
+                );
+            }
+        }
+
+        Arc::clone(mutable)
+            .store(partition, *key, address.hash, KeyType::Resolve)
+            .await
+            .map_err(|err| {
+                StorageError::internal_with_context(err, "failed to publish local resolve mapping")
+            })?;
+
+        Ok(written)
+    }
+}
+
+/// [`remote_put_retry`] for the command that uploads a fragment and publishes `key` against it in
+/// one round trip. Same back-off, because a resolved write is throttled by the server exactly as
+/// an ordinary upload is.
+///
+/// Not an `async fn`, which would hold a second copy of its arguments.
+#[inline]
+#[allow(clippy::manual_async_fn)]
+fn remote_put_resolved_retry(
+    session: &StorageSession,
+    key: Hash,
+    address: Address,
+    fragment: Fragment,
+    payload: Option<Bytes>,
+) -> impl Future<Output = Result<(), StorageError>> + Send + '_ {
+    async move {
+        let mut retry = crate::store_retry();
+        loop {
+            match session
+                .put_resolved(&key, address, fragment, payload.clone())
                 .await
-                .map_err(|err| crate::error::protocol_error_to_storage(err, address))?;
-        } else {
-            lore_base::lore_warn!(
-                "Key {key} not published remotely: content {address} is not stored remotely"
-            );
+            {
+                Ok(_) => return Ok(()),
+                Err(ref e) if e.is_slow_down() => {
+                    if !retry.wait().await {
+                        return Err(StorageError::from(SlowDown));
+                    }
+                }
+                Err(err) => return Err(crate::error::protocol_error_to_storage(err, address)),
+            }
         }
     }
-
-    mutable
-        .store(partition, key, address.hash, KeyType::Resolve)
-        .await
-        .map_err(|err| {
-            StorageError::internal_with_context(err, "failed to publish local resolve mapping")
-        })?;
-
-    Ok(written)
 }
 
 /// Put a fragment to a remote session with retry on `SlowDown`.
 ///
-/// Takes an owned `Arc<StorageSession>` so callers can spawn this into a
-/// background task (the returned future must be `'static`).
-/// [`remote_put_retry`] for the command that uploads a fragment and publishes `key` against it in
-/// one round trip. Same back-off, because a resolved write is throttled by the server exactly as
-/// an ordinary upload is.
-async fn remote_put_resolved_retry(
-    session: Arc<StorageSession>,
-    key: Hash,
-    address: Address,
-    fragment: Fragment,
-    payload: Option<Bytes>,
-) -> Result<(), StorageError> {
-    let mut retry = crate::store_retry();
-    loop {
-        match session
-            .put_resolved(&key, address, fragment, payload.clone())
-            .await
-        {
-            Ok(_) => return Ok(()),
-            Err(ref e) if e.is_slow_down() => {
-                if !retry.wait().await {
-                    return Err(StorageError::from(SlowDown));
-                }
-            }
-            Err(err) => return Err(crate::error::protocol_error_to_storage(err, address)),
-        }
-    }
-}
-
+/// Not an `async fn`, which would hold a second copy of its arguments.
+#[inline]
 #[lore_macro::test_pub]
-async fn remote_put_retry(
-    session: Arc<StorageSession>,
+#[allow(clippy::manual_async_fn)]
+fn remote_put_retry(
+    session: &StorageSession,
     address: Address,
     fragment: Fragment,
     payload: Option<Bytes>,
-) -> Result<(), StorageError> {
-    let mut retry = crate::store_retry();
-    loop {
-        match session.put(address, fragment, payload.clone()).await {
-            Ok(_) => return Ok(()),
-            Err(ref e) if e.is_slow_down() => {
-                if !retry.wait().await {
-                    return Err(StorageError::from(SlowDown));
+) -> impl Future<Output = Result<(), StorageError>> + Send + '_ {
+    async move {
+        let mut retry = crate::store_retry();
+        loop {
+            match session.put(address, fragment, payload.clone()).await {
+                Ok(_) => return Ok(()),
+                Err(ref e) if e.is_slow_down() => {
+                    if !retry.wait().await {
+                        return Err(StorageError::from(SlowDown));
+                    }
                 }
+                Err(err) => return Err(crate::error::protocol_error_to_storage(err, address)),
             }
-            Err(err) => return Err(crate::error::protocol_error_to_storage(err, address)),
         }
     }
 }
@@ -877,9 +901,8 @@ async fn remote_put_retry(
 /// The remote is not asked first whether it holds the address ([`WriteOptions::remote_query`]):
 /// the content writes, such as [`write_content`], are what ask it.
 ///
-/// Returns `store_fragment_publishing`'s future itself: a future of its own would hold the
-/// arguments again beside it.
-#[allow(clippy::too_many_arguments)]
+/// Not an `async fn`, which would hold a second copy of its arguments.
+#[allow(clippy::too_many_arguments, clippy::manual_async_fn)]
 pub fn store_fragment(
     store: Arc<dyn ImmutableStore>,
     partition: Partition,
@@ -891,24 +914,39 @@ pub fn store_fragment(
     writes: WriteContext,
     permit: Option<OwnedSemaphorePermit>,
 ) -> impl Future<Output = Result<StoreResult, StorageError>> {
-    store_fragment_publishing(
-        store,
-        partition,
+    let mut store = FragmentStore {
+        destination: WriteDestination {
+            store,
+            partition,
+            session: remote_session,
+            writes,
+        },
         address,
         fragment,
-        Payload::Shared(buffer),
-        FragmentOptions::new(cache_local, false),
-        remote_session,
-        writes,
+        buffer: Payload::Shared(buffer),
+        options: FragmentOptions::new(cache_local, false),
         permit,
-        None,
-    )
+    };
+    async move { bodies::store_fragment(&mut store).await }
+}
+
+/// The arguments of a [`store_fragment`], which its future holds and lends to its body as one
+/// reference.
+#[lore_macro::test_pub]
+struct FragmentStore {
+    destination: WriteDestination,
+    address: Address,
+    fragment: Fragment,
+    buffer: Payload<'static>,
+    options: FragmentOptions,
+    permit: Option<OwnedSemaphorePermit>,
 }
 
 /// What [`WriteOptions`] asks of each fragment a write stores, in one byte: keeping its payload
 /// locally ([`WriteOptions::cache_local`]), and asking the remote first
 /// ([`WriteOptions::remote_query`]). One byte rather than a `bool` each, since every future that
 /// stores a fragment holds it for its whole life.
+#[lore_macro::test_pub]
 #[derive(Clone, Copy)]
 pub(crate) struct FragmentOptions(u8);
 
@@ -918,6 +956,7 @@ impl FragmentOptions {
 
     /// Keep the payload locally where `cache_local`, and ask the remote first where
     /// `remote_query`.
+    #[lore_macro::test_pub]
     pub(crate) fn new(cache_local: bool, remote_query: bool) -> Self {
         let cache_local = if cache_local { Self::CACHE_LOCAL } else { 0 };
         let remote_query = if remote_query { Self::REMOTE_QUERY } else { 0 };
@@ -950,7 +989,7 @@ pub(crate) enum Payload<'a> {
 }
 
 impl Payload<'_> {
-    fn as_slice(&self) -> &[u8] {
+    pub(crate) fn as_slice(&self) -> &[u8] {
         match self {
             Payload::Shared(buffer) => buffer,
             Payload::Lent(content) => content,
@@ -969,9 +1008,19 @@ impl Payload<'_> {
         buffer
     }
 
+    /// The payload, leaving none in its place.
+    pub(crate) fn take(&mut self) -> Self {
+        std::mem::replace(self, Payload::Lent(&[]))
+    }
+
+    /// Releases the payload's memory, leaving none in its place.
+    pub(crate) fn release(&mut self) {
+        drop(self.take());
+    }
+
     /// The payload as a buffer the stores and transports can keep, copying lent content.
     #[lore_macro::test_pub]
-    fn into_shared(self) -> Bytes {
+    pub(crate) fn into_shared(self) -> Bytes {
         match self {
             Payload::Shared(buffer) => buffer,
             Payload::Lent(content) => Bytes::copy_from_slice(content),
@@ -998,16 +1047,16 @@ pub struct FusedPublish {
 
 impl FusedPublish {
     /// A request to publish `key` with the upload of the tree's top-level fragment.
-    pub fn new(key: Hash) -> Arc<Self> {
-        Arc::new(Self {
+    pub fn new(key: Hash) -> Self {
+        Self {
             key,
             published: AtomicBool::new(false),
-        })
+        }
     }
 
     /// The key to fuse into the top-level fragment's upload.
-    pub(crate) fn key(&self) -> Hash {
-        self.key
+    pub(crate) fn key(&self) -> &Hash {
+        &self.key
     }
 
     /// Record that the upload carried the key, so the caller knows it owes no mapping write.
@@ -1047,20 +1096,22 @@ impl FusedPublish {
 /// holds the address before the payload is prepared, as [`WriteOptions::remote_query`] describes;
 /// see [`leader_body`].
 ///
+/// The store takes `buffer` and `permit` out where it is done with them: before it returns where
+/// the address needs no store, into the leader task where it dispatches one, and where the leader
+/// drops them otherwise.
+///
 /// Not an `async fn`, which would hold a second copy of its arguments.
-#[allow(clippy::too_many_arguments, clippy::manual_async_fn)]
-pub(crate) fn store_fragment_publishing(
-    store: Arc<dyn ImmutableStore>,
-    partition: Partition,
-    address: Address,
-    fragment: Fragment,
-    buffer: Payload<'_>,
+#[inline]
+#[allow(clippy::manual_async_fn)]
+pub(crate) fn store_fragment_publishing<'a>(
+    destination: &'a WriteDestination,
+    address: &'a Address,
+    fragment: &'a Fragment,
+    buffer: &'a mut Payload<'_>,
     options: FragmentOptions,
-    remote_session: Option<Arc<StorageSession>>,
-    writes: WriteContext,
-    permit: Option<OwnedSemaphorePermit>,
-    publish: Option<Hash>,
-) -> impl Future<Output = Result<StoreResult, StorageError>> {
+    permit: &'a mut Option<OwnedSemaphorePermit>,
+    publish: Option<&'a Hash>,
+) -> impl Future<Output = Result<StoreResult, StorageError>> + 'a {
     async move {
         if address.hash.is_zero() || buffer.as_slice().is_empty() || fragment.size_payload == 0 {
             return Err(StorageError::internal(
@@ -1084,35 +1135,30 @@ pub(crate) fn store_fragment_publishing(
             )));
         }
 
-        writes.count(|stats| stats.fragment_produced(&fragment));
+        let writes = &destination.writes;
+        writes.count(|stats| stats.fragment_produced(fragment));
 
-        let tracker = writes.tracker().cloned().filter(|_| publish.is_none());
+        let tracker = writes.tracker().filter(|_| publish.is_none());
         let result = if let Some(tracker) = tracker
             && let Payload::Shared(buffer) = buffer
         {
             store_fragment_dispatched(
-                store,
-                partition,
+                destination,
+                tracker,
                 address,
                 fragment,
                 buffer,
                 options,
-                remote_session,
-                &tracker,
-                &writes,
                 permit,
             )
             .await
         } else {
             store_fragment_inline(
-                store,
-                partition,
+                destination,
                 address,
                 fragment,
                 buffer,
                 options,
-                remote_session,
-                &writes,
                 permit,
                 publish,
             )
@@ -1120,7 +1166,7 @@ pub(crate) fn store_fragment_publishing(
         };
 
         if let (Some(tracker), Ok(result)) = (writes.tracker(), &result) {
-            tracker.notify_fragment(&observed_fragment(fragment, result), result.deduplicated);
+            tracker.notify_fragment(&observed_fragment(*fragment, result), result.deduplicated);
         }
         result
     }
@@ -1147,28 +1193,28 @@ fn observed_fragment(fragment: Fragment, result: &StoreResult) -> Fragment {
 /// guard (blocking if another task holds it), runs the full store pipeline
 /// inline, and returns only after the terminal store entry is written.
 ///
-/// When `remote_session` is `None`, the in-flight machinery is bypassed entirely: it exists
+/// When the destination has no session, the in-flight machinery is bypassed entirely: it exists
 /// to coordinate concurrent uploads of the same address from one store (so duplicate uploads
 /// collapse onto one wire call), which is moot for pure-local writes. Concurrent local writers
 /// may briefly do duplicate compression work, but the bucket-level write is content-addressed
 /// and idempotent. Items with no remote consult must not enter the dedup tracker.
 ///
 /// Not an `async fn`, which would hold a second copy of its arguments.
-#[allow(clippy::too_many_arguments, clippy::manual_async_fn)]
-fn store_fragment_inline(
-    store: Arc<dyn ImmutableStore>,
-    partition: Partition,
-    address: Address,
-    fragment: Fragment,
-    buffer: Payload<'_>,
+#[inline]
+#[allow(clippy::manual_async_fn)]
+fn store_fragment_inline<'a>(
+    destination: &'a WriteDestination,
+    address: &'a Address,
+    fragment: &'a Fragment,
+    buffer: &'a mut Payload<'_>,
     options: FragmentOptions,
-    remote_session: Option<Arc<StorageSession>>,
-    writes: &WriteContext,
-    permit: Option<OwnedSemaphorePermit>,
-    publish: Option<Hash>,
-) -> impl Future<Output = Result<StoreResult, StorageError>> {
+    permit: &'a mut Option<OwnedSemaphorePermit>,
+    publish: Option<&'a Hash>,
+) -> impl Future<Output = Result<StoreResult, StorageError>> + 'a {
     async move {
-        let query = resolve_or_absent(&store, partition, address).await;
+        let store = &destination.store;
+        let partition = destination.partition;
+        let query = resolve_or_absent(store, partition, *address).await;
         let deduplicated = query.match_made != StoreMatch::MatchNone;
         let (stored_local, stored_durable) = stored_flags(&query);
 
@@ -1176,12 +1222,16 @@ fn store_fragment_inline(
             &query,
             options.cache_local(),
             stored_local,
-            &remote_session,
+            &destination.session,
             stored_durable,
         ) {
-            writes.count(|stats| stats.fragment_deduplicated(&fragment));
+            buffer.release();
+            drop(permit.take());
+            destination
+                .writes
+                .count(|stats| stats.fragment_deduplicated(fragment));
             return Ok(StoreResult {
-                address,
+                address: *address,
                 size_content: fragment.size_content,
                 stored_local,
                 stored_durable,
@@ -1190,64 +1240,43 @@ fn store_fragment_inline(
             });
         }
 
-        // Local-only fast path: skip STORE_IN_FLIGHT entirely. No follower notification needed,
-        // no leader-token rendezvous — just compress+write inline.
-        if remote_session.is_none() {
-            let placement = leader_body(
-                WriteTarget::new(store, partition, address, remote_session),
-                fragment,
-                buffer,
-                options,
-                query,
-                None,
-                writes.stats(),
-                permit,
-                publish,
-            )
-            .await?;
-            return Ok(StoreResult {
-                address,
-                size_content: fragment.size_content,
-                stored_local: placement.local,
-                stored_durable: placement.durable,
-                deduplicated,
-                published: placement.published,
-            });
-        }
-
-        // Remote-coupled path: acquire the in-flight guard so a concurrent writer of the same
-        // address to this store dedupes onto one upload.
-        let guard = stored_in_flight(&store, partition, address).await;
-        if guard.is_none()
-            && let Some((stored_local, stored_durable)) =
-                inherited_placement(&store, partition, address, publish).await
-        {
-            drop(permit);
-            writes.count(|stats| stats.fragment_deduplicated(&fragment));
-            return Ok(StoreResult {
-                address,
-                size_content: fragment.size_content,
-                stored_local,
-                stored_durable,
-                deduplicated: true,
-                published: false,
-            });
+        let mut guard = None;
+        if destination.session.is_some() {
+            guard = stored_in_flight(store, partition, *address).await;
+            if guard.is_none()
+                && let Some((stored_local, stored_durable)) =
+                    inherited_placement(store, partition, *address, publish).await
+            {
+                drop(permit.take());
+                buffer.release();
+                destination
+                    .writes
+                    .count(|stats| stats.fragment_deduplicated(fragment));
+                return Ok(StoreResult {
+                    address: *address,
+                    size_content: fragment.size_content,
+                    stored_local,
+                    stored_durable,
+                    deduplicated: true,
+                    published: false,
+                });
+            }
         }
 
         let placement = leader_body(
-            WriteTarget::new(store, partition, address, remote_session),
+            destination,
+            address,
             fragment,
             buffer,
             options,
-            query,
-            guard,
-            writes.stats(),
+            &query,
+            &mut guard,
             permit,
             publish,
         )
         .await?;
         Ok(StoreResult {
-            address,
+            address: *address,
             size_content: fragment.size_content,
             stored_local: placement.local,
             stored_durable: placement.durable,
@@ -1268,7 +1297,7 @@ async fn inherited_placement(
     store: &Arc<dyn ImmutableStore>,
     partition: Partition,
     address: Address,
-    publish: Option<Hash>,
+    publish: Option<&Hash>,
 ) -> Option<(bool, bool)> {
     let (stored_local, stored_durable) =
         stored_flags(&resolve_or_absent(store, partition, address).await);
@@ -1277,86 +1306,127 @@ async fn inherited_placement(
 
 /// Tracker-dispatched fragment store: non-blocking in-flight check, spawns a
 /// leader or registers a follower on the tracker, and returns immediately.
-#[allow(clippy::too_many_arguments)]
-async fn store_fragment_dispatched(
-    store: Arc<dyn ImmutableStore>,
-    partition: Partition,
-    address: Address,
-    fragment: Fragment,
-    buffer: Bytes,
+///
+/// Not an `async fn`, which would hold a second copy of its arguments.
+#[inline]
+#[allow(clippy::manual_async_fn)]
+fn store_fragment_dispatched<'a>(
+    destination: &'a WriteDestination,
+    tracker: &'a WriteTracker,
+    address: &'a Address,
+    fragment: &'a Fragment,
+    buffer: &'a mut Bytes,
     options: FragmentOptions,
-    remote_session: Option<Arc<StorageSession>>,
-    tracker: &WriteTracker,
-    writes: &WriteContext,
-    permit: Option<OwnedSemaphorePermit>,
-) -> Result<StoreResult, StorageError> {
-    tracker.claim(&store).await;
-    let guard = match try_acquire_in_flight(&store, partition, address) {
-        Ok(guard) => guard,
-        Err(token) => {
-            // Follower path: drop buffer and permit, register on the tracker.
-            drop(buffer);
-            drop(permit);
-            tracker.register_follower(follower_future(store.clone(), partition, address, token));
-            writes.count(|stats| stats.fragment_deduplicated(&fragment));
+    permit: &'a mut Option<OwnedSemaphorePermit>,
+) -> impl Future<Output = Result<StoreResult, StorageError>> + 'a {
+    async move {
+        let store = &destination.store;
+        let partition = destination.partition;
+        tracker.claim(store).await;
+        let guard = match try_acquire_in_flight(store, partition, *address) {
+            Ok(guard) => guard,
+            Err(token) => {
+                // Follower path: drop buffer and permit, register on the tracker.
+                drop(std::mem::take(buffer));
+                drop(permit.take());
+                tracker.register_follower(follower_future(
+                    store.clone(),
+                    partition,
+                    *address,
+                    token,
+                ));
+                destination
+                    .writes
+                    .count(|stats| stats.fragment_deduplicated(fragment));
+                return Ok(StoreResult {
+                    address: *address,
+                    size_content: fragment.size_content,
+                    stored_local: false,
+                    stored_durable: false,
+                    deduplicated: true,
+                    published: false,
+                });
+            }
+        };
+
+        let query = resolve_or_absent(store, partition, *address).await;
+        let (stored_local, stored_durable) = stored_flags(&query);
+
+        if is_fully_satisfied(
+            &query,
+            options.cache_local(),
+            stored_local,
+            &destination.session,
+            stored_durable,
+        ) {
+            drop(guard);
+            drop(std::mem::take(buffer));
+            drop(permit.take());
+            destination
+                .writes
+                .count(|stats| stats.fragment_deduplicated(fragment));
             return Ok(StoreResult {
-                address,
+                address: *address,
                 size_content: fragment.size_content,
-                stored_local: false,
-                stored_durable: false,
+                stored_local,
+                stored_durable,
                 deduplicated: true,
                 published: false,
             });
         }
-    };
 
-    let query = resolve_or_absent(&store, partition, address).await;
-    let (stored_local, stored_durable) = stored_flags(&query);
-
-    if is_fully_satisfied(
-        &query,
-        options.cache_local(),
-        stored_local,
-        &remote_session,
-        stored_durable,
-    ) {
-        drop(guard);
-        drop(buffer);
-        drop(permit);
-        writes.count(|stats| stats.fragment_deduplicated(&fragment));
-        return Ok(StoreResult {
-            address,
+        let deduplicated = query.match_made != StoreMatch::MatchNone;
+        tracker.spawn_leader(dispatched_leader(
+            destination.for_leader(),
+            *address,
+            *fragment,
+            Payload::Shared(std::mem::take(buffer)),
+            options,
+            query,
+            Some(guard),
+            permit.take(),
+        ));
+        Ok(StoreResult {
+            address: *address,
             size_content: fragment.size_content,
-            stored_local,
-            stored_durable,
-            deduplicated: true,
+            stored_local: false,
+            stored_durable: false,
+            deduplicated,
             published: false,
-        });
+        })
     }
+}
 
-    let deduplicated = query.match_made != StoreMatch::MatchNone;
-    // The leader takes the counters alone, never the tracker: the tracker is what
-    // awaits this task, and `await_all` requires its handle to be the only one.
-    let stats = writes.stats();
-    tracker.spawn_leader(leader_body(
-        WriteTarget::new(store, partition, address, remote_session),
-        fragment,
-        Payload::Shared(buffer),
-        options,
-        query,
-        Some(guard),
-        stats,
-        permit,
-        None,
-    ));
-    Ok(StoreResult {
-        address,
-        size_content: fragment.size_content,
-        stored_local: false,
-        stored_durable: false,
-        deduplicated,
-        published: false,
-    })
+/// The leader task a tracker spawns for a dispatched write: owns what [`leader_body`] borrows, and
+/// lends it.
+///
+/// Not an `async fn`, which would hold a second copy of its arguments.
+#[inline]
+#[allow(clippy::too_many_arguments, clippy::manual_async_fn)]
+fn dispatched_leader(
+    destination: WriteDestination,
+    address: Address,
+    fragment: Fragment,
+    mut buffer: Payload<'static>,
+    options: FragmentOptions,
+    query: StoreMatchResult,
+    mut guard: Option<StoreInFlightGuard>,
+    mut permit: Option<OwnedSemaphorePermit>,
+) -> impl Future<Output = Result<Placement, StorageError>> + Send + 'static {
+    async move {
+        leader_body(
+            &destination,
+            &address,
+            &fragment,
+            &mut buffer,
+            options,
+            &query,
+            &mut guard,
+            &mut permit,
+            None,
+        )
+        .await
+    }
 }
 
 async fn resolve_or_absent(
@@ -1440,48 +1510,14 @@ pub fn remote_copy_retry(
     source_address: Address,
     context: Context,
 ) -> impl Future<Output = CopyOutcome> {
-    async move {
-        if !session.can_copy_from(source_partition).await {
-            lore_base::lore_trace!(
-                "No claim to partition {source_partition} to copy {} into context {context} from",
-                source_address.hash
-            );
-            return CopyOutcome::Refused;
-        }
-
-        let mut retry = crate::store_retry();
-        loop {
-            match session
-                .copy(source_partition, source_address, context)
-                .await
-            {
-                Ok(()) => return CopyOutcome::Copied,
-                Err(ref err) if err.is_slow_down() => {
-                    if !retry.wait().await {
-                        lore_base::lore_debug!(
-                            "Copy of {} into context {context} from partition {source_partition} still throttled after {} retries",
-                            source_address.hash,
-                            retry.counter()
-                        );
-                        return CopyOutcome::Throttled;
-                    }
-                }
-                Err(err) => {
-                    lore_base::lore_debug!(
-                        "Copy of {} into context {context} from partition {source_partition} refused ({err:?})",
-                        source_address.hash
-                    );
-                    return CopyOutcome::Refused;
-                }
-            }
-        }
-    }
+    async move { bodies::remote_copy_retry(session, &source_partition, &source_address, &context).await }
 }
 
 /// Asks the session's peer to duplicate the association `source` names into `context`, and counts
 /// a copy it made.
 ///
 /// Not an `async fn`, which would hold a second copy of its arguments.
+#[inline]
 #[allow(clippy::manual_async_fn)]
 fn remote_copy_counted<'a>(
     session: &'a StorageSession,
@@ -1490,7 +1526,8 @@ fn remote_copy_counted<'a>(
     stats: Option<&'a FragmentWriteStats>,
 ) -> impl Future<Output = CopyOutcome> + 'a {
     async move {
-        let outcome = remote_copy_retry(session, source.partition, source.address, context).await;
+        let outcome =
+            bodies::remote_copy_retry(session, &source.partition, &source.address, &context).await;
         if outcome == CopyOutcome::Copied {
             REMOTE_COPIES.fetch_add(1, Ordering::Relaxed);
             if let Some(stats) = stats {
@@ -1533,10 +1570,11 @@ impl Standing {
 /// Returns an upload guard if this write is responsible for sending the content.
 ///
 /// Not an `async fn`, which would hold a second copy of its arguments.
+#[inline]
 #[allow(clippy::manual_async_fn)]
 fn share_upload<'a, 's>(
-    target: &'a WriteTarget,
-    session: &'a Arc<StorageSession>,
+    target: WriteTarget<'a>,
+    session: &'a StorageSession,
     stats: Option<&'a FragmentWriteStats>,
     standing: &'s mut Standing,
 ) -> impl Future<Output = Option<UploadGuard<'a>>> + use<'a, 's> {
@@ -1549,7 +1587,7 @@ fn share_upload<'a, 's>(
             UploadTurn::Landed {
                 source,
                 stored_local,
-            } if source.address == address => {
+            } if source.address == *address => {
                 standing.durable = true;
                 standing.local = stored_local;
                 return None;
@@ -1620,21 +1658,26 @@ struct Placement {
 /// dedup token entirely — see [`store_fragment_inline`]). When `Some`, dropping the guard at
 /// the end cancels the token and wakes any followers subscribed to this write.
 ///
+/// `buffer`, `guard` and `permit` are taken out where the leader drops or moves them.
+///
 /// Not an `async fn`, which would hold a second copy of its arguments.
+#[inline]
 #[allow(clippy::too_many_arguments, clippy::manual_async_fn)]
-fn leader_body(
-    target: WriteTarget,
-    mut fragment: Fragment,
-    mut buffer: Payload<'_>,
+fn leader_body<'a>(
+    destination: &'a WriteDestination,
+    address: &'a Address,
+    fragment: &'a Fragment,
+    buffer: &'a mut Payload<'_>,
     options: FragmentOptions,
-    query: StoreMatchResult,
-    guard: Option<StoreInFlightGuard>,
-    stats: Option<Arc<FragmentWriteStats>>,
-    permit: Option<OwnedSemaphorePermit>,
-    publish: Option<Hash>,
-) -> impl Future<Output = Result<Placement, StorageError>> {
+    query: &'a StoreMatchResult,
+    guard: &'a mut Option<StoreInFlightGuard>,
+    permit: &'a mut Option<OwnedSemaphorePermit>,
+    publish: Option<&'a Hash>,
+) -> impl Future<Output = Result<Placement, StorageError>> + 'a {
     async move {
-        let (local, durable) = stored_flags(&query);
+        let target = WriteTarget::new(destination, address);
+        let mut fragment = *fragment;
+        let (local, durable) = stored_flags(query);
         let mut standing = Standing {
             local,
             durable,
@@ -1642,7 +1685,7 @@ fn leader_body(
             throttled: false,
         };
         let mut published = false;
-        let stats = stats.as_deref();
+        let stats = destination.writes.counters();
         let mut upload = None;
 
         if let Some(stats) = stats {
@@ -1652,10 +1695,10 @@ fn leader_body(
         // Before the payload is prepared: succeeding means neither the load nor the compression below
         // is work this fragment has to pay for.
         if !standing.durable
-            && let Some(session) = target.session.as_ref()
-            && let Some(source) = copy_source(&query, target.address)
+            && let Some(session) = destination.session.as_deref()
+            && let Some(source) = copy_source(query, *address)
         {
-            let outcome = remote_copy_counted(session, source, target.address.context, stats).await;
+            let outcome = remote_copy_counted(session, source, address.context, stats).await;
             standing.settle_copy(outcome);
         }
 
@@ -1666,9 +1709,9 @@ fn leader_body(
         if options.remote_query()
             && !standing.durable
             && !standing.throttled
-            && let Some(session) = target.session.as_deref()
+            && let Some(session) = destination.session.as_deref()
         {
-            let held = remote_fragment(session, &target.address, &fragment).await;
+            let held = remote_fragment(session, address, &fragment).await;
             if let Some(stats) = stats {
                 stats.remote_query(held.map(|held| u64::from(held.size_payload)));
             }
@@ -1686,25 +1729,25 @@ fn leader_body(
         // address's guard until it lets the upload go.
         if !standing.durable
             && !standing.throttled
-            && let Some(session) = target.session.as_ref()
+            && let Some(session) = destination.session.as_deref()
         {
-            upload = share_upload(&target, session, stats, &mut standing).await;
+            upload = share_upload(target, session, stats, &mut standing).await;
         }
 
         let payload_wanted = !standing.durable || options.cache_local();
 
         // For a partial match try loading the payload from local store instead of recompressing
         if payload_wanted && standing.local {
-            if let Ok((stored_fragment, stored_buffer)) = target
+            if let Ok((stored_fragment, stored_buffer)) = destination
                 .store
                 .clone()
-                .get(target.partition, target.address)
+                .get(destination.partition, *address)
                 .await
                 .and_then(StoreGetData::into_payload)
                 && crate::read::check_payload_sizes(&stored_fragment, stored_buffer.len()).is_ok()
             {
                 fragment = stored_fragment;
-                buffer = Payload::Shared(stored_buffer);
+                *buffer = Payload::Shared(stored_buffer);
             } else {
                 standing.local = false;
             }
@@ -1729,7 +1772,7 @@ fn leader_body(
                     compressed_fragment.size_payload
                 );
                 fragment = compressed_fragment;
-                buffer = Payload::Shared(compressed_buffer);
+                *buffer = Payload::Shared(compressed_buffer);
             }
         }
 
@@ -1746,22 +1789,20 @@ fn leader_body(
         // after a failed upload.
         if !standing.durable
             && !standing.throttled
-            && let Some(session) = target.session.clone()
+            && let Some(session) = destination.session.as_deref()
         {
             let uploaded = match publish {
                 Some(key) => {
                     remote_put_resolved_retry(
                         session,
-                        key,
-                        target.address,
+                        *key,
+                        *address,
                         fragment,
                         Some(buffer.share()),
                     )
                     .await
                 }
-                None => {
-                    remote_put_retry(session, target.address, fragment, Some(buffer.share())).await
-                }
+                None => remote_put_retry(session, *address, fragment, Some(buffer.share())).await,
             };
             if let Some(upload) = &mut upload {
                 match &uploaded {
@@ -1783,7 +1824,7 @@ fn leader_body(
         if let Some(stats) = stats
             && !standing.registered_remotely
         {
-            if target.session.is_none() {
+            if destination.session.is_none() {
                 stats.local_only_write();
             } else if standing.durable {
                 stats.remote_already_durable();
@@ -1799,24 +1840,25 @@ fn leader_body(
         }
 
         let (payload, permit) = if !standing.durable || options.cache_local() {
-            (Some(buffer.into_shared()), permit)
+            (Some(buffer.take().into_shared()), permit.take())
         } else {
-            drop(buffer);
-            drop(permit);
+            buffer.release();
+            drop(permit.take());
             (None, None)
         };
         standing.local |= payload.is_some();
 
         let payload_bytes = payload.as_ref().map(|payload| payload.len() as u64);
-        // A clone: the upload's guard borrows the target until it drops.
-        write_raw(
-            target.store.clone(),
-            target.partition,
-            target.address,
-            fragment,
-            payload,
+        let written = bodies::write_raw(
+            &destination.store,
+            &destination.partition,
+            address,
+            &fragment,
+            &payload,
         )
-        .await?;
+        .await;
+        drop(payload);
+        written?;
         if let Some(stats) = stats {
             stats.local_write(payload_bytes);
         }
@@ -1827,7 +1869,7 @@ fn leader_body(
         }
 
         drop(permit);
-        drop(guard);
+        drop(guard.take());
         drop(upload);
         Ok(Placement {
             local: standing.local,
@@ -1979,37 +2021,36 @@ fn single_fragment(context: Context, buffer: &[u8], flags: WriteOptions) -> (Add
 ///
 /// Content larger than one fragment is rejected by [`store_fragment_publishing`] as oversized: it
 /// has no single upload for the key to ride on, and reaches [`write_fragmented`] instead.
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn write_content_publishing(
-    store: Arc<dyn ImmutableStore>,
-    partition: Partition,
-    context: Context,
-    buffer: Bytes,
-    flags: WriteOptions,
-    remote_session: Option<Arc<StorageSession>>,
-    writes: WriteContext,
-    permit: Option<OwnedSemaphorePermit>,
-    key: Hash,
-) -> Result<StoreResult, StorageError> {
-    let _in_flight = ContentWriteGuard::new();
-    let (address, fragment) = single_fragment(context, &buffer, flags);
-    let permit = match permit {
-        Some(permit) => Some(permit),
-        None => crate::concurrency::acquire_fragment_memory_permit(buffer.len()).await,
-    };
-    store_fragment_publishing(
-        store,
-        partition,
-        address,
-        fragment,
-        Payload::Shared(buffer),
-        FragmentOptions::of(flags),
-        remote_session,
-        writes,
-        permit,
-        Some(key),
-    )
-    .await
+///
+/// Not an `async fn`, which would hold a second copy of its arguments.
+#[inline]
+#[allow(clippy::manual_async_fn)]
+fn write_content_publishing<'a>(
+    destination: &'a WriteDestination,
+    context: &'a Context,
+    buffer: &'a mut Payload<'_>,
+    flags: &'a WriteOptions,
+    permit: &'a mut Option<OwnedSemaphorePermit>,
+    key: &'a Hash,
+) -> impl Future<Output = Result<StoreResult, StorageError>> + 'a {
+    async move {
+        let _in_flight = ContentWriteGuard::new();
+        let (address, fragment) = single_fragment(*context, buffer.as_slice(), *flags);
+        if permit.is_none() {
+            *permit =
+                crate::concurrency::acquire_fragment_memory_permit(buffer.as_slice().len()).await;
+        }
+        store_fragment_publishing(
+            destination,
+            &address,
+            &fragment,
+            buffer,
+            FragmentOptions::of(*flags),
+            permit,
+            Some(key),
+        )
+        .await
+    }
 }
 
 /// Write content (fragmenting if needed).
@@ -2033,47 +2074,16 @@ pub fn write_content(
     flags: WriteOptions,
     remote_session: Option<Arc<StorageSession>>,
     writes: WriteContext,
-    permit: Option<OwnedSemaphorePermit>,
+    mut permit: Option<OwnedSemaphorePermit>,
 ) -> impl Future<Output = Result<StoreResult, StorageError>> {
-    async move {
-        let _in_flight = (!flags.hash_only).then(ContentWriteGuard::new);
-        // Check if data should be a single fragment
-        if buffer.len() <= crate::compress::FRAGMENT_SIZE_THRESHOLD {
-            write_single_fragment(
-                store,
-                partition,
-                context,
-                Payload::Shared(buffer),
-                flags,
-                remote_session,
-                writes,
-                permit,
-            )
-            .await
-        } else {
-            let size_content = buffer.len() as u64;
-            let (address, stored_local, stored_durable) = write_fragmented(
-                store,
-                partition,
-                context,
-                buffer,
-                flags,
-                remote_session,
-                writes,
-                permit,
-                None,
-            )
-            .await?;
-            Ok(StoreResult {
-                address,
-                size_content,
-                stored_local,
-                stored_durable,
-                deduplicated: false,
-                published: false,
-            })
-        }
-    }
+    let destination = WriteDestination {
+        store,
+        partition,
+        session: remote_session,
+        writes,
+    };
+    let mut buffer = Payload::Shared(buffer);
+    async move { bodies::write_content(&destination, &context, &mut buffer, &flags, &mut permit).await }
 }
 
 /// [`write_content`] for content that fits one fragment.
@@ -2082,19 +2092,17 @@ pub fn write_content(
 /// not hold the fragmented write of [`write_content`].
 ///
 /// Not an `async fn`, which would hold a second copy of its arguments.
-#[allow(clippy::too_many_arguments, clippy::manual_async_fn)]
-fn write_single_fragment(
-    store: Arc<dyn ImmutableStore>,
-    partition: Partition,
-    context: Context,
-    buffer: Payload<'_>,
-    flags: WriteOptions,
-    remote_session: Option<Arc<StorageSession>>,
-    writes: WriteContext,
-    permit: Option<OwnedSemaphorePermit>,
-) -> impl Future<Output = Result<StoreResult, StorageError>> {
+#[inline]
+#[allow(clippy::manual_async_fn)]
+fn write_single_fragment<'a>(
+    destination: &'a WriteDestination,
+    context: &'a Context,
+    buffer: &'a mut Payload<'_>,
+    flags: &'a WriteOptions,
+    permit: &'a mut Option<OwnedSemaphorePermit>,
+) -> impl Future<Output = Result<StoreResult, StorageError>> + 'a {
     async move {
-        let (address, fragment) = single_fragment(context, buffer.as_slice(), flags);
+        let (address, fragment) = single_fragment(*context, buffer.as_slice(), *flags);
         if flags.hash_only {
             return Ok(StoreResult {
                 address,
@@ -2107,21 +2115,16 @@ fn write_single_fragment(
         }
 
         // Reuse the caller's read reservation if provided, else reserve here.
-        let permit = match permit {
-            Some(permit) => Some(permit),
-            None => {
-                crate::concurrency::acquire_fragment_memory_permit(buffer.as_slice().len()).await
-            }
-        };
+        if permit.is_none() {
+            *permit =
+                crate::concurrency::acquire_fragment_memory_permit(buffer.as_slice().len()).await;
+        }
         store_fragment_publishing(
-            store,
-            partition,
-            address,
-            fragment,
+            destination,
+            &address,
+            &fragment,
             buffer,
-            FragmentOptions::of(flags),
-            remote_session,
-            writes,
+            FragmentOptions::of(*flags),
             permit,
             None,
         )
@@ -2135,8 +2138,10 @@ fn write_single_fragment(
 /// and transports receive the compressed payload, the payload loaded back from the local store, or a
 /// copy. Content larger than one fragment is copied first, as its chunks are stored by tasks that can
 /// outlive the write; that path is cold, so it is boxed.
-#[allow(clippy::too_many_arguments)]
-pub async fn write_content_borrowed(
+///
+/// Not an `async fn`, which would hold a second copy of its arguments.
+#[allow(clippy::too_many_arguments, clippy::manual_async_fn)]
+pub fn write_content_borrowed(
     store: Arc<dyn ImmutableStore>,
     partition: Partition,
     context: Context,
@@ -2145,32 +2150,30 @@ pub async fn write_content_borrowed(
     remote_session: Option<Arc<StorageSession>>,
     writes: WriteContext,
     permit: Option<OwnedSemaphorePermit>,
-) -> Result<StoreResult, StorageError> {
-    if buffer.len() > crate::compress::FRAGMENT_SIZE_THRESHOLD {
-        return Box::pin(write_content(
+) -> impl Future<Output = Result<StoreResult, StorageError>> {
+    let mut write = LentWrite {
+        destination: WriteDestination {
             store,
             partition,
-            context,
-            Bytes::copy_from_slice(buffer),
-            flags,
-            remote_session,
+            session: remote_session,
             writes,
-            permit,
-        ))
-        .await;
-    }
-    let _in_flight = (!flags.hash_only).then(ContentWriteGuard::new);
-    write_single_fragment(
-        store,
-        partition,
+        },
         context,
-        Payload::Lent(buffer),
+        buffer: Payload::Lent(buffer),
         flags,
-        remote_session,
-        writes,
         permit,
-    )
-    .await
+    };
+    async move { bodies::write_content_borrowed(&mut write).await }
+}
+
+/// The arguments of a [`write_content_borrowed`], which its future holds and lends to its body as
+/// one reference.
+struct LentWrite<'a> {
+    destination: WriteDestination,
+    context: Context,
+    buffer: Payload<'a>,
+    flags: WriteOptions,
+    permit: Option<OwnedSemaphorePermit>,
 }
 
 /// Write content from a file.
@@ -2196,77 +2199,28 @@ pub fn write_from_file(
     remote_session: Option<Arc<StorageSession>>,
     writes: WriteContext,
 ) -> impl Future<Output = Result<StoreResult, StorageError>> {
-    async move {
-        let _in_flight = (!flags.hash_only).then(ContentWriteGuard::new);
-        let _count_permit = file_count_limit_acquire()
-            .await
-            .forward::<StorageError>("permit failed")?;
-        let (handle, size) = source.open().await?;
+    let write = SourceWrite {
+        destination: WriteDestination {
+            store,
+            partition,
+            session: remote_session,
+            writes,
+        },
+        source,
+        context,
+        flags,
+    };
+    async move { bodies::write_from_file(&write).await }
+}
 
-        lore_base::lore_trace!(
-            "Opened content to read for immutable data write: {source} size {size}"
-        );
-
-        if size == 0 {
-            return Ok(StoreResult {
-                address: Address {
-                    context,
-                    hash: Hash::new_zeroed(),
-                },
-                size_content: 0,
-                stored_local: false,
-                stored_durable: false,
-                deduplicated: false,
-                published: false,
-            });
-        }
-
-        // Anything larger than one fragment streams, so the scan never holds a file resident.
-        let size = size as usize;
-        if size <= crate::compress::FRAGMENT_SIZE_THRESHOLD {
-            let read_permit = crate::concurrency::acquire_fragment_memory_permit(size).await;
-            let buffer = handle.read_all(size).await.map_err(|err| {
-                StorageError::internal_with_context(err, &format!("read content: {source}"))
-            })?;
-            let address = write_single_fragment(
-                store,
-                partition,
-                context,
-                Payload::Shared(buffer),
-                flags,
-                remote_session,
-                writes,
-                read_permit,
-            )
-            .await?;
-            return Ok(StoreResult {
-                size_content: size as u64,
-                ..address
-            });
-        }
-
-        let (address, _stored_local, _stored_durable) =
-            crate::fragment_engine::write_fragmented_from_file(
-                store,
-                partition,
-                context,
-                handle,
-                size,
-                flags,
-                remote_session,
-                writes,
-                None,
-            )
-            .await?;
-        Ok(StoreResult {
-            address,
-            size_content: size as u64,
-            stored_local: _stored_local,
-            stored_durable: _stored_durable,
-            deduplicated: false,
-            published: false,
-        })
-    }
+/// The arguments of a [`write_from_file`], which its future holds and lends to its body as one
+/// reference.
+#[lore_macro::test_pub]
+struct SourceWrite<'s, 'c> {
+    destination: WriteDestination,
+    source: &'s ContentSource<'c>,
+    context: Context,
+    flags: WriteOptions,
 }
 
 /// [`write_from_file`] plus publication of `key` as a `KeyType::Resolve` mapping to what the file
@@ -2287,8 +2241,10 @@ pub fn write_from_file(
 /// A `path` that does not exist or does not name a regular file is `InvalidArguments` rather than a
 /// retraction; see [`ContentSource::open`]. That check is what keeps a directory — whose reported size
 /// is whatever the filesystem chooses, and may be zero — from retracting a live key.
-#[allow(clippy::too_many_arguments)]
-pub async fn write_resolved_from_file(
+///
+/// Not an `async fn`, which would hold a second copy of its arguments.
+#[allow(clippy::too_many_arguments, clippy::manual_async_fn)]
+pub fn write_resolved_from_file(
     store: Arc<dyn ImmutableStore>,
     mutable: Arc<dyn MutableStore>,
     partition: Partition,
@@ -2298,79 +2254,518 @@ pub async fn write_resolved_from_file(
     flags: WriteOptions,
     remote_session: Option<Arc<StorageSession>>,
     writes: WriteContext,
-) -> Result<StoreResult, StorageError> {
-    if key.is_zero() {
-        return Err(StorageError::internal(
-            "a zero key cannot be published; it is the mutable store's tombstone value",
-        ));
-    }
-
-    if flags.hash_only {
-        return Err(StorageError::internal(
-            "a resolved write publishes a mapping, so it cannot address content without storing it",
-        ));
-    }
-
-    let _in_flight = ContentWriteGuard::new();
-    let _count_permit = file_count_limit_acquire()
-        .await
-        .forward::<StorageError>("permit failed")?;
-    let source = ContentSource::file(path);
-    let (handle, size) = source.open().await?;
-
-    lore_base::lore_trace!(
-        "Opened file to publish under key {key}: {} size {size}",
-        path.display(),
-    );
-
-    if size == 0 {
-        return retract_resolved_mapping(mutable, partition, key, context, remote_session).await;
-    }
-
-    let size = size as usize;
-    let written = if size <= crate::compress::FRAGMENT_SIZE_THRESHOLD {
-        let read_permit = crate::concurrency::acquire_fragment_memory_permit(size).await;
-        let buffer = handle.read_all(size).await.map_err(|err| {
-            StorageError::internal_with_context(err, &format!("read content: {source}"))
-        })?;
-        write_resolved_content(
+) -> impl Future<Output = Result<StoreResult, StorageError>> {
+    let write = ResolvedFileWrite {
+        destination: WriteDestination {
             store,
             partition,
-            key,
-            context,
-            buffer,
-            flags,
-            remote_session.clone(),
+            session: remote_session,
             writes,
-            read_permit,
+        },
+        mutable,
+        key,
+        context,
+        path,
+        flags,
+    };
+    async move { bodies::write_resolved_from_file(&write).await }
+}
+
+/// The arguments of a [`write_resolved_from_file`], which its future holds and lends to its body as
+/// one reference.
+struct ResolvedFileWrite<'a> {
+    destination: WriteDestination,
+    mutable: Arc<dyn MutableStore>,
+    key: Hash,
+    context: Context,
+    path: &'a Path,
+    flags: WriteOptions,
+}
+
+/// The bodies whose futures the futures of [`write_from_file`] and [`store_fragment`] await.
+#[cfg(feature = "test-util")]
+pub mod test_util {
+    pub use super::bodies::store_fragment;
+    pub use super::bodies::write_from_file;
+}
+
+/// The bodies of this module's writes and of [`file_matches`], each compiled only in this crate
+/// where debug assertions are on. Each takes what its write or comparison holds by reference.
+mod bodies {
+    use super::*;
+
+    /// The body of [`write_raw`](super::write_raw).
+    #[cfg_attr(debug_assertions, inline(never))]
+    pub async fn write_raw(
+        store: &Arc<dyn ImmutableStore>,
+        partition: &Partition,
+        address: &Address,
+        fragment: &Fragment,
+        payload: &Option<Bytes>,
+    ) -> Result<(), StorageError> {
+        let mut retry = crate::store_retry();
+        loop {
+            match store
+                .clone()
+                .put(*partition, *address, *fragment, payload.clone(), false)
+                .await
+            {
+                Ok(_) => {
+                    return Ok(());
+                }
+                Err(StoreError::SlowDown(_)) => {
+                    if !retry.wait().await {
+                        return Err(StorageError::from(SlowDown));
+                    }
+                }
+                Err(err) => {
+                    return Err(err).forward("store put failed");
+                }
+            }
+        }
+    }
+
+    /// The body of [`remote_copy_retry`](super::remote_copy_retry).
+    #[cfg_attr(debug_assertions, inline(never))]
+    pub async fn remote_copy_retry(
+        session: &StorageSession,
+        source_partition: &Partition,
+        source_address: &Address,
+        context: &Context,
+    ) -> CopyOutcome {
+        if !session.can_copy_from(*source_partition).await {
+            lore_base::lore_trace!(
+                "No claim to partition {source_partition} to copy {} into context {context} from",
+                source_address.hash
+            );
+            return CopyOutcome::Refused;
+        }
+
+        let mut retry = crate::store_retry();
+        loop {
+            match session
+                .copy(*source_partition, *source_address, *context)
+                .await
+            {
+                Ok(()) => return CopyOutcome::Copied,
+                Err(ref err) if err.is_slow_down() => {
+                    if !retry.wait().await {
+                        lore_base::lore_debug!(
+                            "Copy of {} into context {context} from partition {source_partition} still throttled after {} retries",
+                            source_address.hash,
+                            retry.counter()
+                        );
+                        return CopyOutcome::Throttled;
+                    }
+                }
+                Err(err) => {
+                    lore_base::lore_debug!(
+                        "Copy of {} into context {context} from partition {source_partition} refused ({err:?})",
+                        source_address.hash
+                    );
+                    return CopyOutcome::Refused;
+                }
+            }
+        }
+    }
+
+    /// The body of [`write_resolved`](super::write_resolved).
+    #[cfg_attr(debug_assertions, inline(never))]
+    pub async fn write_resolved(write: &mut ResolvedWrite) -> Result<StoreResult, StorageError> {
+        if write.key.is_zero() {
+            return Err(StorageError::internal(
+                "a zero key cannot be published; it is the mutable store's tombstone value",
+            ));
+        }
+
+        if write.flags.hash_only {
+            return Err(StorageError::internal(
+                "a resolved write publishes a mapping, so it cannot address content without storing it",
+            ));
+        }
+
+        let session = write.destination.session.as_deref();
+        if write.buffer.as_slice().is_empty() {
+            return retract_resolved_mapping(
+                &write.mutable,
+                write.destination.partition,
+                &write.key,
+                &write.context,
+                session,
+            )
+            .await;
+        }
+
+        let written = write_resolved_content(
+            &write.destination,
+            &write.key,
+            &write.context,
+            &mut write.buffer,
+            &write.flags,
+            &mut None,
         )
-        .await?
-    } else {
-        let publish = remote_session.as_ref().map(|_| FusedPublish::new(key));
-        let (address, stored_local, stored_durable) =
-            crate::fragment_engine::write_fragmented_from_file(
-                store,
-                partition,
-                context,
-                handle,
-                size,
-                flags,
-                remote_session.clone(),
-                writes,
-                publish.clone(),
+        .await?;
+
+        publish_resolved_mapping(
+            &write.mutable,
+            write.destination.partition,
+            &write.key,
+            written,
+            session,
+        )
+        .await
+    }
+
+    /// The body of [`store_fragment`](super::store_fragment).
+    #[cfg_attr(debug_assertions, inline(never))]
+    pub async fn store_fragment(store: &mut FragmentStore) -> Result<StoreResult, StorageError> {
+        store_fragment_publishing(
+            &store.destination,
+            &store.address,
+            &store.fragment,
+            &mut store.buffer,
+            store.options,
+            &mut store.permit,
+            None,
+        )
+        .await
+    }
+
+    /// The body of [`write_content`](super::write_content).
+    #[cfg_attr(debug_assertions, inline(never))]
+    pub async fn write_content(
+        destination: &WriteDestination,
+        context: &Context,
+        buffer: &mut Payload<'_>,
+        flags: &WriteOptions,
+        permit: &mut Option<OwnedSemaphorePermit>,
+    ) -> Result<StoreResult, StorageError> {
+        let _in_flight = (!flags.hash_only).then(ContentWriteGuard::new);
+        // Check if data should be a single fragment
+        if buffer.as_slice().len() <= crate::compress::FRAGMENT_SIZE_THRESHOLD {
+            return write_single_fragment(destination, context, buffer, flags, permit).await;
+        }
+        let size_content = buffer.as_slice().len() as u64;
+        let shared = buffer.take().into_shared();
+        let written = crate::fragment_engine::bodies::write_fragmented(
+            destination,
+            context,
+            &shared,
+            flags,
+            permit,
+            None,
+        )
+        .await;
+        drop(permit.take());
+        drop(shared);
+        fragmented_result(written, size_content, false)
+    }
+
+    /// The body of [`write_content_borrowed`](super::write_content_borrowed).
+    #[cfg_attr(debug_assertions, inline(never))]
+    pub async fn write_content_borrowed(
+        write: &mut LentWrite<'_>,
+    ) -> Result<StoreResult, StorageError> {
+        if write.buffer.as_slice().len() > crate::compress::FRAGMENT_SIZE_THRESHOLD {
+            return Box::pin(write_content(
+                &write.destination,
+                &write.context,
+                &mut write.buffer,
+                &write.flags,
+                &mut write.permit,
+            ))
+            .await;
+        }
+        let _in_flight = (!write.flags.hash_only).then(ContentWriteGuard::new);
+        write_single_fragment(
+            &write.destination,
+            &write.context,
+            &mut write.buffer,
+            &write.flags,
+            &mut write.permit,
+        )
+        .await
+    }
+
+    /// The body of [`write_from_file`](super::write_from_file).
+    #[cfg_attr(debug_assertions, inline(never))]
+    pub async fn write_from_file(write: &SourceWrite<'_, '_>) -> Result<StoreResult, StorageError> {
+        let _in_flight = (!write.flags.hash_only).then(ContentWriteGuard::new);
+        let _count_permit = file_count_limit_acquire()
+            .await
+            .forward::<StorageError>("permit failed")?;
+        let (handle, size) = write.source.open().await?;
+
+        lore_base::lore_trace!(
+            "Opened content to read for immutable data write: {} size {size}",
+            write.source
+        );
+
+        if size == 0 {
+            return Ok(StoreResult {
+                address: Address {
+                    context: write.context,
+                    hash: Hash::new_zeroed(),
+                },
+                size_content: 0,
+                stored_local: false,
+                stored_durable: false,
+                deduplicated: false,
+                published: false,
+            });
+        }
+
+        // Anything larger than one fragment streams, so the scan never holds a file resident.
+        let size = size as usize;
+        if size <= crate::compress::FRAGMENT_SIZE_THRESHOLD {
+            let mut read_permit = crate::concurrency::acquire_fragment_memory_permit(size).await;
+            let mut buffer = Payload::Shared(handle.read_all(size).await.map_err(|err| {
+                StorageError::internal_with_context(err, &format!("read content: {}", write.source))
+            })?);
+            let written = write_single_fragment(
+                &write.destination,
+                &write.context,
+                &mut buffer,
+                &write.flags,
+                &mut read_permit,
             )
             .await?;
-        StoreResult {
+            return Ok(StoreResult {
+                size_content: size as u64,
+                ..written
+            });
+        }
+
+        let (address, stored_local, stored_durable) =
+            crate::fragment_engine::write_fragmented_from_file(
+                &write.destination,
+                &write.context,
+                handle,
+                size,
+                &write.flags,
+                None,
+            )
+            .await?;
+        Ok(StoreResult {
             address,
             size_content: size as u64,
             stored_local,
             stored_durable,
             deduplicated: false,
-            published: publish.is_some_and(|publish| publish.published()),
-        }
-    };
+            published: false,
+        })
+    }
 
-    publish_resolved_mapping(mutable, partition, key, written, remote_session).await
+    /// The body of [`write_resolved_from_file`](super::write_resolved_from_file).
+    #[cfg_attr(debug_assertions, inline(never))]
+    pub async fn write_resolved_from_file(
+        write: &ResolvedFileWrite<'_>,
+    ) -> Result<StoreResult, StorageError> {
+        if write.key.is_zero() {
+            return Err(StorageError::internal(
+                "a zero key cannot be published; it is the mutable store's tombstone value",
+            ));
+        }
+
+        if write.flags.hash_only {
+            return Err(StorageError::internal(
+                "a resolved write publishes a mapping, so it cannot address content without storing it",
+            ));
+        }
+
+        let _in_flight = ContentWriteGuard::new();
+        let _count_permit = file_count_limit_acquire()
+            .await
+            .forward::<StorageError>("permit failed")?;
+        let source = ContentSource::file(write.path);
+        let (handle, size) = source.open().await?;
+
+        lore_base::lore_trace!(
+            "Opened file to publish under key {}: {} size {size}",
+            write.key,
+            write.path.display(),
+        );
+
+        let session = write.destination.session.as_deref();
+        if size == 0 {
+            return retract_resolved_mapping(
+                &write.mutable,
+                write.destination.partition,
+                &write.key,
+                &write.context,
+                session,
+            )
+            .await;
+        }
+
+        let size = size as usize;
+        let written = if size <= crate::compress::FRAGMENT_SIZE_THRESHOLD {
+            let mut read_permit = crate::concurrency::acquire_fragment_memory_permit(size).await;
+            let mut buffer = Payload::Shared(handle.read_all(size).await.map_err(|err| {
+                StorageError::internal_with_context(err, &format!("read content: {source}"))
+            })?);
+            write_resolved_content(
+                &write.destination,
+                &write.key,
+                &write.context,
+                &mut buffer,
+                &write.flags,
+                &mut read_permit,
+            )
+            .await?
+        } else {
+            let publish = session.map(|_| FusedPublish::new(write.key));
+            let written = crate::fragment_engine::write_fragmented_from_file(
+                &write.destination,
+                &write.context,
+                handle,
+                size,
+                &write.flags,
+                publish.as_ref(),
+            )
+            .await;
+            fragmented_result(
+                written,
+                size as u64,
+                publish.is_some_and(|publish| publish.published()),
+            )?
+        };
+
+        publish_resolved_mapping(
+            &write.mutable,
+            write.destination.partition,
+            &write.key,
+            written,
+            session,
+        )
+        .await
+    }
+
+    /// The body of [`file_matches`](super::file_matches).
+    #[cfg_attr(debug_assertions, inline(never))]
+    pub async fn file_matches(
+        comparison: &FileComparison<'_, '_, '_>,
+    ) -> Result<FileMatch, StorageError> {
+        let _count_permit = file_count_limit_acquire()
+            .await
+            .forward::<StorageError>("permit failed")?;
+
+        let content = ContentHashMemo::new(comparison.source, comparison.established);
+        let Ok(file_size) = comparison.source.size().await else {
+            return Ok(FileMatch::Unreadable);
+        };
+        let file_size = file_size as usize;
+
+        if let Some(settled) = comparison.established.decides(
+            comparison.previous,
+            comparison.previous_size.map(|size| size as u64),
+            file_size as u64,
+        ) {
+            return Ok(settled);
+        }
+
+        if let ContentSource::Virtual(VirtualContent::Immutable { address, .. }) = comparison.source
+        {
+            return Ok(if address.hash == comparison.previous.hash {
+                FileMatch::Match
+            } else {
+                FileMatch::Differs
+            });
+        }
+
+        if file_size <= crate::concurrency::FRAGMENT_SIZE_MINIMUM
+            || (file_size <= crate::compress::FRAGMENT_SIZE_THRESHOLD
+                && stored_as_one_fragment(
+                    &comparison.store,
+                    comparison.partition,
+                    comparison.previous,
+                )
+                .await)
+        {
+            return Ok(content
+                .whole_content_matches(file_size, comparison.previous.hash)
+                .await);
+        }
+
+        let options = ReadOptions {
+            trust_remote: comparison.trust_remote,
+            ..ReadOptions::default()
+        }
+        .no_decompress();
+        let Some((fragment, payload)) = crate::read::load_held_fragment(
+            &comparison.store,
+            &comparison.partition,
+            &comparison.previous,
+            &options,
+            comparison.remote_session.as_ref(),
+        )
+        .await
+        .ok() else {
+            if file_size <= crate::compress::FRAGMENT_SIZE_THRESHOLD
+                && content
+                    .whole_content_matches(file_size, comparison.previous.hash)
+                    .await
+                    == FileMatch::Match
+            {
+                return Ok(FileMatch::Match);
+            }
+            return hashed_under_current_chunking(
+                &comparison.store,
+                comparison.partition,
+                comparison.previous,
+                file_size,
+                &content,
+            )
+            .await;
+        };
+
+        if fragment.size_content != file_size as u64 {
+            return Ok(FileMatch::Differs);
+        }
+
+        if fragment.flags & FragmentFlags::PayloadFragmented == 0 {
+            return Ok(content
+                .whole_content_matches(file_size, comparison.previous.hash)
+                .await);
+        }
+
+        let fragment_list = payload.to_aligned::<FragmentReference>();
+        let previous_fragmentation = fragment_list.as_type_slice::<FragmentReference>();
+        if !previous_fragmentation.is_empty() {
+            let Ok((file, _)) = comparison.source.open().await else {
+                return Ok(FileMatch::Unreadable);
+            };
+            match compare_previous_chunks(
+                SublistSource {
+                    store: &comparison.store,
+                    partition: comparison.partition,
+                    context: comparison.previous.context,
+                    remote_session: &comparison.remote_session,
+                    trust_remote: comparison.trust_remote,
+                },
+                comparison.source,
+                &file,
+                file_size as u64,
+                previous_fragmentation,
+            )
+            .await?
+            {
+                settled @ (FileMatch::Match | FileMatch::Differs | FileMatch::Unreadable) => {
+                    return Ok(settled);
+                }
+                FileMatch::Indeterminate => {}
+            }
+        }
+
+        hashed_under_current_chunking(
+            &comparison.store,
+            comparison.partition,
+            comparison.previous,
+            file_size,
+            &content,
+        )
+        .await
+    }
 }
 
 /// Whether a file on disk holds the content a stored object addresses.
@@ -2405,8 +2800,10 @@ pub enum FileMatch {
 /// which reads nothing but the file. Virtual immutable content is settled by the hash of the
 /// address it names, reading nothing. Metadata fetched from the remote is checked on receipt
 /// unless the reader trusts the remote (`trust_remote`).
-#[allow(clippy::too_many_arguments)]
-pub async fn file_matches(
+///
+/// Not an `async fn`, which would hold a second copy of its arguments.
+#[allow(clippy::too_many_arguments, clippy::manual_async_fn)]
+pub fn file_matches(
     store: Arc<dyn ImmutableStore>,
     partition: Partition,
     previous: Address,
@@ -2415,107 +2812,31 @@ pub async fn file_matches(
     trust_remote: bool,
     source: &ContentSource<'_>,
     established: &ContentHashes,
-) -> Result<FileMatch, StorageError> {
-    let _count_permit = file_count_limit_acquire()
-        .await
-        .forward::<StorageError>("permit failed")?;
-
-    let content = ContentHashMemo::new(source, established);
-    let Ok(file_size) = source.size().await else {
-        return Ok(FileMatch::Unreadable);
-    };
-    let file_size = file_size as usize;
-
-    if let Some(settled) = established.decides(
-        previous,
-        previous_size.map(|size| size as u64),
-        file_size as u64,
-    ) {
-        return Ok(settled);
-    }
-
-    if let ContentSource::Virtual(VirtualContent::Immutable { address, .. }) = source {
-        return Ok(if address.hash == previous.hash {
-            FileMatch::Match
-        } else {
-            FileMatch::Differs
-        });
-    }
-
-    if file_size <= crate::concurrency::FRAGMENT_SIZE_MINIMUM
-        || (file_size <= crate::compress::FRAGMENT_SIZE_THRESHOLD
-            && stored_as_one_fragment(&store, partition, previous).await)
-    {
-        return Ok(content
-            .whole_content_matches(file_size, previous.hash)
-            .await);
-    }
-
-    let options = ReadOptions {
-        trust_remote,
-        ..ReadOptions::default()
-    }
-    .no_decompress();
-    let Some((fragment, payload)) = load_fragment(
-        store.clone(),
+) -> impl Future<Output = Result<FileMatch, StorageError>> {
+    let comparison = FileComparison {
+        store,
         partition,
         previous,
-        options,
-        remote_session.clone(),
-    )
-    .await
-    .ok() else {
-        if file_size <= crate::compress::FRAGMENT_SIZE_THRESHOLD
-            && content
-                .whole_content_matches(file_size, previous.hash)
-                .await
-                == FileMatch::Match
-        {
-            return Ok(FileMatch::Match);
-        }
-        return hashed_under_current_chunking(store, partition, previous, file_size, &content)
-            .await;
+        previous_size,
+        remote_session,
+        trust_remote,
+        source,
+        established,
     };
+    async move { bodies::file_matches(&comparison).await }
+}
 
-    if fragment.size_content != file_size as u64 {
-        return Ok(FileMatch::Differs);
-    }
-
-    if fragment.flags & FragmentFlags::PayloadFragmented == 0 {
-        return Ok(content
-            .whole_content_matches(file_size, previous.hash)
-            .await);
-    }
-
-    let fragment_list = payload.to_aligned::<FragmentReference>();
-    let previous_fragmentation = fragment_list.as_type_slice::<FragmentReference>();
-    if !previous_fragmentation.is_empty() {
-        let Ok((file, _)) = source.open().await else {
-            return Ok(FileMatch::Unreadable);
-        };
-        match compare_previous_chunks(
-            SublistSource {
-                store: &store,
-                partition,
-                context: previous.context,
-                remote_session: &remote_session,
-                trust_remote,
-            },
-            source,
-            &file,
-            file_size as u64,
-            previous_fragmentation,
-        )
-        .await?
-        {
-            settled @ (FileMatch::Match | FileMatch::Differs | FileMatch::Unreadable) => {
-                return Ok(settled);
-            }
-            FileMatch::Indeterminate => {}
-        }
-    }
-
-    hashed_under_current_chunking(store, partition, previous, file_size, &content).await
+/// The arguments of a [`file_matches`], which its future holds and lends to its body as one
+/// reference.
+struct FileComparison<'s, 'c, 'e> {
+    store: Arc<dyn ImmutableStore>,
+    partition: Partition,
+    previous: Address,
+    previous_size: Option<usize>,
+    remote_session: Option<Arc<StorageSession>>,
+    trust_remote: bool,
+    source: &'s ContentSource<'c>,
+    established: &'e ContentHashes,
 }
 
 /// Whether the store describes `previous` as one fragment, whose payload is the content
@@ -2653,7 +2974,7 @@ impl<'a> ContentHashMemo<'a> {
     /// Chunks are read on demand and none is stored, so the cost is the content read once.
     async fn chunked_content_hash(
         &self,
-        store: Arc<dyn ImmutableStore>,
+        store: &Arc<dyn ImmutableStore>,
         partition: Partition,
         context: Context,
         file_size: usize,
@@ -2665,15 +2986,18 @@ impl<'a> ContentHashMemo<'a> {
         let Ok((file, _)) = self.source.open().await else {
             return Ok(None);
         };
-        let address = crate::fragment_engine::write_fragmented_from_file(
-            store,
+        let destination = WriteDestination {
+            store: Arc::clone(store),
             partition,
-            context,
+            session: None,
+            writes: WriteContext::none(),
+        };
+        let address = crate::fragment_engine::write_fragmented_from_file(
+            &destination,
+            &context,
             file,
             file_size,
-            WriteOptions::default().no_remote_write().hash_only(),
-            None,
-            WriteContext::none(),
+            &WriteOptions::default().no_remote_write().hash_only(),
             None,
         )
         .await?;
@@ -2694,7 +3018,7 @@ impl<'a> ContentHashMemo<'a> {
 ///
 /// Called only above the minimum cut, where the content may be a list.
 async fn hashed_under_current_chunking(
-    store: Arc<dyn ImmutableStore>,
+    store: &Arc<dyn ImmutableStore>,
     partition: Partition,
     previous: Address,
     file_size: usize,
@@ -2931,15 +3255,15 @@ async fn compare_previous_chunks(
                 ..ReadOptions::default()
             }
             .no_decompress();
-            let Ok((sub_fragment, sub_payload)) = load_fragment(
-                Arc::clone(sublists.store),
-                sublists.partition,
-                Address {
+            let Ok((sub_fragment, sub_payload)) = crate::read::load_held_fragment(
+                sublists.store,
+                &sublists.partition,
+                &Address {
                     context: sublists.context,
                     hash: current.hash,
                 },
-                sub_options,
-                sublists.remote_session.clone(),
+                &sub_options,
+                sublists.remote_session.as_ref(),
             )
             .await
             else {

@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
-//! Payloads and entries for tests of the local immutable store's eviction and compaction, and a
-//! session for the stand-in remote.
+//! Payloads and entries for tests of the local immutable store's eviction and compaction, a
+//! session for the stand-in remote, and an assertion on the size of a future.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -256,4 +256,13 @@ pub(crate) fn stand_in_session() -> Option<Arc<lore_transport::StorageSession>> 
             ))
         },
     )))
+}
+
+/// Fails where a function's future, of `future` bytes, holds more than its body's future, of `body`
+/// bytes, and one and a half times the `arguments` bytes it lends: a second copy of them.
+pub(crate) fn assert_holds_arguments_once(future: usize, body: usize, arguments: usize) {
+    assert!(
+        future < body + arguments + arguments / 2,
+        "the future holds {future} bytes, its body {body} and its arguments {arguments}"
+    );
 }

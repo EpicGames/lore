@@ -38,6 +38,8 @@ use lore_storage::local::immutable_store::ImmutableStoreSettings;
 use lore_storage::local::immutable_store::LocalImmutableStore;
 use lore_storage::write::*;
 
+use crate::store_fixture::assert_holds_arguments_once;
+
 /// A reader looking for a store while its guard drops finds the entry or sees the count
 /// moved, never neither: neither would let it skip the probe that finds the store.
 #[tokio::test]
@@ -69,17 +71,14 @@ async fn a_dropping_guard_is_never_both_gone_and_uncounted() {
 }
 
 #[test]
-fn remote_put_retry_accepts_arc_storage_session_and_is_send() {
-    // Compile-only: asserts remote_put_retry's signature takes
-    // Arc<StorageSession> and returns a Send + 'static future, which is
-    // required to call it from inside tokio::spawn in a leader task.
-    fn ensure_spawn_ok<F, Fut>(_f: F)
-    where
-        F: FnOnce(Arc<StorageSession>, Address, Fragment, Option<Bytes>) -> Fut,
-        Fut: std::future::Future<Output = Result<(), StorageError>> + Send + 'static,
-    {
+fn remote_put_retry_is_send() {
+    // Compile-only: a leader task that a tracker spawns awaits the upload, so the upload's future
+    // must be `Send` with the session it borrows.
+    fn ensure_send<F: std::future::Future<Output = Result<(), StorageError>> + Send>(_future: F) {}
+    fn upload(session: &StorageSession, address: Address, fragment: Fragment) {
+        ensure_send(remote_put_retry(session, address, fragment, None));
     }
-    ensure_spawn_ok(remote_put_retry);
+    let _ = upload;
 }
 
 /// `keep_local` keeps the payload in the writing store without recording anything in the fragment,
@@ -1753,15 +1752,18 @@ async fn store_current_chunking(
         .open()
         .await
         .expect("open");
-    lore_storage::fragment_engine::write_fragmented_from_file(
-        Arc::clone(store),
+    let destination = WriteDestination {
+        store: Arc::clone(store),
         partition,
-        Context::default(),
+        session: None,
+        writes: WriteContext::none(),
+    };
+    lore_storage::fragment_engine::write_fragmented_from_file(
+        &destination,
+        &Context::default(),
         file,
         file_size as usize,
-        WriteOptions::default().no_remote_write(),
-        None,
-        WriteContext::none(),
+        &WriteOptions::default().no_remote_write(),
         None,
     )
     .await
@@ -2595,6 +2597,84 @@ async fn a_file_write_does_not_hold_the_fragmented_write() {
         size_of_val(&file),
         size_of_val(&content)
     );
+}
+
+/// A file write holds its arguments once: its future gathers them before its body, which borrows
+/// them.
+#[tokio::test]
+async fn a_file_write_holds_its_arguments_once() {
+    let (_dir, store) = make_test_store().await;
+    let (partition, address) = make_address(1);
+    let path = PathBuf::from("content");
+    let source = ContentSource::file(&path);
+    let flags = WriteOptions::default();
+    let write = SourceWrite {
+        destination: WriteDestination {
+            store: store.clone(),
+            partition,
+            session: None,
+            writes: WriteContext::none(),
+        },
+        source: &source,
+        context: address.context,
+        flags,
+    };
+
+    let file = write_from_file(
+        store,
+        partition,
+        &source,
+        address.context,
+        flags,
+        None,
+        WriteContext::none(),
+    );
+    let body = lore_storage::write::test_util::write_from_file(&write);
+    let arguments = size_of::<SourceWrite<'_, '_>>();
+
+    assert_holds_arguments_once(size_of_val(&file), size_of_val(&body), arguments);
+}
+
+/// A fragment store holds its arguments once: its future gathers them, the payload among them,
+/// before its body, which borrows them.
+#[tokio::test]
+async fn a_fragment_store_holds_its_arguments_once() {
+    let (_dir, store) = make_test_store().await;
+    let (partition, address) = make_address(1);
+    let fragment = Fragment {
+        flags: 0,
+        size_payload: 1,
+        size_content: 1,
+    };
+    let mut fragment_store = FragmentStore {
+        destination: WriteDestination {
+            store: store.clone(),
+            partition,
+            session: None,
+            writes: WriteContext::none(),
+        },
+        address,
+        fragment,
+        buffer: Payload::Shared(Bytes::from_static(b"x")),
+        options: FragmentOptions::new(false, false),
+        permit: None,
+    };
+
+    let write = store_fragment(
+        store,
+        partition,
+        address,
+        fragment,
+        Bytes::from_static(b"x"),
+        false,
+        None,
+        WriteContext::none(),
+        None,
+    );
+    let body = lore_storage::write::test_util::store_fragment(&mut fragment_store);
+    let arguments = size_of::<FragmentStore>();
+
+    assert_holds_arguments_once(size_of_val(&write), size_of_val(&body), arguments);
 }
 
 /// High-entropy content, which compression cannot shrink, so a write stores it as it came.

@@ -720,23 +720,11 @@ impl StoreLock {
     /// # Errors
     ///
     /// As [`Self::acquire`], contention aside.
-    pub async fn try_acquire(
+    pub fn try_acquire(
         self: &Arc<Self>,
         intent: Intent,
-    ) -> std::io::Result<Option<StoreGuard>> {
-        if let Some(guard) = self.try_join(intent) {
-            return Ok(Some(guard));
-        }
-        let Ok(gate) = Arc::clone(&self.shared.gate).try_lock_owned() else {
-            return Ok(None);
-        };
-        // Boxed, for the reason `acquire` gives.
-        Ok(
-            match Box::pin(self.acquire_at_gate(gate, intent, Contention::Skip)).await? {
-                Taken::Acquired(guard) => Some(guard),
-                Taken::Skipped | Taken::Cancelled => None,
-            },
-        )
+    ) -> impl Future<Output = std::io::Result<Option<StoreGuard>>> + '_ {
+        bodies::try_acquire(self, intent)
     }
 
     /// Takes the lock for a holder that must exclude this process's own work on the store too,
@@ -747,26 +735,11 @@ impl StoreLock {
     /// # Errors
     ///
     /// As [`Self::acquire`], contention aside.
-    pub async fn try_acquire_unjoined(
+    pub fn try_acquire_unjoined(
         self: &Arc<Self>,
         intent: Intent,
-    ) -> std::io::Result<Attempt> {
-        if self.is_held() {
-            return Ok(Attempt::HeldByThisProcess);
-        }
-        let Ok(gate) = Arc::clone(&self.shared.gate).try_lock_owned() else {
-            return Ok(Attempt::HeldElsewhere);
-        };
-        if self.is_held() {
-            return Ok(Attempt::HeldByThisProcess);
-        }
-        // Boxed, for the reason `acquire` gives.
-        Ok(
-            match Box::pin(self.acquire_at_gate(gate, intent, Contention::Skip)).await? {
-                Taken::Acquired(guard) => Attempt::Acquired(guard),
-                Taken::Skipped | Taken::Cancelled => Attempt::HeldElsewhere,
-            },
-        )
+    ) -> impl Future<Output = std::io::Result<Attempt>> + '_ {
+        bodies::try_acquire_unjoined(self, intent)
     }
 
     /// The part of an acquisition that holds the gate: joining a flock another task took
@@ -1889,5 +1862,56 @@ where
             .0
             .poll(cx)
             .map(|opened| opened.map(|(store, _opening)| store))
+    }
+}
+
+/// The bodies of [`StoreLock::try_acquire`] and [`StoreLock::try_acquire_unjoined`], each compiled
+/// only in this crate where debug assertions are on.
+mod bodies {
+    use super::*;
+
+    /// The body of [`StoreLock::try_acquire`].
+    #[cfg_attr(debug_assertions, inline(never))]
+    pub async fn try_acquire(
+        this: &Arc<StoreLock>,
+        intent: Intent,
+    ) -> std::io::Result<Option<StoreGuard>> {
+        if let Some(guard) = this.try_join(intent) {
+            return Ok(Some(guard));
+        }
+        let Ok(gate) = Arc::clone(&this.shared.gate).try_lock_owned() else {
+            return Ok(None);
+        };
+        // Boxed, for the reason `acquire` gives.
+        Ok(
+            match Box::pin(this.acquire_at_gate(gate, intent, Contention::Skip)).await? {
+                Taken::Acquired(guard) => Some(guard),
+                Taken::Skipped | Taken::Cancelled => None,
+            },
+        )
+    }
+
+    /// The body of [`StoreLock::try_acquire_unjoined`].
+    #[cfg_attr(debug_assertions, inline(never))]
+    pub async fn try_acquire_unjoined(
+        this: &Arc<StoreLock>,
+        intent: Intent,
+    ) -> std::io::Result<Attempt> {
+        if this.is_held() {
+            return Ok(Attempt::HeldByThisProcess);
+        }
+        let Ok(gate) = Arc::clone(&this.shared.gate).try_lock_owned() else {
+            return Ok(Attempt::HeldElsewhere);
+        };
+        if this.is_held() {
+            return Ok(Attempt::HeldByThisProcess);
+        }
+        // Boxed, for the reason `acquire` gives.
+        Ok(
+            match Box::pin(this.acquire_at_gate(gate, intent, Contention::Skip)).await? {
+                Taken::Acquired(guard) => Attempt::Acquired(guard),
+                Taken::Skipped | Taken::Cancelled => Attempt::HeldElsewhere,
+            },
+        )
     }
 }

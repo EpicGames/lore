@@ -53,35 +53,7 @@ pub fn read_raw(
     partition: Partition,
     address: Address,
 ) -> impl Future<Output = Result<Loaded, StorageError>> {
-    async move {
-        let mut retry = crate::store_retry();
-        loop {
-            debug_assert!(
-                !address.hash.is_zero(),
-                "Cannot request zero hash from store"
-            );
-            match store
-                .clone()
-                .get(partition, address)
-                .await
-                .and_then(|mut data| {
-                    let content = data.content.take();
-                    data.into_payload().map(|raw| Loaded { content, raw })
-                }) {
-                Ok(loaded) => return Ok(loaded),
-                Err(StoreError::SlowDown(_)) => {}
-                Err(err) if is_absent(&err) => {
-                    return Err(StorageError::from(crate::errors::AddressNotFound::from(
-                        address,
-                    )));
-                }
-                Err(err) => return Err(err).forward::<StorageError>("store get failed"),
-            }
-            if !retry.wait().await {
-                return Err(StorageError::from(SlowDown));
-            }
-        }
-    }
+    async move { bodies::read_raw(&store, &partition, &address).await }
 }
 
 /// The content `payload` holds and the fragment describing it, its sizes checked
@@ -288,9 +260,9 @@ impl LocalFailure {
 /// Not an `async fn`, which would hold a second copy of its arguments.
 #[allow(clippy::manual_async_fn)]
 fn probe_local(
-    store: Arc<dyn ImmutableStore>,
+    store: &Arc<dyn ImmutableStore>,
     partition: Partition,
-    address: Address,
+    address: &Address,
     options: ReadOptions,
 ) -> impl Future<Output = Result<(Fragment, Bytes), LocalFailure>> {
     async move {
@@ -298,7 +270,7 @@ fn probe_local(
             return Err(LocalFailure::Missing);
         }
 
-        match read_raw(store, partition, address).await {
+        match bodies::read_raw(store, &partition, address).await {
             Ok(loaded) => {
                 let flags = loaded.raw.0.flags;
                 let durable_oodle = (flags & FragmentFlags::PayloadCompressedOodle2) != 0
@@ -514,22 +486,7 @@ pub fn fetch_metadata<'a>(
     options: ReadOptions,
     session: &'a StorageSession,
 ) -> impl Future<Output = Result<Fragment, StorageError>> + 'a {
-    let keep = Keep::of(options, false);
-    async move {
-        #[cfg(feature = "test-util")]
-        let served = crate::test_util::remote_metadata(*address);
-        #[cfg(not(feature = "test-util"))]
-        let served = None;
-        let fragment = match served {
-            Some(fragment) => fragment,
-            None => session
-                .get_metadata(address)
-                .await
-                .map_err(|err| crate::error::protocol_error_to_storage(err, *address))?,
-        };
-        store_fetched(store, *partition, *address, fragment, None, keep).await;
-        Ok(fragment)
-    }
+    bodies::fetch_metadata(store, partition, address, Keep::of(options, false), session)
 }
 
 /// Fetches `address` from the remote, retrying as [`remote_get_retry`] does, marks it durable, as
@@ -559,30 +516,7 @@ pub fn heal_on_receipt(
     err: &StorageError,
     heal_attempted: bool,
 ) -> impl Future<Output = bool> {
-    async move {
-        if err.is_not_supported() {
-            return false;
-        }
-        if heal_attempted {
-            lore_base::lore_error!(
-                "Fragment {} still corrupt after heal: {}",
-                address.hash,
-                err
-            );
-            return false;
-        }
-        lore_base::lore_warn!("Fragment {}: {}. Attempting heal.", address.hash, err);
-        let healed = session
-            .verify(&address, true)
-            .await
-            .is_ok_and(|r| r.healed == lore_base::types::HealResult::Healed);
-        if healed {
-            lore_base::lore_debug!("Server healed fragment {}, retrying fetch", address.hash);
-        } else {
-            lore_base::lore_error!("Server did not heal fragment {}", address.hash);
-        }
-        healed
-    }
+    async move { bodies::heal_on_receipt(session, &address, err, heal_attempted).await }
 }
 
 /// Fetches `address` as [`fetch_payload`] does, with `options.priority`, and checks it on receipt
@@ -597,22 +531,7 @@ pub fn fetch_remote(
     address: Address,
     options: ReadOptions,
 ) -> impl Future<Output = Result<Loaded, StorageError>> {
-    async move {
-        lore_base::lore_trace!("Fetch immutable fragment {} from remote", address);
-        let mut heal_attempted = false;
-        loop {
-            let raw = fetch_payload(session, address, options.priority).await?;
-            match check_receipt(&raw, address, options) {
-                Ok(content) => return Ok(Loaded { content, raw }),
-                Err(err) => {
-                    if !heal_on_receipt(session, address, &err, heal_attempted).await {
-                        return Err(err);
-                    }
-                    heal_attempted = true;
-                }
-            }
-        }
-    }
+    async move { bodies::fetch_remote(session, &address, &options).await }
 }
 
 /// Whether a [`load_fragment`] with `session` and `options` has a remote in reach: it has a
@@ -669,53 +588,19 @@ pub fn load_fragment(
     remote_session: Option<Arc<StorageSession>>,
 ) -> impl Future<Output = Result<(Fragment, Bytes), StorageError>> {
     async move {
-        if address.hash.is_zero() {
-            return Ok((Fragment::default(), Bytes::default()));
-        }
-
-        let landed = landed_before_probe(address, options);
-        let mut probed = probe_local(store.clone(), partition, address, options).await;
-        if matches!(
-            probed,
-            Err(LocalFailure::Missing | LocalFailure::Failed(_) | LocalFailure::Corrupt(_))
-        ) && stored_since(store.as_ref(), partition, address, landed).await
-        {
-            probed = probe_local(store.clone(), partition, address, options).await;
-        }
-        let remote = if remote_in_reach(remote_session.as_ref(), options) {
-            remote_session
-        } else {
-            None
-        };
-        // The failure is consumed here rather than kept, so the future does not carry it across the
-        // fetch.
-        let (session, local_replace) = match (remote, probed) {
-            (_, Ok((fragment, payload))) => return Ok((fragment, payload)),
-            (_, Err(LocalFailure::Fatal(err))) => return Err(err),
-            (None, Err(failure)) => {
-                return Err(failure.error_without_remote(address, options.strict_local));
-            }
-            (Some(session), Err(LocalFailure::Corrupt(_) | LocalFailure::DurableMigrated(_))) => {
-                (session, true)
-            }
-            (Some(session), Err(LocalFailure::Missing | LocalFailure::Failed(_))) => {
-                (session, false)
-            }
-        };
-
-        Box::pin(fetch_single_flight(
-            store.clone(),
-            partition,
-            address,
-            options,
-            Keep::of(options, local_replace),
-            || fetch_remote(session.as_ref(), address, options),
-            || {},
-        ))
+        bodies::load_fragment(
+            &store,
+            &partition,
+            &address,
+            &options,
+            remote_session.as_ref(),
+        )
         .await
-        .and_then(|flown| flown.take(options.decompress))
     }
 }
+
+/// [`load_fragment`] for a caller that holds its arguments and lends them.
+pub(crate) use bodies::load_fragment as load_held_fragment;
 
 /// A payload as loaded, from a store ([`read_raw`]) or a remote ([`fetch_remote`]), with the
 /// content it expands to where the load expanded it.
@@ -876,7 +761,7 @@ where
                         Some(Err(err)) if own => return Err(err),
                         Some(Err(_)) => {
                             if let Ok(found) =
-                                probe_local(store.clone(), partition, address, options).await
+                                probe_local(&store, partition, &address, options).await
                             {
                                 return Ok(Flown::Local(found));
                             }
@@ -942,8 +827,8 @@ fn check_max_content_size(
 /// The root fragment `address` names and its payload, loaded expanded ([`load_fragment`]), refusing
 /// content larger than `options.max_content_size` allows.
 ///
-/// Returns the load's future mapped through the check, without a future of its own.
-#[inline]
+/// Not an `async fn`, which would hold a second copy of its arguments.
+#[allow(clippy::manual_async_fn)]
 pub fn load_root(
     store: Arc<dyn ImmutableStore>,
     partition: Partition,
@@ -951,21 +836,33 @@ pub fn load_root(
     options: ReadOptions,
     remote_session: Option<Arc<StorageSession>>,
 ) -> impl Future<Output = Result<(Fragment, Bytes), StorageError>> {
-    let max_content_size = options.max_content_size;
-    futures::FutureExt::map(
-        load_fragment(
-            store,
-            partition,
-            address,
-            options.with_decompress(),
-            remote_session,
-        ),
-        move |loaded| {
-            loaded.and_then(|(fragment, buffer)| {
-                check_max_content_size(&fragment, max_content_size).map(|()| (fragment, buffer))
-            })
-        },
-    )
+    async move {
+        load_held_root(
+            &store,
+            &partition,
+            &address,
+            options,
+            remote_session.as_ref(),
+        )
+        .await
+    }
+}
+
+/// [`load_root`] for a caller that holds its arguments and lends them, as the reads' bodies do.
+fn load_held_root<'a>(
+    store: &'a Arc<dyn ImmutableStore>,
+    partition: &'a Partition,
+    address: &'a Address,
+    options: ReadOptions,
+    remote_session: Option<&'a Arc<StorageSession>>,
+) -> impl Future<Output = Result<(Fragment, Bytes), StorageError>> + 'a {
+    let options = options.with_decompress();
+    async move {
+        let (fragment, buffer) =
+            bodies::load_fragment(store, partition, address, &options, remote_session).await?;
+        check_max_content_size(&fragment, options.max_content_size)?;
+        Ok((fragment, buffer))
+    }
 }
 
 /// Read content (defragmenting if needed) into a `Bytes` buffer, returning the fragment
@@ -984,28 +881,27 @@ pub fn read(
     options: ReadOptions,
     remote_session: Option<Arc<StorageSession>>,
 ) -> impl Future<Output = Result<(Fragment, Bytes), StorageError>> {
-    async move {
-        let (fragment, buffer) = load_root(
-            store.clone(),
-            partition,
-            address,
-            options,
-            remote_session.clone(),
-        )
-        .await?;
-        let content = read_root_content(
-            store,
-            partition,
-            address,
-            fragment,
-            buffer,
-            range,
-            options.with_decompress(),
-            remote_session,
-        )
-        .await?;
-        Ok((fragment, content))
-    }
+    let read = RangeRead {
+        store,
+        partition,
+        address,
+        range,
+        options,
+        remote_session,
+    };
+    async move { bodies::read(&read).await }
+}
+
+/// The arguments of a [`read`], which its future holds and lends to its body as one
+/// reference.
+#[lore_macro::test_pub]
+struct RangeRead {
+    store: Arc<dyn ImmutableStore>,
+    partition: Partition,
+    address: Address,
+    range: Option<Range<usize>>,
+    options: ReadOptions,
+    remote_session: Option<Arc<StorageSession>>,
 }
 
 /// Read the `range` of the content stored under `address` into `slice`, which the content the range
@@ -1038,82 +934,29 @@ pub fn read_into(
     options: ReadOptions,
     remote_session: Option<Arc<StorageSession>>,
 ) -> impl Future<Output = Result<(), StorageError>> {
-    async move {
-        if address.hash.is_zero() {
-            return Ok(());
-        }
-        let landed = landed_before_probe(address, options);
-        let (reprobe, expanded) = {
-            let stored = if options.local {
-                match read_raw(store.clone(), partition, address).await {
-                    Ok(loaded) => Some(loaded),
-                    Err(err)
-                        if err.is_not_supported()
-                            || (!err.is_address_not_found()
-                                && strict_error_asked(remote_session.as_ref(), options)) =>
-                    {
-                        return Err(err);
-                    }
-                    Err(_) => None,
-                }
-            } else {
-                None
-            };
-            if let Some(loaded) = &stored
-                && check_payload_sizes(&loaded.raw.0, loaded.raw.1.len()).is_ok()
-            {
-                let (fragment, payload) = &loaded.raw;
-                check_max_content_size(fragment, options.max_content_size)?;
-                if !fills_slice(
-                    slice,
-                    resolve_content_range(range.clone(), fragment.size_content).len(),
-                )? {
-                    return Ok(());
-                }
-                if loaded.content.is_none()
-                    && decompress_whole_into(*fragment, payload, range.clone(), slice)
-                {
-                    return Ok(());
-                }
-            }
-            (
-                stored.is_some(),
-                stored.and_then(|loaded| loaded.take(true).ok()),
-            )
-        };
-        let (fragment, buffer) = if let Some(content) = expanded {
-            content
-        } else {
-            let local = reprobe || stored_since(store.as_ref(), partition, address, landed).await;
-            load_root(
-                store.clone(),
-                partition,
-                address,
-                if local { options } else { options.no_local() },
-                remote_session.clone(),
-            )
-            .await?
-        };
-        if !fills_slice(
-            slice,
-            resolve_content_range(range.clone(), fragment.size_content).len(),
-        )? {
-            return Ok(());
-        }
-        let content = read_root_content(
-            store,
-            partition,
-            address,
-            fragment,
-            buffer,
-            range,
-            options.with_decompress(),
-            remote_session,
-        )
-        .await?;
-        destination(slice, content.len())?.copy_from_slice(&content);
-        Ok(())
-    }
+    let mut read = SliceRead {
+        store,
+        partition,
+        address,
+        range,
+        slice,
+        options,
+        remote_session,
+    };
+    async move { bodies::read_into(&mut read).await }
+}
+
+/// The arguments of a [`read_into`], which its future holds and lends to its body as one
+/// reference.
+#[lore_macro::test_pub]
+struct SliceRead<'a> {
+    store: Arc<dyn ImmutableStore>,
+    partition: Partition,
+    address: Address,
+    range: Option<Range<usize>>,
+    slice: &'a mut [u8],
+    options: ReadOptions,
+    remote_session: Option<Arc<StorageSession>>,
 }
 
 /// Decompresses a compressed payload other than a fragment list into `slice` where `range` covers
@@ -1202,19 +1045,19 @@ enum BufferPayload {
 /// Not an `async fn`, which would hold a second copy of its arguments.
 #[allow(clippy::manual_async_fn)]
 fn content_payload_for_buffer(
-    store: Arc<dyn ImmutableStore>,
+    store: &Arc<dyn ImmutableStore>,
     partition: Partition,
-    address: Address,
+    address: &Address,
     dst: &mut crate::CallerBuffer,
     options: ReadOptions,
     root: RootSource,
-    remote_session: Option<Arc<StorageSession>>,
+    remote_session: Option<&Arc<StorageSession>>,
 ) -> impl Future<Output = Result<Option<(Fragment, BufferPayload)>, StorageError>> {
     async move {
-        let landed = landed_before_probe(address, options);
+        let landed = landed_before_probe(*address, options);
         let mut reprobe = false;
         if options.local {
-            match store.clone().get_into(partition, address, dst).await {
+            match store.clone().get_into(partition, *address, dst).await {
                 Ok((fragment, PayloadRead::IntoBuffer)) => {
                     return Ok(Some((fragment, BufferPayload::Placed)));
                 }
@@ -1232,8 +1075,7 @@ fn content_payload_for_buffer(
                         address.hash
                     );
                     reprobe = err.is_slow_down()
-                        || (!is_absent(&err)
-                            && strict_error_asked(remote_session.as_ref(), options));
+                        || (!is_absent(&err) && strict_error_asked(remote_session, options));
                 }
             }
         }
@@ -1242,12 +1084,12 @@ fn content_payload_for_buffer(
             return Ok(None);
         }
 
-        let local = reprobe || stored_since(store.as_ref(), partition, address, landed).await;
-        let (fragment, content) = Box::pin(load_fragment(
+        let local = reprobe || stored_since(store.as_ref(), partition, *address, landed).await;
+        let (fragment, content) = Box::pin(bodies::load_fragment(
             store,
-            partition,
+            &partition,
             address,
-            if local { options } else { options.no_local() },
+            &if local { options } else { options.no_local() },
             remote_session,
         ))
         .await?;
@@ -1272,24 +1114,24 @@ fn content_payload_for_buffer(
 /// Not an `async fn`, which would hold a second copy of its arguments.
 #[allow(clippy::too_many_arguments, clippy::manual_async_fn)]
 pub(crate) fn read_content_into_buffer(
-    store: Arc<dyn ImmutableStore>,
+    store: &Arc<dyn ImmutableStore>,
     partition: Partition,
-    address: Address,
+    address: &Address,
     dst: &mut crate::CallerBuffer,
     options: ReadOptions,
     root: RootSource,
     depth: usize,
-    remote_session: Option<Arc<StorageSession>>,
+    remote_session: Option<&Arc<StorageSession>>,
 ) -> impl Future<Output = Result<Option<(Fragment, usize)>, StorageError>> {
     async move {
         let Some((fragment, payload)) = content_payload_for_buffer(
-            store.clone(),
+            store,
             partition,
             address,
             dst,
             options.with_decompress(),
             root,
-            remote_session.clone(),
+            remote_session,
         )
         .await?
         else {
@@ -1385,16 +1227,16 @@ pub(crate) fn read_content_into_buffer(
 /// Not an `async fn`, which would hold a second copy of its arguments.
 #[allow(clippy::too_many_arguments, clippy::manual_async_fn)]
 fn deliver_root_into_buffer(
-    store: Arc<dyn ImmutableStore>,
+    store: &Arc<dyn ImmutableStore>,
     partition: Partition,
-    address: Address,
+    address: &Address,
     range: Option<Range<usize>>,
     fragment: Fragment,
     buffer: Bytes,
     dst: &mut crate::CallerBuffer,
     options: ReadOptions,
     depth: usize,
-    remote_session: Option<Arc<StorageSession>>,
+    remote_session: Option<&Arc<StorageSession>>,
 ) -> impl Future<Output = Result<usize, StorageError>> {
     async move {
         let content = resolve_content_range(range, fragment.size_content);
@@ -1409,9 +1251,9 @@ fn deliver_root_into_buffer(
         crate::validate_buffer_capacity(content.len(), dst.len())
             .forward::<StorageError>("writing content into the caller's memory")?;
         read_defragment(
-            store,
+            store.clone(),
             partition,
-            address,
+            *address,
             content.clone(),
             fragment,
             buffer,
@@ -1420,7 +1262,7 @@ fn deliver_root_into_buffer(
             unsafe { dst.prefix(content.len()) },
             options,
             depth,
-            remote_session,
+            remote_session.cloned(),
         )
         .await?;
 
@@ -1434,24 +1276,18 @@ fn deliver_root_into_buffer(
 /// Not an `async fn`, which would hold a second copy of its arguments.
 #[allow(clippy::too_many_arguments, clippy::manual_async_fn)]
 fn read_range_into_buffer(
-    store: Arc<dyn ImmutableStore>,
+    store: &Arc<dyn ImmutableStore>,
     partition: Partition,
-    address: Address,
+    address: &Address,
     range: Option<Range<usize>>,
     dst: &mut crate::CallerBuffer,
     options: ReadOptions,
     depth: usize,
-    remote_session: Option<Arc<StorageSession>>,
+    remote_session: Option<&Arc<StorageSession>>,
 ) -> impl Future<Output = Result<(Fragment, usize), StorageError>> {
     async move {
-        let (fragment, buffer) = load_root(
-            store.clone(),
-            partition,
-            address,
-            options,
-            remote_session.clone(),
-        )
-        .await?;
+        let (fragment, buffer) =
+            load_held_root(store, &partition, address, options, remote_session).await?;
 
         let written = deliver_root_into_buffer(
             store,
@@ -1496,40 +1332,28 @@ pub fn read_into_buffer(
     options: ReadOptions,
     remote_session: Option<Arc<StorageSession>>,
 ) -> impl Future<Output = Result<(Fragment, usize), StorageError>> {
-    async move {
-        if address.hash.is_zero() {
-            return Ok((Fragment::default(), 0));
-        }
-        // A range is cut from assembled content, so only a whole read is served by the payload as
-        // the store holds it.
-        if range.is_none()
-            && let Some(read) = read_content_into_buffer(
-                store.clone(),
-                partition,
-                address,
-                dst,
-                options,
-                RootSource::LocalOrRemote,
-                0,
-                remote_session.clone(),
-            )
-            .await?
-        {
-            return Ok(read);
-        }
+    let mut read = BufferRead {
+        store,
+        partition,
+        address,
+        range,
+        dst,
+        options,
+        remote_session,
+    };
+    async move { bodies::read_into_buffer(&mut read).await }
+}
 
-        read_range_into_buffer(
-            store,
-            partition,
-            address,
-            range,
-            dst,
-            options,
-            0,
-            remote_session,
-        )
-        .await
-    }
+/// The arguments of a [`read_into_buffer`], which its future holds and lends to its body as one
+/// reference.
+struct BufferRead<'a> {
+    store: Arc<dyn ImmutableStore>,
+    partition: Partition,
+    address: Address,
+    range: Option<Range<usize>>,
+    dst: &'a mut crate::CallerBuffer,
+    options: ReadOptions,
+    remote_session: Option<Arc<StorageSession>>,
 }
 
 /// Read content into a streaming channel, returning the fragment describing the whole content
@@ -1604,51 +1428,33 @@ pub fn stream_root(
     sender: tokio::sync::mpsc::Sender<Result<Bytes, StorageError>>,
     remote_session: Option<Arc<StorageSession>>,
 ) -> impl Future<Output = Result<Range<u64>, StorageError>> {
-    async move {
-        let range = resolve_content_range(range, fragment.size_content);
-        let streamed = range.start as u64..range.end as u64;
-        if range.is_empty() {
-            return Ok(streamed);
-        }
+    let mut stream = RootStream {
+        store,
+        partition,
+        address,
+        fragment,
+        buffer,
+        range,
+        options,
+        sender: Some(sender),
+        remote_session,
+    };
+    async move { bodies::stream_root(&mut stream).await }
+}
 
-        if (fragment.flags & FragmentFlags::PayloadFragmented) == FragmentFlags::PayloadFragmented {
-            let store = store.clone();
-            let pipeline_range = streamed.clone();
-            let report = sender.clone();
-            let joined = store.try_join_claim();
-            lore_base::lore_spawn!(lore_io::carry_priority(async move {
-                let claim = claim_for_task(&store, joined).await.map(Arc::new);
-                let result = defragment_pipeline(
-                    store,
-                    partition,
-                    address,
-                    fragment,
-                    buffer,
-                    pipeline_range,
-                    DefragmentSink::Stream { sender },
-                    options.with_decompress(),
-                    remote_session,
-                    claim,
-                )
-                .await;
-
-                if let Err(err) = result {
-                    lore_base::lore_warn!("error while defragmenting during stream_root: {0}", err);
-                    let _ = report.send(Err(err)).await;
-                }
-            }));
-
-            Ok(streamed)
-        } else {
-            let content = cut_content(&buffer, range)?;
-            let permit = sender
-                .reserve()
-                .await
-                .map_err(|_closed| StorageError::internal("read stream closed"))?;
-            permit.send(Ok(content));
-            Ok(streamed)
-        }
-    }
+/// The arguments of a [`stream_root`], which its future holds and lends to its body as one
+/// reference. The body takes out the sender, the session and the buffer where it hands them to
+/// its task.
+struct RootStream {
+    store: Arc<dyn ImmutableStore>,
+    partition: Partition,
+    address: Address,
+    fragment: Fragment,
+    buffer: Bytes,
+    range: Option<Range<usize>>,
+    options: ReadOptions,
+    sender: Option<tokio::sync::mpsc::Sender<Result<Bytes, StorageError>>>,
+    remote_session: Option<Arc<StorageSession>>,
 }
 
 /// Removes a temporary file that was never renamed into place.
@@ -1703,46 +1509,41 @@ impl Drop for TemporaryFile {
 ///
 /// Not an `async fn`, which would hold a second copy of its arguments.
 #[allow(clippy::too_many_arguments, clippy::manual_async_fn)]
-pub fn read_into_file(
+pub fn read_into_file<'a>(
     store: Arc<dyn ImmutableStore>,
     partition: Partition,
     address: Address,
-    path: &Path,
-    temp_file_extension: &str,
+    path: &'a Path,
+    temp_file_extension: &'a str,
     range: Option<Range<usize>>,
     options: ReadOptions,
     remote_session: Option<Arc<StorageSession>>,
-) -> impl Future<Output = Result<(Fragment, Option<lore_io::Stat>), StorageError>> {
-    async move {
-        let _count_permit = file_count_limit_acquire()
-            .await
-            .forward::<StorageError>("permit failed")?;
+) -> impl Future<Output = Result<(Fragment, Option<lore_io::Stat>), StorageError>> + 'a {
+    let read = FileRead {
+        store,
+        partition,
+        address,
+        path,
+        temp_file_extension,
+        range,
+        options,
+        remote_session,
+    };
+    async move { bodies::read_into_file(&read).await }
+}
 
-        let (fragment, buffer) = load_root(
-            store.clone(),
-            partition,
-            address,
-            options,
-            remote_session.clone(),
-        )
-        .await?;
-
-        let metadata = write_root_to_file(
-            store,
-            partition,
-            address,
-            fragment,
-            buffer,
-            path,
-            temp_file_extension,
-            range,
-            options.with_decompress(),
-            remote_session,
-        )
-        .await?;
-
-        Ok((fragment, metadata))
-    }
+/// The arguments of a [`read_into_file`], which its future holds and lends to its body as one
+/// reference.
+#[lore_macro::test_pub]
+struct FileRead<'a> {
+    store: Arc<dyn ImmutableStore>,
+    partition: Partition,
+    address: Address,
+    path: &'a Path,
+    temp_file_extension: &'a str,
+    range: Option<Range<usize>>,
+    options: ReadOptions,
+    remote_session: Option<Arc<StorageSession>>,
 }
 
 /// Write the content a loaded root fragment stands for into `path`: the half of
@@ -1778,16 +1579,16 @@ pub fn read_into_file(
 /// Not an `async fn`, which would hold a second copy of its arguments.
 #[allow(clippy::too_many_arguments, clippy::manual_async_fn)]
 fn write_root_to_file(
-    store: Arc<dyn ImmutableStore>,
+    store: &Arc<dyn ImmutableStore>,
     partition: Partition,
-    address: Address,
+    address: &Address,
     fragment: Fragment,
     buffer: Bytes,
     path: &Path,
     temp_file_extension: &str,
     range: Option<Range<usize>>,
     options: ReadOptions,
-    remote_session: Option<Arc<StorageSession>>,
+    remote_session: Option<&Arc<StorageSession>>,
 ) -> impl Future<Output = Result<Option<lore_io::Stat>, StorageError>> {
     async move {
         if range
@@ -1888,13 +1689,13 @@ fn write_root_to_file(
                 ))
                 .await?;
             } else {
-                let claim = claim_for_task(&store, store.try_join_claim())
+                let claim = claim_for_task(store, store.try_join_claim())
                     .await
                     .map(Arc::new);
                 defragment_pipeline(
-                    store,
+                    store.clone(),
                     partition,
-                    address,
+                    *address,
                     fragment,
                     buffer,
                     range.start as u64..range.end as u64,
@@ -1908,7 +1709,7 @@ fn write_root_to_file(
                         resume_held: false,
                         ..options
                     },
-                    remote_session,
+                    remote_session.cloned(),
                     claim,
                 )
                 .await?;
@@ -1995,19 +1796,19 @@ fn write_root_to_file(
 /// Not an `async fn`, which would hold a second copy of its arguments.
 #[allow(clippy::too_many_arguments, clippy::manual_async_fn)]
 fn pipe_resumed<'a>(
-    store: Arc<dyn ImmutableStore>,
+    store: &'a Arc<dyn ImmutableStore>,
     partition: Partition,
-    address: Address,
+    address: &'a Address,
     fragment: Fragment,
     buffer: Bytes,
     range: Range<u64>,
     file: &'a lore_io::IoFile,
     options: ReadOptions,
-    remote_session: Option<Arc<StorageSession>>,
+    remote_session: Option<&'a Arc<StorageSession>>,
     temporary: &'a Path,
 ) -> impl Future<Output = Result<(), StorageError>> + 'a {
     async move {
-        let claim = claim_for_task(&store, store.try_join_claim())
+        let claim = claim_for_task(store, store.try_join_claim())
             .await
             .map(Arc::new);
         let size = (range.end - range.start) as usize;
@@ -2016,7 +1817,7 @@ fn pipe_resumed<'a>(
             let pipelined = defragment_pipeline(
                 store.clone(),
                 partition,
-                address,
+                *address,
                 fragment,
                 buffer.clone(),
                 range.clone(),
@@ -2030,7 +1831,7 @@ fn pipe_resumed<'a>(
                     resume_held: held,
                     ..options
                 },
-                remote_session.clone(),
+                remote_session.cloned(),
                 claim.clone(),
             )
             .await;
@@ -2100,53 +1901,25 @@ pub fn write_all_to_file(
     buffer: Bytes,
     options: ReadOptions,
 ) -> impl Future<Output = Result<lore_io::Stat, std::io::Error>> {
-    let path = path.as_ref().to_path_buf();
-    let (unbuffered, stamped, sync_data) = (
-        options.writes_unbuffered(),
-        options.stamps_written_time(),
-        options.sync_data,
-    );
-    async move {
-        let buffer_len = buffer.len();
+    let write = FileWrite {
+        path: path.as_ref().to_path_buf(),
+        buffer,
+        unbuffered: options.writes_unbuffered(),
+        stamped: options.stamps_written_time(),
+        sync_data: options.sync_data,
+    };
+    async move { bodies::write_all_to_file(&write).await }
+}
 
-        // Reissued while the open fails transiently: a reader of this path grants no write access
-        // for as long as it is open, so on Windows a write landing on a file being hashed or
-        // fragmented waits for that scan rather than failing the materialization.
-        let (stat, written_unbuffered) = crate::fs_util::retry_transient(|| {
-            let path = path.clone();
-            let buffer = buffer.clone();
-            async move {
-                let driver = lore_io::IoDriver::global();
-                match (unbuffered, stamped) {
-                    (false, false) => driver
-                        .write_file_bytes(path, buffer, sync_data)
-                        .await
-                        .map(|metadata| (lore_io::Stat::from(&metadata), false)),
-                    (true, false) => driver
-                        .write_file_bytes_unbuffered(path, buffer, sync_data)
-                        .await
-                        .map(|(metadata, unbuffered)| (lore_io::Stat::from(&metadata), unbuffered)),
-                    (false, true) => driver
-                        .write_file_bytes_stamped(path, buffer, sync_data)
-                        .await
-                        .map(|stat| (stat, false)),
-                    (true, true) => {
-                        driver
-                            .write_file_bytes_unbuffered_stamped(path, buffer, sync_data)
-                            .await
-                    }
-                }
-            }
-        })
-        .await?;
-        if unbuffered && !written_unbuffered {
-            log_unbuffered_fallback(&path, &"the volume refused it");
-        }
-
-        lore_base::lore_trace!("Wrote {} bytes to {}", buffer_len, path.display());
-
-        Ok(stat)
-    }
+/// What a [`write_all_to_file`] writes and how, which its future holds and lends to its body as one
+/// reference.
+#[lore_macro::test_pub]
+struct FileWrite {
+    path: PathBuf,
+    buffer: Bytes,
+    unbuffered: bool,
+    stamped: bool,
+    sync_data: bool,
 }
 
 /// Logs that `path`, refused an unbuffered write for `reason`, is written through the file cache,
@@ -2184,16 +1957,13 @@ pub(crate) fn log_unbuffered_fallback(path: &Path, reason: &dyn std::fmt::Displa
     }
 }
 
-/// The root a key resolved to, plus the session the tail should use for anything the root refers
-/// to. Present whenever the caller supplied one, including on a local hit: the root can be cached
-/// locally while a fragment list's leaves are not.
+/// The root a key resolved to.
 #[lore_macro::test_pub]
 struct ResolvedRoot {
     resolved: Hash,
     address: Address,
     fragment: Fragment,
     buffer: Bytes,
-    session: Option<Arc<StorageSession>>,
 }
 
 /// Local half of [`read_resolved`]: resolve `key` in the local mutable store and load the root it
@@ -2216,7 +1986,7 @@ struct ResolvedRoot {
 /// Not an `async fn`, which would hold a second copy of its arguments.
 #[allow(clippy::manual_async_fn)]
 fn load_resolved_local(
-    store: Arc<dyn ImmutableStore>,
+    store: &Arc<dyn ImmutableStore>,
     mutable: Arc<dyn MutableStore>,
     partition: Partition,
     key: Hash,
@@ -2244,13 +2014,13 @@ fn load_resolved_local(
             context,
         };
         let landed = landed_before_probe(address, options);
-        let mut loaded = probe_local(store.clone(), partition, address, options).await;
+        let mut loaded = probe_local(store, partition, &address, options).await;
         if matches!(
             loaded,
             Err(LocalFailure::Missing | LocalFailure::Failed(_) | LocalFailure::Corrupt(_))
         ) && stored_since(store.as_ref(), partition, address, landed).await
         {
-            loaded = probe_local(store, partition, address, options).await;
+            loaded = probe_local(store, partition, &address, options).await;
         }
         if loaded.is_err() {
             lore_base::lore_trace!(
@@ -2285,9 +2055,6 @@ fn load_resolved_local(
 /// set, whether or not the read caches, as [`load_fragment`] stores a refetched payload: over the
 /// broken one where the key still names it.
 ///
-/// A local root travels with the caller's session anyway: a fragment list's leaves may still
-/// exist only remotely.
-///
 /// Checks every remote root on receipt as `options` asks ([`check_receipt`]). A failed check gets
 /// one heal attempt ([`heal_on_receipt`]) then a re-resolve, as [`load_fragment`] does. The retry
 /// re-resolves rather than re-reads, since the heal targets the resolved address and a fresh
@@ -2302,28 +2069,21 @@ fn load_resolved_local(
 #[lore_macro::test_pub]
 #[allow(clippy::too_many_arguments, clippy::manual_async_fn)]
 fn resolve_root(
-    store: Arc<dyn ImmutableStore>,
+    store: &Arc<dyn ImmutableStore>,
     mutable: Arc<dyn MutableStore>,
     partition: Partition,
     key: Hash,
     context: Context,
     flags: u32,
     options: ReadOptions,
-    session: Option<Arc<StorageSession>>,
+    session: Option<&Arc<StorageSession>>,
 ) -> impl Future<Output = Result<ResolvedRoot, StorageError>> {
     async move {
         let key_address = Address { hash: key, context };
 
         let replace = if options.local {
-            match load_resolved_local(
-                store.clone(),
-                mutable.clone(),
-                partition,
-                key,
-                context,
-                options,
-            )
-            .await
+            match load_resolved_local(store, mutable.clone(), partition, key, context, options)
+                .await
             {
                 Ok((resolved, fragment, buffer)) => {
                     check_max_content_size(&fragment, options.max_content_size)?;
@@ -2335,7 +2095,6 @@ fn resolve_root(
                         },
                         fragment,
                         buffer,
-                        session,
                     });
                 }
                 Err(LocalFailure::Fatal(err)) => return Err(err),
@@ -2367,7 +2126,7 @@ fn resolve_root(
         let mut heal_attempted = false;
         let (resolved, address, fragment, buffer) = loop {
             let (resolved, mut fragment, buffer) =
-                remote_get_resolved_retry(session.as_ref(), key, context, flags).await?;
+                remote_get_resolved_retry(session, key, context, flags).await?;
             REMOTE_FETCH_BYTES.fetch_add(buffer.len() as u64, Ordering::Relaxed);
 
             if resolved.is_zero() {
@@ -2388,7 +2147,7 @@ fn resolve_root(
             match check_receipt(&raw, address, options) {
                 Ok(content) => {
                     if store_fetched(
-                        &store,
+                        store,
                         partition,
                         address,
                         raw.0,
@@ -2405,7 +2164,7 @@ fn resolve_root(
                     break (resolved, address, fragment, buffer);
                 }
                 Err(err) => {
-                    if !heal_on_receipt(session.as_ref(), address, &err, heal_attempted).await {
+                    if !bodies::heal_on_receipt(session, &address, &err, heal_attempted).await {
                         return Err(err);
                     }
                     heal_attempted = true;
@@ -2418,7 +2177,6 @@ fn resolve_root(
             address,
             fragment,
             buffer,
-            session: Some(session),
         })
     }
 }
@@ -2442,32 +2200,32 @@ pub fn read_resolved(
     options: ReadOptions,
     session: Option<Arc<StorageSession>>,
 ) -> impl Future<Output = Result<(Hash, Bytes), StorageError>> {
-    async move {
-        let root = resolve_root(
-            store.clone(),
-            mutable,
-            partition,
-            key,
-            context,
-            flags,
-            options.with_decompress(),
-            session,
-        )
-        .await?;
+    let mut read = KeyRead {
+        store,
+        mutable: Some(mutable),
+        partition,
+        key,
+        context,
+        flags,
+        range,
+        options,
+        session,
+    };
+    async move { bodies::read_resolved(&mut read).await }
+}
 
-        let bytes = read_root_content(
-            store,
-            partition,
-            root.address,
-            root.fragment,
-            root.buffer,
-            range,
-            options.with_decompress(),
-            root.session,
-        )
-        .await?;
-        Ok((root.resolved, bytes))
-    }
+/// The arguments of a [`read_resolved`], which its future holds and lends to its body as one
+/// reference. The body takes out the mutable store where it hands it to the resolve.
+struct KeyRead {
+    store: Arc<dyn ImmutableStore>,
+    mutable: Option<Arc<dyn MutableStore>>,
+    partition: Partition,
+    key: Hash,
+    context: Context,
+    flags: u32,
+    range: Option<Range<usize>>,
+    options: ReadOptions,
+    session: Option<Arc<StorageSession>>,
 }
 
 /// [`read_resolved`] delivering the content through `sender` one leaf at a time instead of
@@ -2492,60 +2250,33 @@ pub fn read_resolved_stream(
     sender: tokio::sync::mpsc::Sender<Result<(Fragment, Bytes), StorageError>>,
     session: Option<Arc<StorageSession>>,
 ) -> impl Future<Output = Result<(Hash, u64), StorageError>> {
-    async move {
-        let root = resolve_root(
-            store.clone(),
-            mutable,
-            partition,
-            key,
-            context,
-            flags,
-            options,
-            session,
-        )
-        .await?;
+    let mut read = KeyStream {
+        store,
+        mutable: Some(mutable),
+        partition,
+        key,
+        context,
+        flags,
+        options,
+        sender: Some(sender),
+        session,
+    };
+    async move { bodies::read_resolved_stream(&mut read).await }
+}
 
-        if (root.fragment.flags & FragmentFlags::PayloadFragmented)
-            == FragmentFlags::PayloadFragmented
-        {
-            let address = root.address;
-            let fragment = root.fragment;
-            let buffer = root.buffer;
-            let remote_session = root.session;
-            let report = sender.clone();
-            let joined = store.try_join_claim();
-            lore_base::lore_spawn!(lore_io::carry_priority(async move {
-                let claim = claim_for_task(&store, joined).await.map(Arc::new);
-                let result = defragment_pipeline_leaves(
-                    store,
-                    partition,
-                    address,
-                    fragment,
-                    buffer,
-                    sender,
-                    options,
-                    remote_session,
-                    claim,
-                )
-                .await;
-
-                if let Err(err) = result {
-                    lore_base::lore_warn!(
-                        "error while defragmenting during read_resolved_stream: {0}",
-                        err
-                    );
-                    let _ = report.send(Err(err)).await;
-                }
-            }));
-        } else {
-            sender
-                .send(Ok((root.fragment, root.buffer)))
-                .await
-                .map_err(|_err| StorageError::internal("read stream closed"))?;
-        }
-
-        Ok((root.resolved, root.fragment.size_content))
-    }
+/// The arguments of a [`read_resolved_stream`], which its future holds and lends to its body as one
+/// reference. The body takes out the mutable store where it hands it to the resolve, and the
+/// sender and the session where it hands them to its task.
+struct KeyStream {
+    store: Arc<dyn ImmutableStore>,
+    mutable: Option<Arc<dyn MutableStore>>,
+    partition: Partition,
+    key: Hash,
+    context: Context,
+    flags: u32,
+    options: ReadOptions,
+    sender: Option<tokio::sync::mpsc::Sender<Result<(Fragment, Bytes), StorageError>>>,
+    session: Option<Arc<StorageSession>>,
 }
 
 /// [`read_into_buffer`] reached by key rather than by address.
@@ -2573,58 +2304,32 @@ pub fn read_resolved_into_buffer(
     options: ReadOptions,
     session: Option<Arc<StorageSession>>,
 ) -> impl Future<Output = Result<(Hash, usize), StorageError>> {
-    async move {
-        if options.local
-            && let Ok(resolved) = mutable.clone().load(partition, key, KeyType::Resolve).await
-            && !resolved.is_zero()
-        {
-            let address = Address {
-                hash: resolved,
-                context,
-            };
-            if let Some((_fragment, written)) = read_content_into_buffer(
-                store.clone(),
-                partition,
-                address,
-                dst,
-                options,
-                RootSource::LocalOnly,
-                0,
-                session.clone(),
-            )
-            .await?
-            {
-                return Ok((resolved, written));
-            }
-        }
+    let mut read = KeyBufferRead {
+        store,
+        mutable: Some(mutable),
+        partition,
+        key,
+        context,
+        flags,
+        dst,
+        options,
+        session,
+    };
+    async move { bodies::read_resolved_into_buffer(&mut read).await }
+}
 
-        let root = resolve_root(
-            store.clone(),
-            mutable,
-            partition,
-            key,
-            context,
-            flags,
-            options.with_decompress(),
-            session,
-        )
-        .await?;
-
-        let written = deliver_root_into_buffer(
-            store,
-            partition,
-            root.address,
-            None,
-            root.fragment,
-            root.buffer,
-            dst,
-            options.with_decompress(),
-            0,
-            root.session,
-        )
-        .await?;
-        Ok((root.resolved, written))
-    }
+/// The arguments of a [`read_resolved_into_buffer`], which its future holds and lends to its body as
+/// one reference. The body takes out the mutable store where it hands it to the resolve.
+struct KeyBufferRead<'a> {
+    store: Arc<dyn ImmutableStore>,
+    mutable: Option<Arc<dyn MutableStore>>,
+    partition: Partition,
+    key: Hash,
+    context: Context,
+    flags: u32,
+    dst: &'a mut crate::CallerBuffer,
+    options: ReadOptions,
+    session: Option<Arc<StorageSession>>,
 }
 
 /// [`read_resolved`] writing the content into a file instead of reassembling it in memory —
@@ -2650,52 +2355,49 @@ pub fn read_resolved_into_buffer(
 ///
 /// Not an `async fn`, which would hold a second copy of its arguments.
 #[allow(clippy::too_many_arguments, clippy::manual_async_fn)]
-pub fn read_resolved_into_file(
+pub fn read_resolved_into_file<'a>(
     store: Arc<dyn ImmutableStore>,
     mutable: Arc<dyn MutableStore>,
     partition: Partition,
     key: Hash,
     context: Context,
     flags: u32,
-    path: &Path,
-    temp_file_extension: &str,
+    path: &'a Path,
+    temp_file_extension: &'a str,
     range: Option<Range<usize>>,
     options: ReadOptions,
     session: Option<Arc<StorageSession>>,
-) -> impl Future<Output = Result<(Hash, Fragment), StorageError>> {
-    async move {
-        let _count_permit = file_count_limit_acquire()
-            .await
-            .forward::<StorageError>("permit failed")?;
+) -> impl Future<Output = Result<(Hash, Fragment), StorageError>> + 'a {
+    let mut read = KeyFileRead {
+        store,
+        mutable: Some(mutable),
+        partition,
+        key,
+        context,
+        flags,
+        path,
+        temp_file_extension,
+        range,
+        options,
+        session,
+    };
+    async move { bodies::read_resolved_into_file(&mut read).await }
+}
 
-        let root = resolve_root(
-            store.clone(),
-            mutable,
-            partition,
-            key,
-            context,
-            flags,
-            options.with_decompress(),
-            session,
-        )
-        .await?;
-
-        write_root_to_file(
-            store,
-            partition,
-            root.address,
-            root.fragment,
-            root.buffer,
-            path,
-            temp_file_extension,
-            range,
-            options.with_decompress(),
-            root.session,
-        )
-        .await?;
-
-        Ok((root.resolved, root.fragment))
-    }
+/// The arguments of a [`read_resolved_into_file`], which its future holds and lends to its body as
+/// one reference. The body takes out the mutable store where it hands it to the resolve.
+struct KeyFileRead<'a> {
+    store: Arc<dyn ImmutableStore>,
+    mutable: Option<Arc<dyn MutableStore>>,
+    partition: Partition,
+    key: Hash,
+    context: Context,
+    flags: u32,
+    path: &'a Path,
+    temp_file_extension: &'a str,
+    range: Option<Range<usize>>,
+    options: ReadOptions,
+    session: Option<Arc<StorageSession>>,
 }
 
 /// [`remote_get_retry`] for `get_resolved`: back off on `SlowDown`, and retry a stale session id
@@ -2747,14 +2449,14 @@ async fn remote_get_resolved_retry(
 /// Not an `async fn`, which would hold a second copy of its arguments.
 #[allow(clippy::too_many_arguments, clippy::manual_async_fn)]
 fn read_root_content(
-    store: Arc<dyn ImmutableStore>,
+    store: &Arc<dyn ImmutableStore>,
     partition: Partition,
-    address: Address,
+    address: &Address,
     fragment: Fragment,
     buffer: Bytes,
     range: Option<Range<usize>>,
     options: ReadOptions,
-    session: Option<Arc<StorageSession>>,
+    session: Option<&Arc<StorageSession>>,
 ) -> impl Future<Output = Result<Bytes, StorageError>> {
     async move {
         let range = resolve_content_range(range, fragment.size_content);
@@ -2766,9 +2468,9 @@ fn read_root_content(
             let size = range.len();
             let mut content = crate::CallerBuffer::allocate(size);
             read_defragment(
-                store,
+                store.clone(),
                 partition,
-                address,
+                *address,
                 range,
                 fragment,
                 buffer,
@@ -2778,7 +2480,7 @@ fn read_root_content(
                 unsafe { content.prefix(size) },
                 options,
                 0,
-                session,
+                session.cloned(),
             )
             .await?;
             assembled(content)
@@ -2807,4 +2509,693 @@ fn cut_content(buffer: &Bytes, range: Range<usize>) -> Result<Bytes, StorageErro
         )));
     }
     Ok(buffer.slice(range))
+}
+
+/// The bodies whose futures the size tests measure, each of which borrows its arguments.
+#[cfg(feature = "test-util")]
+pub mod test_util {
+    pub use super::bodies::load_fragment;
+    pub use super::bodies::read;
+    pub use super::bodies::read_into;
+    pub use super::bodies::read_into_file;
+    pub use super::bodies::write_all_to_file;
+}
+
+/// The bodies of the async functions of this module that forward to one, each compiled only in this
+/// crate where debug assertions are on. Each takes what its function's future holds by reference.
+mod bodies {
+    use super::*;
+
+    /// The body of [`read_raw`](super::read_raw).
+    #[cfg_attr(debug_assertions, inline(never))]
+    pub async fn read_raw(
+        store: &Arc<dyn ImmutableStore>,
+        partition: &Partition,
+        address: &Address,
+    ) -> Result<Loaded, StorageError> {
+        let mut retry = crate::store_retry();
+        loop {
+            debug_assert!(
+                !address.hash.is_zero(),
+                "Cannot request zero hash from store"
+            );
+            match store
+                .clone()
+                .get(*partition, *address)
+                .await
+                .and_then(|mut data| {
+                    let content = data.content.take();
+                    data.into_payload().map(|raw| Loaded { content, raw })
+                }) {
+                Ok(loaded) => return Ok(loaded),
+                Err(StoreError::SlowDown(_)) => {}
+                Err(err) if is_absent(&err) => {
+                    return Err(StorageError::from(crate::errors::AddressNotFound::from(
+                        *address,
+                    )));
+                }
+                Err(err) => return Err(err).forward::<StorageError>("store get failed"),
+            }
+            if !retry.wait().await {
+                return Err(StorageError::from(SlowDown));
+            }
+        }
+    }
+
+    /// The body of [`fetch_metadata`](super::fetch_metadata).
+    #[cfg_attr(debug_assertions, inline(never))]
+    pub async fn fetch_metadata(
+        store: &Arc<dyn ImmutableStore>,
+        partition: &Partition,
+        address: &Address,
+        keep: Option<Keep>,
+        session: &StorageSession,
+    ) -> Result<Fragment, StorageError> {
+        #[cfg(feature = "test-util")]
+        let served = crate::test_util::remote_metadata(*address);
+        #[cfg(not(feature = "test-util"))]
+        let served = None;
+        let fragment = match served {
+            Some(fragment) => fragment,
+            None => session
+                .get_metadata(address)
+                .await
+                .map_err(|err| crate::error::protocol_error_to_storage(err, *address))?,
+        };
+        store_fetched(store, *partition, *address, fragment, None, keep).await;
+        Ok(fragment)
+    }
+
+    /// The body of [`heal_on_receipt`](super::heal_on_receipt).
+    #[cfg_attr(debug_assertions, inline(never))]
+    pub async fn heal_on_receipt(
+        session: &StorageSession,
+        address: &Address,
+        err: &StorageError,
+        heal_attempted: bool,
+    ) -> bool {
+        if err.is_not_supported() {
+            return false;
+        }
+        if heal_attempted {
+            lore_base::lore_error!(
+                "Fragment {} still corrupt after heal: {}",
+                address.hash,
+                err
+            );
+            return false;
+        }
+        lore_base::lore_warn!("Fragment {}: {}. Attempting heal.", address.hash, err);
+        let healed = session
+            .verify(address, true)
+            .await
+            .is_ok_and(|r| r.healed == lore_base::types::HealResult::Healed);
+        if healed {
+            lore_base::lore_debug!("Server healed fragment {}, retrying fetch", address.hash);
+        } else {
+            lore_base::lore_error!("Server did not heal fragment {}", address.hash);
+        }
+        healed
+    }
+
+    /// The body of [`fetch_remote`](super::fetch_remote).
+    #[cfg_attr(debug_assertions, inline(never))]
+    pub async fn fetch_remote(
+        session: &StorageSession,
+        address: &Address,
+        options: &ReadOptions,
+    ) -> Result<Loaded, StorageError> {
+        lore_base::lore_trace!("Fetch immutable fragment {} from remote", address);
+        let mut heal_attempted = false;
+        loop {
+            let raw = fetch_payload(session, *address, options.priority).await?;
+            match check_receipt(&raw, *address, *options) {
+                Ok(content) => return Ok(Loaded { content, raw }),
+                Err(err) => {
+                    if !heal_on_receipt(session, address, &err, heal_attempted).await {
+                        return Err(err);
+                    }
+                    heal_attempted = true;
+                }
+            }
+        }
+    }
+
+    /// The body of [`load_fragment`](super::load_fragment).
+    #[cfg_attr(debug_assertions, inline(never))]
+    pub async fn load_fragment(
+        store: &Arc<dyn ImmutableStore>,
+        partition: &Partition,
+        address: &Address,
+        options: &ReadOptions,
+        remote_session: Option<&Arc<StorageSession>>,
+    ) -> Result<(Fragment, Bytes), StorageError> {
+        if address.hash.is_zero() {
+            return Ok((Fragment::default(), Bytes::default()));
+        }
+
+        let landed = landed_before_probe(*address, *options);
+        let mut probed = probe_local(store, *partition, address, *options).await;
+        if matches!(
+            probed,
+            Err(LocalFailure::Missing | LocalFailure::Failed(_) | LocalFailure::Corrupt(_))
+        ) && stored_since(store.as_ref(), *partition, *address, landed).await
+        {
+            probed = probe_local(store, *partition, address, *options).await;
+        }
+        let remote = if remote_in_reach(remote_session, *options) {
+            remote_session
+        } else {
+            None
+        };
+        // The failure is consumed here rather than kept, so the future does not carry it across the
+        // fetch.
+        let (session, local_replace) = match (remote, probed) {
+            (_, Ok((fragment, payload))) => return Ok((fragment, payload)),
+            (_, Err(LocalFailure::Fatal(err))) => return Err(err),
+            (None, Err(failure)) => {
+                return Err(failure.error_without_remote(*address, options.strict_local));
+            }
+            (Some(session), Err(LocalFailure::Corrupt(_) | LocalFailure::DurableMigrated(_))) => {
+                (session, true)
+            }
+            (Some(session), Err(LocalFailure::Missing | LocalFailure::Failed(_))) => {
+                (session, false)
+            }
+        };
+
+        Box::pin(fetch_single_flight(
+            store.clone(),
+            *partition,
+            *address,
+            *options,
+            Keep::of(*options, local_replace),
+            || fetch_remote(session, address, options),
+            || {},
+        ))
+        .await
+        .and_then(|flown| flown.take(options.decompress))
+    }
+
+    /// The body of [`read`](super::read).
+    #[cfg_attr(debug_assertions, inline(never))]
+    pub async fn read(read: &RangeRead) -> Result<(Fragment, Bytes), StorageError> {
+        let (fragment, buffer) = load_held_root(
+            &read.store,
+            &read.partition,
+            &read.address,
+            read.options,
+            read.remote_session.as_ref(),
+        )
+        .await?;
+        let content = read_root_content(
+            &read.store,
+            read.partition,
+            &read.address,
+            fragment,
+            buffer,
+            read.range.clone(),
+            read.options.with_decompress(),
+            read.remote_session.as_ref(),
+        )
+        .await?;
+        Ok((fragment, content))
+    }
+
+    /// The body of [`read_into`](super::read_into).
+    #[cfg_attr(debug_assertions, inline(never))]
+    pub async fn read_into(read: &mut SliceRead<'_>) -> Result<(), StorageError> {
+        if read.address.hash.is_zero() {
+            return Ok(());
+        }
+        let landed = landed_before_probe(read.address, read.options);
+        let (reprobe, expanded) = {
+            let stored = if read.options.local {
+                match read_raw(&read.store, &read.partition, &read.address).await {
+                    Ok(loaded) => Some(loaded),
+                    Err(err)
+                        if err.is_not_supported()
+                            || (!err.is_address_not_found()
+                                && strict_error_asked(
+                                    read.remote_session.as_ref(),
+                                    read.options,
+                                )) =>
+                    {
+                        return Err(err);
+                    }
+                    Err(_) => None,
+                }
+            } else {
+                None
+            };
+            if let Some(loaded) = &stored
+                && check_payload_sizes(&loaded.raw.0, loaded.raw.1.len()).is_ok()
+            {
+                let (fragment, payload) = &loaded.raw;
+                check_max_content_size(fragment, read.options.max_content_size)?;
+                if !fills_slice(
+                    read.slice,
+                    resolve_content_range(read.range.clone(), fragment.size_content).len(),
+                )? {
+                    return Ok(());
+                }
+                if loaded.content.is_none()
+                    && decompress_whole_into(*fragment, payload, read.range.clone(), read.slice)
+                {
+                    return Ok(());
+                }
+            }
+            (
+                stored.is_some(),
+                stored.and_then(|loaded| loaded.take(true).ok()),
+            )
+        };
+        let (fragment, buffer) = if let Some(content) = expanded {
+            content
+        } else {
+            let local = reprobe
+                || stored_since(read.store.as_ref(), read.partition, read.address, landed).await;
+            load_held_root(
+                &read.store,
+                &read.partition,
+                &read.address,
+                if local {
+                    read.options
+                } else {
+                    read.options.no_local()
+                },
+                read.remote_session.as_ref(),
+            )
+            .await?
+        };
+        if !fills_slice(
+            read.slice,
+            resolve_content_range(read.range.clone(), fragment.size_content).len(),
+        )? {
+            return Ok(());
+        }
+        let content = read_root_content(
+            &read.store,
+            read.partition,
+            &read.address,
+            fragment,
+            buffer,
+            read.range.clone(),
+            read.options.with_decompress(),
+            read.remote_session.as_ref(),
+        )
+        .await?;
+        destination(read.slice, content.len())?.copy_from_slice(&content);
+        Ok(())
+    }
+
+    /// The body of [`read_into_buffer`](super::read_into_buffer).
+    #[cfg_attr(debug_assertions, inline(never))]
+    pub async fn read_into_buffer(
+        read: &mut BufferRead<'_>,
+    ) -> Result<(Fragment, usize), StorageError> {
+        if read.address.hash.is_zero() {
+            return Ok((Fragment::default(), 0));
+        }
+        // A range is cut from assembled content, so only a whole read is served by the payload as
+        // the store holds it.
+        if read.range.is_none()
+            && let Some(done) = read_content_into_buffer(
+                &read.store,
+                read.partition,
+                &read.address,
+                read.dst,
+                read.options,
+                RootSource::LocalOrRemote,
+                0,
+                read.remote_session.as_ref(),
+            )
+            .await?
+        {
+            return Ok(done);
+        }
+
+        read_range_into_buffer(
+            &read.store,
+            read.partition,
+            &read.address,
+            read.range.clone(),
+            read.dst,
+            read.options,
+            0,
+            read.remote_session.as_ref(),
+        )
+        .await
+    }
+
+    /// The body of [`stream_root`](super::stream_root).
+    #[cfg_attr(debug_assertions, inline(never))]
+    pub async fn stream_root(stream: &mut RootStream) -> Result<Range<u64>, StorageError> {
+        let range = resolve_content_range(stream.range.clone(), stream.fragment.size_content);
+        let streamed = range.start as u64..range.end as u64;
+        if range.is_empty() {
+            return Ok(streamed);
+        }
+
+        if (stream.fragment.flags & FragmentFlags::PayloadFragmented)
+            == FragmentFlags::PayloadFragmented
+        {
+            let Some(sender) = stream.sender.take() else {
+                return Err(StorageError::internal("read stream closed"));
+            };
+            let store = stream.store.clone();
+            let pipeline_range = streamed.clone();
+            let report = sender.clone();
+            let joined = store.try_join_claim();
+            let (partition, address, fragment) =
+                (stream.partition, stream.address, stream.fragment);
+            let buffer = std::mem::take(&mut stream.buffer);
+            let options = stream.options;
+            let remote_session = stream.remote_session.take();
+            lore_base::lore_spawn!(lore_io::carry_priority(async move {
+                let claim = claim_for_task(&store, joined).await.map(Arc::new);
+                let result = defragment_pipeline(
+                    store,
+                    partition,
+                    address,
+                    fragment,
+                    buffer,
+                    pipeline_range,
+                    DefragmentSink::Stream { sender },
+                    options.with_decompress(),
+                    remote_session,
+                    claim,
+                )
+                .await;
+
+                if let Err(err) = result {
+                    lore_base::lore_warn!("error while defragmenting during stream_root: {0}", err);
+                    let _ = report.send(Err(err)).await;
+                }
+            }));
+
+            Ok(streamed)
+        } else {
+            let content = cut_content(&stream.buffer, range)?;
+            let Some(sender) = stream.sender.as_ref() else {
+                return Err(StorageError::internal("read stream closed"));
+            };
+            let permit = sender
+                .reserve()
+                .await
+                .map_err(|_closed| StorageError::internal("read stream closed"))?;
+            permit.send(Ok(content));
+            Ok(streamed)
+        }
+    }
+
+    /// The body of [`read_into_file`](super::read_into_file).
+    #[cfg_attr(debug_assertions, inline(never))]
+    pub async fn read_into_file(
+        read: &FileRead<'_>,
+    ) -> Result<(Fragment, Option<lore_io::Stat>), StorageError> {
+        let _count_permit = file_count_limit_acquire()
+            .await
+            .forward::<StorageError>("permit failed")?;
+
+        let (fragment, buffer) = load_held_root(
+            &read.store,
+            &read.partition,
+            &read.address,
+            read.options,
+            read.remote_session.as_ref(),
+        )
+        .await?;
+
+        let metadata = write_root_to_file(
+            &read.store,
+            read.partition,
+            &read.address,
+            fragment,
+            buffer,
+            read.path,
+            read.temp_file_extension,
+            read.range.clone(),
+            read.options.with_decompress(),
+            read.remote_session.as_ref(),
+        )
+        .await?;
+
+        Ok((fragment, metadata))
+    }
+
+    /// The body of [`write_all_to_file`](super::write_all_to_file).
+    #[cfg_attr(debug_assertions, inline(never))]
+    pub async fn write_all_to_file(write: &FileWrite) -> Result<lore_io::Stat, std::io::Error> {
+        let (unbuffered, stamped, sync_data) = (write.unbuffered, write.stamped, write.sync_data);
+
+        // Reissued while the open fails transiently: a reader of this path grants no write access
+        // for as long as it is open, so on Windows a write landing on a file being hashed or
+        // fragmented waits for that scan rather than failing the materialization.
+        let (stat, written_unbuffered) = crate::fs_util::retry_transient(|| {
+            let path = write.path.clone();
+            let buffer = write.buffer.clone();
+            async move {
+                let driver = lore_io::IoDriver::global();
+                match (unbuffered, stamped) {
+                    (false, false) => driver
+                        .write_file_bytes(path, buffer, sync_data)
+                        .await
+                        .map(|metadata| (lore_io::Stat::from(&metadata), false)),
+                    (true, false) => driver
+                        .write_file_bytes_unbuffered(path, buffer, sync_data)
+                        .await
+                        .map(|(metadata, unbuffered)| (lore_io::Stat::from(&metadata), unbuffered)),
+                    (false, true) => driver
+                        .write_file_bytes_stamped(path, buffer, sync_data)
+                        .await
+                        .map(|stat| (stat, false)),
+                    (true, true) => {
+                        driver
+                            .write_file_bytes_unbuffered_stamped(path, buffer, sync_data)
+                            .await
+                    }
+                }
+            }
+        })
+        .await?;
+        if unbuffered && !written_unbuffered {
+            log_unbuffered_fallback(&write.path, &"the volume refused it");
+        }
+
+        lore_base::lore_trace!(
+            "Wrote {} bytes to {}",
+            write.buffer.len(),
+            write.path.display()
+        );
+
+        Ok(stat)
+    }
+
+    /// The body of [`read_resolved`](super::read_resolved).
+    #[cfg_attr(debug_assertions, inline(never))]
+    pub async fn read_resolved(read: &mut KeyRead) -> Result<(Hash, Bytes), StorageError> {
+        let Some(mutable) = read.mutable.take() else {
+            return Err(StorageError::internal(
+                "the mutable store to resolve the key in is missing",
+            ));
+        };
+        let root = resolve_root(
+            &read.store,
+            mutable,
+            read.partition,
+            read.key,
+            read.context,
+            read.flags,
+            read.options.with_decompress(),
+            read.session.as_ref(),
+        )
+        .await?;
+
+        let bytes = read_root_content(
+            &read.store,
+            read.partition,
+            &root.address,
+            root.fragment,
+            root.buffer,
+            read.range.clone(),
+            read.options.with_decompress(),
+            read.session.as_ref(),
+        )
+        .await?;
+        Ok((root.resolved, bytes))
+    }
+
+    /// The body of [`read_resolved_stream`](super::read_resolved_stream).
+    #[cfg_attr(debug_assertions, inline(never))]
+    pub async fn read_resolved_stream(read: &mut KeyStream) -> Result<(Hash, u64), StorageError> {
+        let Some(mutable) = read.mutable.take() else {
+            return Err(StorageError::internal(
+                "the mutable store to resolve the key in is missing",
+            ));
+        };
+        let root = resolve_root(
+            &read.store,
+            mutable,
+            read.partition,
+            read.key,
+            read.context,
+            read.flags,
+            read.options,
+            read.session.as_ref(),
+        )
+        .await?;
+
+        let ResolvedRoot {
+            resolved,
+            address,
+            fragment,
+            buffer,
+        } = root;
+        if (fragment.flags & FragmentFlags::PayloadFragmented) == FragmentFlags::PayloadFragmented {
+            let Some(sender) = read.sender.take() else {
+                return Err(StorageError::internal("read stream closed"));
+            };
+            let store = read.store.clone();
+            let partition = read.partition;
+            let options = read.options;
+            let session = read.session.take();
+            let report = sender.clone();
+            let joined = store.try_join_claim();
+            lore_base::lore_spawn!(lore_io::carry_priority(async move {
+                let claim = claim_for_task(&store, joined).await.map(Arc::new);
+                let result = defragment_pipeline_leaves(
+                    store, partition, address, fragment, buffer, sender, options, session, claim,
+                )
+                .await;
+
+                if let Err(err) = result {
+                    lore_base::lore_warn!(
+                        "error while defragmenting during read_resolved_stream: {0}",
+                        err
+                    );
+                    let _ = report.send(Err(err)).await;
+                }
+            }));
+        } else {
+            let Some(sender) = read.sender.as_ref() else {
+                return Err(StorageError::internal("read stream closed"));
+            };
+            sender
+                .send(Ok((fragment, buffer)))
+                .await
+                .map_err(|_err| StorageError::internal("read stream closed"))?;
+        }
+
+        Ok((resolved, fragment.size_content))
+    }
+
+    /// The body of [`read_resolved_into_buffer`](super::read_resolved_into_buffer).
+    #[cfg_attr(debug_assertions, inline(never))]
+    pub async fn read_resolved_into_buffer(
+        read: &mut KeyBufferRead<'_>,
+    ) -> Result<(Hash, usize), StorageError> {
+        if read.options.local
+            && let Some(local) = read.mutable.as_ref()
+            && let Ok(resolved) = local
+                .clone()
+                .load(read.partition, read.key, KeyType::Resolve)
+                .await
+            && !resolved.is_zero()
+        {
+            let address = Address {
+                hash: resolved,
+                context: read.context,
+            };
+            if let Some((_fragment, written)) = read_content_into_buffer(
+                &read.store,
+                read.partition,
+                &address,
+                read.dst,
+                read.options,
+                RootSource::LocalOnly,
+                0,
+                read.session.as_ref(),
+            )
+            .await?
+            {
+                return Ok((resolved, written));
+            }
+        }
+
+        let Some(mutable) = read.mutable.take() else {
+            return Err(StorageError::internal(
+                "the mutable store to resolve the key in is missing",
+            ));
+        };
+        let root = resolve_root(
+            &read.store,
+            mutable,
+            read.partition,
+            read.key,
+            read.context,
+            read.flags,
+            read.options.with_decompress(),
+            read.session.as_ref(),
+        )
+        .await?;
+
+        let written = deliver_root_into_buffer(
+            &read.store,
+            read.partition,
+            &root.address,
+            None,
+            root.fragment,
+            root.buffer,
+            read.dst,
+            read.options.with_decompress(),
+            0,
+            read.session.as_ref(),
+        )
+        .await?;
+        Ok((root.resolved, written))
+    }
+
+    /// The body of [`read_resolved_into_file`](super::read_resolved_into_file).
+    #[cfg_attr(debug_assertions, inline(never))]
+    pub async fn read_resolved_into_file(
+        read: &mut KeyFileRead<'_>,
+    ) -> Result<(Hash, Fragment), StorageError> {
+        let _count_permit = file_count_limit_acquire()
+            .await
+            .forward::<StorageError>("permit failed")?;
+
+        let Some(mutable) = read.mutable.take() else {
+            return Err(StorageError::internal(
+                "the mutable store to resolve the key in is missing",
+            ));
+        };
+        let root = resolve_root(
+            &read.store,
+            mutable,
+            read.partition,
+            read.key,
+            read.context,
+            read.flags,
+            read.options.with_decompress(),
+            read.session.as_ref(),
+        )
+        .await?;
+
+        write_root_to_file(
+            &read.store,
+            read.partition,
+            &root.address,
+            root.fragment,
+            root.buffer,
+            read.path,
+            read.temp_file_extension,
+            read.range.clone(),
+            read.options.with_decompress(),
+            read.session.as_ref(),
+        )
+        .await?;
+
+        Ok((root.resolved, root.fragment))
+    }
 }

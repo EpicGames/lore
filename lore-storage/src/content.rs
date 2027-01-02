@@ -288,17 +288,8 @@ impl<'a> ContentSource<'a> {
     ///
     /// The caller budgets for holding the content resident. Virtual immutable content is
     /// `InvalidArguments`: this crate does not read it.
-    pub async fn read_all(&self) -> Result<Bytes, StorageError> {
-        if let ContentSource::Virtual(content) = self {
-            return content.read_all().await;
-        }
-        let path = self.host_path();
-        lore_io::IoDriver::global()
-            .read_file_bytes(path)
-            .await
-            .map_err(|err| {
-                StorageError::internal_with_context(err, &format!("read file: {}", path.display()))
-            })
+    pub fn read_all(&self) -> impl Future<Output = Result<Bytes, StorageError>> + '_ {
+        bodies::source_read_all(self)
     }
 
     /// The content as a handle windows are read from, and its size, retrying a transient failure
@@ -310,33 +301,10 @@ impl<'a> ContentSource<'a> {
     /// attempt, as is virtual immutable content, which this crate does not open. Everything else keeps the
     /// back-off, which is there for a reader holding the file open on Windows.
     #[lore_macro::test_pub]
-    pub(crate) async fn open(&self) -> Result<(ContentHandle, u64), StorageError> {
-        let mut retry = crate::retry(10, 10_000, 10);
-        loop {
-            match self.open_once().await {
-                Ok(opened) => return Ok(opened),
-                Err(err)
-                    if matches!(
-                        err.kind(),
-                        std::io::ErrorKind::NotFound
-                            | std::io::ErrorKind::InvalidInput
-                            | std::io::ErrorKind::Unsupported
-                    ) =>
-                {
-                    return Err(StorageError::from(InvalidArguments {
-                        reason: format!("open file: {self}: {err}"),
-                    }));
-                }
-                Err(err) => {
-                    if !retry.wait().await {
-                        return Err(StorageError::internal_with_context(
-                            err,
-                            &format!("open file: {self}"),
-                        ));
-                    }
-                }
-            }
-        }
+    pub(crate) fn open(
+        &self,
+    ) -> impl Future<Output = Result<(ContentHandle, u64), StorageError>> + '_ {
+        bodies::open(self)
     }
 
     /// One attempt at what [`open`](Self::open) retries, for a caller whose answer to a failed
@@ -344,18 +312,8 @@ impl<'a> ContentSource<'a> {
     ///
     /// A scan reporting content it cannot read as clean spends nothing on a back-off it will
     /// discard the outcome of, and one running per path in a walk would spend it per path.
-    pub async fn open_once(&self) -> std::io::Result<(ContentHandle, u64)> {
-        match self {
-            ContentSource::Virtual(VirtualContent::Immutable { .. }) => {
-                return Err(std::io::Error::from(std::io::ErrorKind::Unsupported));
-            }
-            ContentSource::Virtual(content) => {
-                return Ok((ContentHandle::Virtual(content.clone()), content.size()));
-            }
-            ContentSource::File(_) => {}
-        }
-        let (file, size) = open_read(self.host_path()).await?;
-        Ok((ContentHandle::File(file), size))
+    pub fn open_once(&self) -> impl Future<Output = std::io::Result<(ContentHandle, u64)>> + '_ {
+        bodies::open_once(self)
     }
 
     /// The host path the content is read from, where it is read from one.
@@ -422,13 +380,8 @@ impl ContentHandle {
     ///
     /// Reads through the handle rather than naming the content again, so opening it is what the
     /// open already did.
-    pub async fn read_all(&self, size: usize) -> std::io::Result<Bytes> {
-        // SAFETY: the read fills the buffer whole before anything reads a byte of it.
-        let buffer = unsafe { lore_io::uninit_buffer(size) };
-        Ok(self
-            .read_window(WindowRead::new(buffer, 0, size), 0)
-            .await?
-            .freeze())
+    pub fn read_all(&self, size: usize) -> impl Future<Output = std::io::Result<Bytes>> + '_ {
+        bodies::handle_read_all(self, size)
     }
 
     /// Fills `window.buffer[window.start .. window.start + window.want]` from `offset` and hands
@@ -436,13 +389,12 @@ impl ContentHandle {
     ///
     /// Exact: a read either fills what was asked for or fails, so no caller reasons about a short
     /// one. The buffer is the caller's, so a walk reuses it rather than allocating per window.
-    pub async fn read_window(&self, window: WindowRead, offset: u64) -> std::io::Result<BytesMut> {
-        match self {
-            ContentHandle::File(file) => {
-                Ok(file.read_exact_vectored_at(window, offset).await?.buffer)
-            }
-            ContentHandle::Virtual(content) => content.read_window(window, offset).await,
-        }
+    pub fn read_window(
+        &self,
+        window: WindowRead,
+        offset: u64,
+    ) -> impl Future<Output = std::io::Result<BytesMut>> + '_ {
+        bodies::handle_read_window(self, window, offset)
     }
 
     /// The first range at or after `offset` the content holds data for, ending where the next
@@ -492,4 +444,98 @@ async fn open_read(path: &Path) -> std::io::Result<(lore_io::IoFile, u64)> {
         ));
     }
     Ok((file, metadata.len()))
+}
+
+/// The bodies of the async functions of this module that forward to one, each compiled only in this
+/// crate where debug assertions are on.
+mod bodies {
+    use super::*;
+
+    /// The body of [`ContentSource::read_all`].
+    #[cfg_attr(debug_assertions, inline(never))]
+    pub async fn source_read_all(this: &ContentSource<'_>) -> Result<Bytes, StorageError> {
+        if let ContentSource::Virtual(content) = this {
+            return content.read_all().await;
+        }
+        let path = this.host_path();
+        lore_io::IoDriver::global()
+            .read_file_bytes(path)
+            .await
+            .map_err(|err| {
+                StorageError::internal_with_context(err, &format!("read file: {}", path.display()))
+            })
+    }
+
+    /// The body of [`ContentSource::open`].
+    #[cfg_attr(debug_assertions, inline(never))]
+    pub async fn open(this: &ContentSource<'_>) -> Result<(ContentHandle, u64), StorageError> {
+        let mut retry = crate::retry(10, 10_000, 10);
+        loop {
+            match this.open_once().await {
+                Ok(opened) => return Ok(opened),
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        std::io::ErrorKind::NotFound
+                            | std::io::ErrorKind::InvalidInput
+                            | std::io::ErrorKind::Unsupported
+                    ) =>
+                {
+                    return Err(StorageError::from(InvalidArguments {
+                        reason: format!("open file: {this}: {err}"),
+                    }));
+                }
+                Err(err) => {
+                    if !retry.wait().await {
+                        return Err(StorageError::internal_with_context(
+                            err,
+                            &format!("open file: {this}"),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    /// The body of [`ContentSource::open_once`].
+    #[cfg_attr(debug_assertions, inline(never))]
+    pub async fn open_once(this: &ContentSource<'_>) -> std::io::Result<(ContentHandle, u64)> {
+        match this {
+            ContentSource::Virtual(VirtualContent::Immutable { .. }) => {
+                return Err(std::io::Error::from(std::io::ErrorKind::Unsupported));
+            }
+            ContentSource::Virtual(content) => {
+                return Ok((ContentHandle::Virtual(content.clone()), content.size()));
+            }
+            ContentSource::File(_) => {}
+        }
+        let (file, size) = open_read(this.host_path()).await?;
+        Ok((ContentHandle::File(file), size))
+    }
+
+    /// The body of [`ContentHandle::read_all`].
+    #[cfg_attr(debug_assertions, inline(never))]
+    pub async fn handle_read_all(this: &ContentHandle, size: usize) -> std::io::Result<Bytes> {
+        // SAFETY: the read fills the buffer whole before anything reads a byte of it.
+        let buffer = unsafe { lore_io::uninit_buffer(size) };
+        Ok(this
+            .read_window(WindowRead::new(buffer, 0, size), 0)
+            .await?
+            .freeze())
+    }
+
+    /// The body of [`ContentHandle::read_window`].
+    #[cfg_attr(debug_assertions, inline(never))]
+    pub async fn handle_read_window(
+        this: &ContentHandle,
+        window: WindowRead,
+        offset: u64,
+    ) -> std::io::Result<BytesMut> {
+        match this {
+            ContentHandle::File(file) => {
+                Ok(file.read_exact_vectored_at(window, offset).await?.buffer)
+            }
+            ContentHandle::Virtual(content) => content.read_window(window, offset).await,
+        }
+    }
 }

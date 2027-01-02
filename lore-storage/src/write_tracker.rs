@@ -229,25 +229,8 @@ impl WriteTracker {
     ///   concurrently on different tasks.
     /// - A background task that dispatches into the tracker from a
     ///   `tokio::spawn` whose lifetime isn't joined before `await_all`.
-    pub async fn await_all(self: Arc<Self>) -> Result<(), StorageError> {
-        let tracker = Arc::into_inner(self).ok_or_else(|| {
-            StorageError::internal(
-                "WriteTracker::await_all called while another Arc handle is live",
-            )
-        })?;
-
-        // Wait for every task to finish. `Notify::notified()` must be
-        // created before the predicate check so a notification between the
-        // check and the await isn't lost.
-        loop {
-            let notified = tracker.state.idle.notified();
-            if tracker.state.in_flight.load(Ordering::Acquire) == 0 {
-                break;
-            }
-            notified.await;
-        }
-
-        tracker.state.first_error.lock().take().map_or(Ok(()), Err)
+    pub fn await_all(self: Arc<Self>) -> impl Future<Output = Result<(), StorageError>> {
+        bodies::await_all(self)
     }
 }
 
@@ -306,11 +289,45 @@ impl WriteContext {
         self.stats.clone()
     }
 
+    /// The counters to report into, borrowed for the write that holds this context.
+    pub(crate) fn counters(&self) -> Option<&FragmentWriteStats> {
+        self.stats.as_deref()
+    }
+
     /// Report a fact to the counters, doing nothing when none were supplied. The
     /// path with no counters costs one null check.
     pub fn count(&self, record: impl FnOnce(&FragmentWriteStats)) {
         if let Some(stats) = self.stats.as_deref() {
             record(stats);
         }
+    }
+}
+
+/// The body of [`WriteTracker::await_all`], compiled only in this crate where debug assertions
+/// are on.
+mod bodies {
+    use super::*;
+
+    /// The body of [`WriteTracker::await_all`].
+    #[cfg_attr(debug_assertions, inline(never))]
+    pub async fn await_all(this: Arc<WriteTracker>) -> Result<(), StorageError> {
+        let tracker = Arc::into_inner(this).ok_or_else(|| {
+            StorageError::internal(
+                "WriteTracker::await_all called while another Arc handle is live",
+            )
+        })?;
+
+        // Wait for every task to finish. `Notify::notified()` must be
+        // created before the predicate check so a notification between the
+        // check and the await isn't lost.
+        loop {
+            let notified = tracker.state.idle.notified();
+            if tracker.state.in_flight.load(Ordering::Acquire) == 0 {
+                break;
+            }
+            notified.await;
+        }
+
+        tracker.state.first_error.lock().take().map_or(Ok(()), Err)
     }
 }

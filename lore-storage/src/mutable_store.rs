@@ -163,15 +163,35 @@ impl Debug for dyn MutableStore {
 #[allow(clippy::manual_async_fn)]
 pub fn flush_stores(
     immutable: Arc<dyn ImmutableStore>,
-    mutable: Option<Arc<dyn MutableStore>>,
+    mut mutable: Option<Arc<dyn MutableStore>>,
     options: FlushOptions,
 ) -> impl Future<Output = Result<(), StoreError>> + Send {
-    async move {
+    let mut immutable = Some(immutable);
+    async move { bodies::flush_stores(&mut immutable, &mut mutable, options).await }
+}
+
+/// The body of [`flush_stores`], compiled only in this crate where debug assertions are on.
+mod bodies {
+    use super::*;
+
+    /// The body of [`flush_stores`](super::flush_stores), which takes each store out of its
+    /// option to flush it.
+    #[cfg_attr(debug_assertions, inline(never))]
+    pub async fn flush_stores(
+        immutable: &mut Option<Arc<dyn ImmutableStore>>,
+        mutable: &mut Option<Arc<dyn MutableStore>>,
+        options: FlushOptions,
+    ) -> Result<(), StoreError> {
+        let Some(immutable) = immutable.take() else {
+            return Err(StoreError::internal(
+                "the immutable store to flush is missing",
+            ));
+        };
         immutable
             .flush(options)
             .await
             .forward::<StoreError>("flushing the immutable store")?;
-        match mutable {
+        match mutable.take() {
             Some(mutable) => mutable
                 .flush(options)
                 .await

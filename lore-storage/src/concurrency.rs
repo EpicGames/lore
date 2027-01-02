@@ -111,6 +111,7 @@ pub fn file_count_limiter() -> &'static Semaphore {
 }
 
 /// Acquire a permit from the file-count limiter.
+#[cfg_attr(debug_assertions, inline(never))]
 pub async fn file_count_limit_acquire() -> Result<SemaphorePermit<'static>, SemaphoreError> {
     file_count_limiter()
         .acquire()
@@ -188,6 +189,7 @@ fn fragment_budget_kib_from(value: Option<&std::ffi::OsStr>) -> usize {
 /// Acquire an owned memory permit sized for a fragment buffer of `buffer_len`
 /// bytes. The permit can be moved into a spawned task and is released when
 /// dropped. Returns `None` if the fragment limiter has been closed.
+#[cfg_attr(debug_assertions, inline(never))]
 pub async fn acquire_fragment_memory_permit(
     buffer_len: usize,
 ) -> Option<tokio::sync::OwnedSemaphorePermit> {

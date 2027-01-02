@@ -543,6 +543,86 @@ async fn a_resolved_write_of_content_the_remote_holds_sends_none() {
     );
 }
 
+/// Writes three fragments of content through a session on `peer` in `partition`, publishing
+/// `key`, and answers the write's result and the key's local mapping.
+async fn fragmented_resolved_write(
+    peer: &Arc<StubPeer>,
+    partition: Partition,
+    key: Hash,
+) -> (StoreResult, Hash) {
+    let content = pseudo_random_content(3 * lore_storage::compress::FRAGMENT_SIZE_THRESHOLD);
+    let (_dir, store) = make_test_store().await;
+    let mutable = lore_storage::local::mutable_store::create(
+        None::<&str>,
+        lore_storage::MutableStoreSettings::default(),
+        store.clone(),
+    )
+    .await
+    .expect("create the mutable store");
+    let result = write_resolved(
+        store,
+        mutable.clone(),
+        partition,
+        key,
+        context(),
+        Bytes::from(content),
+        WriteOptions::default().with_remote_write(),
+        Some(Arc::new(peer.session(partition))),
+        WriteContext::none(),
+    )
+    .await
+    .expect("the resolved write succeeds, or leaves a good local write");
+    let mapped = mutable
+        .load(partition, key, lore_base::types::KeyType::Resolve)
+        .await
+        .expect("load the local mapping");
+    (result, mapped)
+}
+
+/// A resolved write of content larger than one fragment, which the remote lacks, publishes its key
+/// with the upload of the tree's top-level fragment, writes no mapping of its own, and maps the key
+/// locally.
+#[tokio::test]
+async fn a_fragmented_resolved_write_publishes_its_key_with_the_root_upload() {
+    let peer = Arc::new(StubPeer::default());
+    let key = lore_storage::hash::hash_slice(b"a key published with fragmented content");
+
+    let (result, mapped) = fragmented_resolved_write(&peer, Partition::from([0x58; 16]), key).await;
+
+    assert!(
+        peer.puts() > 1,
+        "the content was uploaded in several fragments"
+    );
+    assert!(result.stored_durable);
+    assert!(result.published, "the root's upload carried the key");
+    assert!(
+        peer.mutable_stores().is_empty(),
+        "no mapping write of its own"
+    );
+    assert_eq!(mapped, result.address.hash);
+}
+
+/// A resolved write of content larger than one fragment whose uploads the remote refuses reports
+/// the key unpublished and the content not durable, writes no mapping to the remote, and maps the
+/// key locally.
+#[tokio::test]
+async fn a_fragmented_resolved_write_the_remote_refuses_publishes_nothing() {
+    let peer = Arc::new(
+        StubPeer::default().with_put_refusal(ProtocolError::internal("the peer refuses uploads")),
+    );
+    let key = lore_storage::hash::hash_slice(b"a key the refused content may not name");
+
+    let (result, mapped) = fragmented_resolved_write(&peer, Partition::from([0x59; 16]), key).await;
+
+    assert!(!result.stored_durable);
+    assert!(!result.published);
+    assert!(
+        peer.mutable_stores().is_empty(),
+        "the key is not published remotely"
+    );
+    assert_eq!(mapped, result.address.hash);
+}
+
 /// Where the remote refuses the copy from an association the local store knows, the write asks it
 /// whether it holds the address, and sends none it holds.
 #[tokio::test]

@@ -36,6 +36,7 @@
 //! range, so it is cut exactly as without skipping holes.
 
 use std::collections::VecDeque;
+use std::future::Future;
 
 use bytes::Bytes;
 use bytes::BytesMut;
@@ -146,20 +147,23 @@ pub struct FileChunker {
 impl FileChunker {
     /// Cut on content, matching [`fastcdc::v2020::FastCDC`] over the whole file.
     #[lore_macro::test_pub]
-    pub(crate) async fn content_defined(handle: ContentHandle, file_size: u64) -> Self {
-        Self::open(handle, file_size, CutMode::ContentDefined).await
+    pub(crate) fn content_defined(
+        handle: ContentHandle,
+        file_size: u64,
+    ) -> impl Future<Output = Self> {
+        Self::open(handle, file_size, CutMode::ContentDefined)
     }
 
     /// Cut every `chunk_size` bytes, clamped to a whole fragment and at least one byte
     /// so a caller passing zero cannot stall the cut loop.
     #[lore_macro::test_pub]
-    pub(crate) async fn fixed_size(
+    pub(crate) fn fixed_size(
         handle: ContentHandle,
         file_size: u64,
         chunk_size: usize,
-    ) -> Self {
+    ) -> impl Future<Output = Self> {
         let mode = CutMode::FixedSize(chunk_size.clamp(1, FRAGMENT_SIZE_THRESHOLD));
-        Self::open(handle, file_size, mode).await
+        Self::open(handle, file_size, mode)
     }
 
     /// Reserves every window this chunker will allocate plus one maximum-size chunk
@@ -177,44 +181,8 @@ impl FileChunker {
     /// buffered or cut from it, and a file that fits in one read gets a single window
     /// with no headroom and no read-ahead.
     #[lore_macro::test_pub]
-    async fn open(handle: ContentHandle, file_size: u64, mode: CutMode) -> Self {
-        let capacity = file_size.min(WINDOW_SIZE as u64) as usize;
-        let single_read = file_size <= WINDOW_SIZE as u64;
-        let headroom = if single_read {
-            0
-        } else {
-            FRAGMENT_SIZE_THRESHOLD
-        };
-        let windows = if single_read { 1 } else { 2 };
-        let reserved_chunk = file_size.min(FRAGMENT_SIZE_THRESHOLD as u64) as usize;
-        let reservation =
-            crate::concurrency::acquire_fragment_memory_permit(windows * capacity + reserved_chunk)
-                .await;
-
-        Self {
-            handle,
-            // SAFETY: no byte is read before it is written. The cut only ever looks at
-            // `window[head..head + length]`, which is the region the read filled plus the
-            // remainder `swap_in` carries into the headroom in front of it.
-            window: unsafe { lore_io::uninit_buffer(capacity) },
-            head: headroom,
-            length: 0,
-            headroom,
-            decided: 0,
-            ready: VecDeque::new(),
-            pending: None,
-            failed: false,
-            // SAFETY: as above; the two windows are used interchangeably.
-            spare: (!single_read).then(|| unsafe { lore_io::uninit_buffer(capacity) }),
-            base: 0,
-            read_offset: 0,
-            range_end: file_size,
-            file_size,
-            eof: false,
-            mode,
-            holes: Holes::Read,
-            _reservation: reservation,
-        }
+    fn open(handle: ContentHandle, file_size: u64, mode: CutMode) -> impl Future<Output = Self> {
+        bodies::open(handle, file_size, mode)
     }
 
     /// Read only the ranges of the file the file system holds data for, and hand out each hole
@@ -480,5 +448,52 @@ impl FileChunker {
             decided = chunk.offset + chunk.length;
         }
         self.decided = decided;
+    }
+}
+
+/// The body of [`FileChunker::open`], compiled only in this crate where debug assertions are on.
+mod bodies {
+    use super::*;
+
+    /// The body of [`FileChunker::open`].
+    #[cfg_attr(debug_assertions, inline(never))]
+    pub async fn open(handle: ContentHandle, file_size: u64, mode: CutMode) -> FileChunker {
+        let capacity = file_size.min(WINDOW_SIZE as u64) as usize;
+        let single_read = file_size <= WINDOW_SIZE as u64;
+        let headroom = if single_read {
+            0
+        } else {
+            FRAGMENT_SIZE_THRESHOLD
+        };
+        let windows = if single_read { 1 } else { 2 };
+        let reserved_chunk = file_size.min(FRAGMENT_SIZE_THRESHOLD as u64) as usize;
+        let reservation =
+            crate::concurrency::acquire_fragment_memory_permit(windows * capacity + reserved_chunk)
+                .await;
+
+        FileChunker {
+            handle,
+            // SAFETY: no byte is read before it is written. The cut only ever looks at
+            // `window[head..head + length]`, which is the region the read filled plus the
+            // remainder `swap_in` carries into the headroom in front of it.
+            window: unsafe { lore_io::uninit_buffer(capacity) },
+            head: headroom,
+            length: 0,
+            headroom,
+            decided: 0,
+            ready: VecDeque::new(),
+            pending: None,
+            failed: false,
+            // SAFETY: as above; the two windows are used interchangeably.
+            spare: (!single_read).then(|| unsafe { lore_io::uninit_buffer(capacity) }),
+            base: 0,
+            read_offset: 0,
+            range_end: file_size,
+            file_size,
+            eof: false,
+            mode,
+            holes: Holes::Read,
+            _reservation: reservation,
+        }
     }
 }

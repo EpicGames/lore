@@ -65,9 +65,22 @@ async fn assert_peer_holds_every_write(peer: &StubPeer) {
     }
 }
 
+/// The destination and address of a write, which its [`WriteTarget`] borrows.
+struct UploadTarget {
+    destination: WriteDestination,
+    address: Address,
+}
+
+impl UploadTarget {
+    fn target(&self) -> WriteTarget<'_> {
+        WriteTarget::new(&self.destination, &self.address)
+    }
+}
+
 /// The guard of the upload of `target`'s content.
-fn hold_upload(target: &WriteTarget) -> UploadGuard<'_> {
-    try_acquire_upload(target).unwrap_or_else(|_| panic!("no upload of the content is in flight"))
+fn hold_upload(target: &UploadTarget) -> UploadGuard<'_> {
+    try_acquire_upload(target.target())
+        .unwrap_or_else(|_| panic!("no upload of the content is in flight"))
 }
 
 /// The target of a write of `address` in `partition` of `store` through `session`.
@@ -76,8 +89,16 @@ fn upload_target(
     store: &Arc<dyn ImmutableStore>,
     partition: Partition,
     address: Address,
-) -> WriteTarget {
-    WriteTarget::new(store.clone(), partition, address, Some(session.clone()))
+) -> UploadTarget {
+    UploadTarget {
+        destination: WriteDestination {
+            store: store.clone(),
+            partition,
+            session: Some(session.clone()),
+            writes: WriteContext::none(),
+        },
+        address,
+    }
 }
 
 /// Lands the upload `held` stands for, of `address` of [`content`] in `partition` of `store`, as
@@ -894,7 +915,7 @@ async fn outcome_of_an_upload(partition: Partition, options: WriteOptions) -> bo
         context: context(0),
     };
     let target = upload_target(&session, &store, partition, address);
-    let Err(receiver) = try_acquire_upload(&target) else {
+    let Err(receiver) = try_acquire_upload(target.target()) else {
         panic!("the write holds the upload of the content");
     };
 

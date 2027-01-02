@@ -6826,28 +6826,19 @@ impl crate::immutable_store::ImmutableStore for LocalImmutableStore {
 }
 
 impl LocalImmutableStore {
-    pub async fn verify_fragment(
+    /// Verifies the fragment `address` names in `partition`, and heals it where `heal` asks,
+    /// holding a claim on the store while it does.
+    ///
+    /// Not an `async fn`, which would hold a second copy of its arguments.
+    #[allow(clippy::manual_async_fn)]
+    pub fn verify_fragment(
         self: Arc<Self>,
         address: Address,
         partition: Partition,
         match_requested: StoreMatch,
         heal: bool,
-    ) -> Result<ImmutableStoreVerifyResult, StoreError> {
-        let Some(path) = self.path.clone() else {
-            lore_base::lore_warn!("Cannot verify fragment, no path to store");
-            return Err(StoreError::internal(
-                "Cannot verify fragment: no path to store",
-            ));
-        };
-        // Claimed like any other operation on the store's files, and to write when it may
-        // heal: a heal rewrites a bucket, and doing that unclaimed would let a reload from
-        // another operation empty the bucket underneath it.
-        let _hold = self
-            .hold(if heal { Intent::Write } else { Intent::Read })
-            .await?;
-        self.clone()
-            .verify_fragment_held(path, address, partition, match_requested, heal)
-            .await
+    ) -> impl Future<Output = Result<ImmutableStoreVerifyResult, StoreError>> {
+        async move { bodies::verify_fragment(&self, &address, &partition, match_requested, heal).await }
     }
 
     /// The body of [`Self::verify_fragment`], run under the claim that function holds.
@@ -7701,34 +7692,86 @@ pub fn create(
 /// # Errors
 ///
 /// [`StoreError`] if the store cannot be opened.
-pub async fn create_claimed(
+pub fn create_claimed(
     path: Option<impl AsRef<Path>>,
     options: ImmutableStoreCreateOptions,
     deserialize_buckets: bool,
     settings: ImmutableStoreSettings,
-) -> Result<
-    (
-        Arc<dyn crate::immutable_store::ImmutableStore>,
-        Option<StoreGuard>,
-    ),
-    StoreError,
+) -> impl Future<
+    Output = Result<
+        (
+            Arc<dyn crate::immutable_store::ImmutableStore>,
+            Option<StoreGuard>,
+        ),
+        StoreError,
+    >,
 > {
-    let path = path.as_ref();
-    let (store, opening) =
-        LocalImmutableStore::new_claimed(path.map(|path| path.as_ref().to_path_buf()), settings)
+    bodies::create_claimed(
+        path.map(|path| path.as_ref().to_path_buf()),
+        options.max_size.unwrap_or(0),
+        options.max_capacity.unwrap_or(0),
+        deserialize_buckets,
+        settings,
+    )
+}
+
+/// The bodies of [`LocalImmutableStore::verify_fragment`] and [`create_claimed`], each compiled
+/// only in this crate where debug assertions are on.
+mod bodies {
+    use super::*;
+
+    /// The body of [`LocalImmutableStore::verify_fragment`].
+    #[cfg_attr(debug_assertions, inline(never))]
+    pub async fn verify_fragment(
+        this: &Arc<LocalImmutableStore>,
+        address: &Address,
+        partition: &Partition,
+        match_requested: StoreMatch,
+        heal: bool,
+    ) -> Result<ImmutableStoreVerifyResult, StoreError> {
+        let Some(path) = this.path.clone() else {
+            lore_base::lore_warn!("Cannot verify fragment, no path to store");
+            return Err(StoreError::internal(
+                "Cannot verify fragment: no path to store",
+            ));
+        };
+        // Claimed like any other operation on the store's files, and to write when it may
+        // heal: a heal rewrites a bucket, and doing that unclaimed would let a reload from
+        // another operation empty the bucket underneath it.
+        let _hold = this
+            .hold(if heal { Intent::Write } else { Intent::Read })
+            .await?;
+        this.clone()
+            .verify_fragment_held(path, *address, *partition, match_requested, heal)
+            .await
+    }
+
+    /// The body of [`create_claimed`](super::create_claimed), with the caps of its options.
+    #[cfg_attr(debug_assertions, inline(never))]
+    pub async fn create_claimed(
+        path: Option<PathBuf>,
+        max_size: usize,
+        max_capacity: usize,
+        deserialize_buckets: bool,
+        settings: ImmutableStoreSettings,
+    ) -> Result<
+        (
+            Arc<dyn crate::immutable_store::ImmutableStore>,
+            Option<StoreGuard>,
+        ),
+        StoreError,
+    > {
+        let (store, opening) = LocalImmutableStore::new_claimed(path, settings)
             .await
             .forward::<StoreError>("Failed to create data store for repository.")?;
 
-    // Set before the bucket load below so a `deserialize_all` over-cap store can trigger.
-    store.set_gc_caps(
-        options.max_size.unwrap_or(0),
-        options.max_capacity.unwrap_or(0),
-        false,
-    );
+        // Set before the bucket load below so a `deserialize_all` over-cap store can trigger.
+        store.set_gc_caps(max_size, max_capacity, false);
 
-    if deserialize_buckets {
-        let _ = store.deserialize_all_buckets().await;
+        if deserialize_buckets {
+            let _ = store.deserialize_all_buckets().await;
+        }
+
+        Ok((store, opening))
     }
-
-    Ok((store, opening))
 }

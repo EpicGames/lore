@@ -38,6 +38,7 @@ use lore_transport::ProtocolError;
 use lore_transport::StorageSession;
 use zerocopy::IntoBytes;
 
+use crate::store_fixture::assert_holds_arguments_once;
 use crate::store_fixture::stand_in_session;
 
 mod resume;
@@ -2257,7 +2258,7 @@ async fn a_miss_never_waits_on_a_write_in_flight_to_another_store() {
     let resolved = tokio::time::timeout(
         Duration::from_secs(2),
         resolve_root(
-            store,
+            &store,
             mutable,
             partition,
             key,
@@ -5222,19 +5223,19 @@ async fn a_local_root_that_does_not_load_is_resolved_again_and_overwritten() {
         };
 
         let resolved = resolve_root(
-            store.clone(),
+            &store,
             mutable.clone(),
             partition,
             key,
             context,
             0,
             options,
-            session,
+            session.as_ref(),
         )
         .await
         .expect(label);
         let local = resolve_root(
-            store,
+            &store,
             mutable,
             partition,
             key,
@@ -5456,15 +5457,16 @@ async fn no_local_write_skips_the_store_of_a_resolved_root() {
         );
         let (store, counts) = CountingReadStore::wrap(inner);
 
+        let session = stand_in_session();
         let resolved = resolve_root(
-            store,
+            &store,
             mutable.clone(),
             partition,
             key,
             address.context,
             0,
             options.with_no_local_write(),
-            stand_in_session(),
+            session.as_ref(),
         )
         .await
         .expect("the remote resolves the key");
@@ -6135,7 +6137,7 @@ impl MappedContent {
             (
                 "resolve_root",
                 resolve_root(
-                    store.clone(),
+                    store,
                     self.mutable.clone(),
                     partition,
                     self.key,
@@ -6286,7 +6288,7 @@ async fn strict_local_reports_a_failed_load_of_a_resolved_key() {
     let mutable: Arc<dyn MutableStore> = Arc::new(FailingMutableStore);
     let resolve = |options| {
         resolve_root(
-            mapped.store.clone(),
+            &mapped.store,
             mutable.clone(),
             partition,
             mapped.key,
@@ -6339,15 +6341,16 @@ async fn strict_local_fetches_a_payload_the_local_store_fails_to_read() {
     )
     .await
     .expect("load_fragment fetches");
+    let session = stand_in_session();
     let resolved = resolve_root(
-        store,
+        &store,
         mapped.mutable.clone(),
         partition,
         mapped.key,
         address.context,
         0,
         strict,
-        stand_in_session(),
+        session.as_ref(),
     )
     .await
     .expect("resolve_root fetches");
@@ -6420,16 +6423,17 @@ async fn strict_local_with_a_session_and_no_remote_in_reach_reports_a_failed_loc
     let (store, _) =
         CountingReadStore::failing(mapped.store.clone(), StoreError::from(Disconnected));
     let strict = ReadOptions::default().with_strict_local();
+    let session = stand_in_session();
     let resolve = |options| {
         resolve_root(
-            store.clone(),
+            &store,
             mapped.mutable.clone(),
             partition,
             mapped.key,
             address.context,
             0,
             options,
-            stand_in_session(),
+            session.as_ref(),
         )
     };
 
@@ -6501,7 +6505,7 @@ async fn strict_local_still_reports_a_miss_as_address_not_found() {
         }
     }
     let unmapped = resolve_root(
-        mapped.store.clone(),
+        &mapped.store,
         mapped.mutable.clone(),
         partition,
         hash::hash_slice(b"a key the local store does not map"),
@@ -6645,15 +6649,16 @@ async fn a_resolved_root_failing_receipt_is_refused_and_not_stored() {
         let key = hash::hash_slice(label.as_bytes());
         lore_storage::test_util::serve_remote_resolved(key, address.hash, fragment, payload);
 
+        let session = stand_in_session();
         let resolved = resolve_root(
-            store.clone(),
+            &store,
             mutable.clone(),
             partition,
             key,
             address.context,
             0,
             ReadOptions::default().with_cache(),
-            stand_in_session(),
+            session.as_ref(),
         )
         .await;
 
@@ -6727,8 +6732,9 @@ async fn a_trusted_resolved_root_whose_sizes_disagree_is_refused_and_not_stored(
                 payload.clone(),
             );
 
+            let session = stand_in_session();
             let resolved = resolve_root(
-                store.clone(),
+                &store,
                 mutable.clone(),
                 partition,
                 key,
@@ -6738,7 +6744,7 @@ async fn a_trusted_resolved_root_whose_sizes_disagree_is_refused_and_not_stored(
                     decompress,
                     ..ReadOptions::default().trusting_remote().with_cache()
                 },
-                stand_in_session(),
+                session.as_ref(),
             )
             .await;
 
@@ -6773,14 +6779,14 @@ async fn remote_resolve_decodes_and_hashes_once() {
     lore_storage::test_util::reset_counts();
 
     let resolved = resolve_root(
-        store,
+        &store,
         mutable,
         partition,
         key,
         context,
         0,
         ReadOptions::default().with_cache(),
-        session,
+        session.as_ref(),
     )
     .await
     .expect("resolve the remote root");
@@ -6803,14 +6809,14 @@ async fn a_remote_resolve_without_decompress_hands_the_root_back_as_fetched() {
     lore_storage::test_util::serve_remote_resolved(key, address.hash, fragment, payload.clone());
 
     let resolved = resolve_root(
-        store,
+        &store,
         mutable,
         partition,
         key,
         context,
         0,
         ReadOptions::default().no_decompress(),
-        session,
+        session.as_ref(),
     )
     .await
     .expect("resolve the remote root");
@@ -6837,7 +6843,7 @@ async fn a_remote_resolve_over_the_cap_is_refused_and_not_stored() {
     lore_storage::test_util::serve_remote_resolved(key, address.hash, fragment, payload);
 
     let refused = resolve_root(
-        store.clone(),
+        &store,
         mutable.clone(),
         partition,
         key,
@@ -6846,7 +6852,7 @@ async fn a_remote_resolve_over_the_cap_is_refused_and_not_stored() {
         ReadOptions::default()
             .with_cache()
             .with_max_content_size(1024),
-        session,
+        session.as_ref(),
     )
     .await
     .err();
@@ -7013,14 +7019,14 @@ async fn a_refused_remote_resolve_is_retried_once() {
         let start = tokio::time::Instant::now();
 
         let Err(err) = resolve_root(
-            store.clone(),
+            &store,
             mutable.clone(),
             partition,
             key,
             context,
             0,
             ReadOptions::default(),
-            Some(session),
+            Some(&session),
         )
         .await
         else {
@@ -7050,14 +7056,14 @@ async fn a_not_connected_remote_resolve_is_retried_five_times_with_back_off() {
     let start = tokio::time::Instant::now();
 
     let Err(err) = resolve_root(
-        store,
+        &store,
         mutable,
         Partition::from([0xF6; 16]),
         key,
         Context::from([0xF6; 16]),
         0,
         ReadOptions::default(),
-        Some(session),
+        Some(&session),
     )
     .await
     else {
@@ -7193,7 +7199,7 @@ async fn a_trusted_remote_resolve_is_decoded_only_to_expand_and_never_hashed() {
         lore_storage::test_util::reset_counts();
 
         let resolved = resolve_root(
-            store,
+            &store,
             mutable,
             Partition::from([seed; 16]),
             key,
@@ -7203,7 +7209,7 @@ async fn a_trusted_remote_resolve_is_decoded_only_to_expand_and_never_hashed() {
                 decompress,
                 ..ReadOptions::default().trusting_remote()
             },
-            session,
+            session.as_ref(),
         )
         .await
         .expect("resolve the trusted remote root");
@@ -7490,7 +7496,7 @@ mod load_fragment_of_undecodable_oodle {
                 .expect("map the key locally");
 
             let Err(err) = resolve_root(
-                store,
+                &store,
                 mutable,
                 partition,
                 key,
@@ -7564,4 +7570,155 @@ mod load_fragment_of_undecodable_oodle {
 
         assert!(err.is_not_supported(), "unexpected error: {err:?}");
     }
+}
+
+/// A read holds its arguments once: its future gathers them before its body, which borrows them.
+#[tokio::test]
+async fn a_read_holds_its_arguments_once() {
+    let (_dir, store) = make_test_store().await;
+    let address = Address {
+        hash: hash::hash_slice(b"x"),
+        context: Context::from([1; 16]),
+    };
+    let arguments = RangeRead {
+        store: store.clone(),
+        partition: Partition::from([1; 16]),
+        address,
+        range: None,
+        options: ReadOptions::default(),
+        remote_session: None,
+    };
+
+    let read = read(
+        store,
+        Partition::from([1; 16]),
+        address,
+        None,
+        ReadOptions::default(),
+        None,
+    );
+    let body = lore_storage::read::test_util::read(&arguments);
+    assert_holds_arguments_once(
+        size_of_val(&read),
+        size_of_val(&body),
+        size_of::<RangeRead>(),
+    );
+}
+
+/// A read into a slice holds its arguments once.
+#[tokio::test]
+async fn a_read_into_a_slice_holds_its_arguments_once() {
+    let (_dir, store) = make_test_store().await;
+    let address = Address {
+        hash: hash::hash_slice(b"x"),
+        context: Context::from([1; 16]),
+    };
+    let mut slice = [0u8; 1];
+    let mut body_slice = [0u8; 1];
+    let mut arguments = SliceRead {
+        store: store.clone(),
+        partition: Partition::from([1; 16]),
+        address,
+        range: None,
+        slice: &mut body_slice,
+        options: ReadOptions::default(),
+        remote_session: None,
+    };
+
+    let read = read_into(
+        store,
+        Partition::from([1; 16]),
+        address,
+        None,
+        &mut slice,
+        ReadOptions::default(),
+        None,
+    );
+    let body = lore_storage::read::test_util::read_into(&mut arguments);
+    assert_holds_arguments_once(
+        size_of_val(&read),
+        size_of_val(&body),
+        size_of::<SliceRead<'_>>(),
+    );
+}
+
+/// A read into a file holds its arguments once.
+#[tokio::test]
+async fn a_read_into_a_file_holds_its_arguments_once() {
+    let (_dir, store) = make_test_store().await;
+    let address = Address {
+        hash: hash::hash_slice(b"x"),
+        context: Context::from([1; 16]),
+    };
+    let path = PathBuf::from("content");
+    let arguments = FileRead {
+        store: store.clone(),
+        partition: Partition::from([1; 16]),
+        address,
+        path: &path,
+        temp_file_extension: "tmp",
+        range: None,
+        options: ReadOptions::default(),
+        remote_session: None,
+    };
+
+    let read = read_into_file(
+        store,
+        Partition::from([1; 16]),
+        address,
+        &path,
+        "tmp",
+        None,
+        ReadOptions::default(),
+        None,
+    );
+    let body = lore_storage::read::test_util::read_into_file(&arguments);
+    assert_holds_arguments_once(
+        size_of_val(&read),
+        size_of_val(&body),
+        size_of::<FileRead<'_>>(),
+    );
+}
+
+/// A write of a whole buffer to a file holds its arguments once.
+#[tokio::test]
+async fn a_file_write_of_a_buffer_holds_its_arguments_once() {
+    let arguments = FileWrite {
+        path: PathBuf::from("content"),
+        buffer: Bytes::from_static(b"x"),
+        unbuffered: false,
+        stamped: false,
+        sync_data: false,
+    };
+
+    let write = write_all_to_file("content", Bytes::from_static(b"x"), ReadOptions::default());
+    let body = lore_storage::read::test_util::write_all_to_file(&arguments);
+    assert_holds_arguments_once(
+        size_of_val(&write),
+        size_of_val(&body),
+        size_of::<FileWrite>(),
+    );
+}
+
+/// A fragment load holds its arguments once: its future holds them before its body, which borrows
+/// them.
+#[tokio::test]
+async fn a_fragment_load_holds_its_arguments_once() {
+    let (_dir, store) = make_test_store().await;
+    let partition = Partition::from([1; 16]);
+    let address = Address {
+        hash: hash::hash_slice(b"x"),
+        context: Context::from([1; 16]),
+    };
+    let options = ReadOptions::default();
+
+    let load = load_fragment(store.clone(), partition, address, options, None);
+    let body =
+        lore_storage::read::test_util::load_fragment(&store, &partition, &address, &options, None);
+    let arguments = size_of::<Arc<dyn ImmutableStore>>()
+        + size_of::<Partition>()
+        + size_of::<Address>()
+        + size_of::<ReadOptions>()
+        + size_of::<Option<Arc<StorageSession>>>();
+    assert_holds_arguments_once(size_of_val(&load), size_of_val(&body), arguments);
 }

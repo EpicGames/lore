@@ -672,43 +672,29 @@ impl MutableStoreBucket {
     /// Loads the bucket from its file under `path`, once. This is an index load of the store:
     /// every lookup and store of a key the bucket holds waits on it, so its file operations run at
     /// the syscall pool's top priority ([`lore_io::top_priority`]).
-    pub async fn deserialize(
+    pub fn deserialize(
         &mut self,
         path: &Path,
         group_index: usize,
         bucket_index: usize,
-        _epoch_reset: bool,
+        epoch_reset: bool,
         authoritative: bool,
-    ) -> Result<(), LocalMutableStoreError> {
-        if self.deserialized {
-            return Ok(());
-        }
-
-        // Ensure only one serialization/deserialization of this bucket is happening at any given time
-        let _lock = self.serialize_lock.lock().await;
-
-        if self.deserialized {
-            return Ok(());
-        }
-
-        let path = format_bucket_path(path, group_index, bucket_index);
-
-        let (sorted_index, entry, version) =
-            lore_io::top_priority(Self::deserialize_files(path, authoritative)).await?;
-
-        self.sorted_index = sorted_index;
-        self.entry = entry;
-        self.version = version;
-        self.deserialized = true;
-
-        Ok(())
+    ) -> impl Future<Output = Result<(), LocalMutableStoreError>> {
+        bodies::deserialize(
+            self,
+            path,
+            group_index,
+            bucket_index,
+            epoch_reset,
+            authoritative,
+        )
     }
 
     /// Write the bucket to `path` as `options` asks, see
     /// [`crate::local::fan_out::write_bucket_file`].
     async fn serialize_files(
         bucket: OwnedRwLockReadGuard<MutableStoreBucket, MutableStoreBucket>,
-        group: Arc<MutableStoreGroup>,
+        group: &MutableStoreGroup,
         bucket_index: usize,
         path: PathBuf,
         options: FlushOptions,
@@ -772,34 +758,26 @@ impl MutableStoreBucket {
     ///
     /// A flagged bucket must hold its whole content, as one read from its file, redistributed by
     /// a fan-out or built by a migration does: the file written replaces the bucket's file.
-    pub async fn serialize(
+    pub fn serialize(
         bucket: OwnedRwLockReadGuard<MutableStoreBucket, MutableStoreBucket>,
         group: Arc<MutableStoreGroup>,
         path: &Path,
         group_index: usize,
         bucket_index: usize,
         options: FlushOptions,
-    ) -> Result<(), LocalMutableStoreError> {
-        // Ensure only one serialization/deserialization of this bucket is happening at any given time
-        let _lock = bucket.serialize_lock.clone().lock_owned().await;
-
-        if group.fan_out_uncommitted() {
-            return Err(LocalMutableStoreError::internal(
-                "Bucket left dirty for the uncommitted fan-out of its group",
-            ));
+    ) -> impl Future<Output = Result<(), LocalMutableStoreError>> {
+        let mut bucket = Some(bucket);
+        async move {
+            bodies::serialize(
+                &mut bucket,
+                &group,
+                path,
+                group_index,
+                bucket_index,
+                options,
+            )
+            .await
         }
-
-        // Atomically flip dirty from true to false; if it was already false another flush
-        // task has already claimed this bucket.
-        if !group.dirty[bucket_index].swap(false, atomic::Ordering::Relaxed) {
-            return Ok(());
-        }
-
-        lore_base::lore_trace!("Serialize mutable store group {group_index} bucket {bucket_index}");
-
-        let path = format_bucket_path(path, group_index, bucket_index);
-
-        Self::serialize_files(bucket, group, bucket_index, path, options).await
     }
 
     /// Serialize the bucket to its `.new` twin during a fan-out commit. Differs from the regular
@@ -833,7 +811,7 @@ impl MutableStoreBucket {
             PathBuf::from(p)
         };
 
-        Self::serialize_files(bucket, group, bucket_index, new_path, options).await
+        Self::serialize_files(bucket, &group, bucket_index, new_path, options).await
     }
 
     /// Finds the entry of `key` in `partition`. Answers the value it holds, `true` and its sorted
@@ -1270,150 +1248,22 @@ impl LocalMutableStore {
     /// [`LocalMutableStoreError`] if the store cannot be claimed, read or stamped, `Cancelled`
     /// where the call the current task serves is cancelled while it waits for the claim, see
     /// [`StoreLock::acquire_unless_cancelled`].
-    pub async fn new_claimed(
+    ///
+    /// Not an `async fn`, which would hold a second copy of its arguments.
+    #[allow(clippy::manual_async_fn)]
+    pub fn new_claimed(
         path: Option<impl AsRef<Path>>,
         settings: MutableStoreSettings,
         immutable_store: Arc<dyn ImmutableStore>,
-    ) -> Result<(Self, Option<StoreGuard>), LocalMutableStoreError> {
-        let flush_delay_seconds = settings.flush_delay_seconds;
-        let authoritative = settings.authoritative;
-        let mutable_path = path.as_ref().map(|path| {
-            let mut path = path.as_ref().to_path_buf();
-            path.push("mutable");
-            Arc::new(path)
-        });
-
-        let mut needs_upgrade = false;
-        let mut version = MutableStoreVersion::Initial;
-        let mut opening = None;
-        let lock = if let Some(path) = mutable_path.as_deref() {
-            if !path.exists() {
-                let _ = lore_io::IoDriver::global()
-                    .create_dir_all(path.as_path())
-                    .await;
-            }
-            let reuse = settings.reuse_state_across_holds;
-            let lock = match immutable_store.store_lock() {
-                Some(immutable) => StoreLock::new_within(path.as_path(), reuse, &immutable),
-                None => StoreLock::new(path.as_path(), reuse),
-            }
-            .internal("Failed to open the store's lock directory")?;
-
-            // Claimed across the probe, the version read, the stamp and the group survey
-            // below. All of them are decisions about the store's on-disk state, so another
-            // process must not rewrite it between them — and the stamp is itself a write.
-            // One claim for all of it, so the version and the groups describe one store.
-            let mut probing = lock
-                .acquire_unless_cancelled(Intent::Read)
-                .await
-                .forward::<LocalMutableStoreError>(
-                "Failed to claim the mutable store to read its version",
-            )?;
-            probing.note_refreshed();
-
-            let index_existed = std::fs::exists(path.join("index")).unwrap_or_default();
-
-            let version_path = path.join("version");
-            match lore_io::IoDriver::global()
-                .read_file_bytes(&version_path)
-                .await
-            {
-                Ok(bytes) => {
-                    let stored = bytes
-                        .as_ref()
-                        .first_chunk::<4>()
-                        .map_or_default(|value| u32::from_ne_bytes(*value));
-                    match stored {
-                        x if x == MutableStoreVersion::LazyFanOut as u32 => {
-                            version = MutableStoreVersion::LazyFanOut;
-                        }
-                        x if x == MutableStoreVersion::TypedItems as u32 => {
-                            version = MutableStoreVersion::TypedItems;
-                        }
-                        _ => {
-                            lore_base::lore_debug!(
-                                "Mutable store NOT at latest version: {version:?}"
-                            );
-                        }
-                    }
-                }
-                Err(err) if err.kind() == ErrorKind::NotFound => {}
-                Err(err) => {
-                    return Err(LocalMutableStoreError::internal_with_context(
-                        err,
-                        "reading the mutable store's version",
-                    ));
-                }
-            }
-
-            if version == MutableStoreVersion::Initial {
-                // A write claim, taken only on the branch that writes. It joins the flock
-                // the read claim above already holds, so this costs one epoch advance and
-                // no second acquisition — and an open that finds a version it recognises
-                // pays neither.
-                //
-                // Worth claiming rather than not: a `version` file holding an
-                // unrecognised value — what a newer client writes — leaves `version` at
-                // `Initial`, so every older client re-stamps it and re-flags a migration
-                // on every open. That is a repeated write, between live processes, over
-                // a store they share.
-                let _stamping = lock
-                    .acquire(Intent::Write)
-                    .await
-                    .internal("Failed to claim the mutable store to stamp its version")?;
-
-                // Pre-existing stores need migration (defer until remote is
-                // available); brand new stores write LazyFanOut directly.
-                let stored_version = if index_existed {
-                    needs_upgrade = true;
-                    version as u32
-                } else {
-                    MutableStoreVersion::LazyFanOut as u32
-                };
-                lore_io::IoDriver::global()
-                    .write_file_bytes(
-                        &version_path,
-                        bytes::Bytes::copy_from_slice(&stored_version.to_ne_bytes()),
-                        false,
-                    )
-                    .await
-                    .map_err(|err| {
-                        LocalMutableStoreError::internal_with_context(
-                            err,
-                            "Failed to upgrade mutable store",
-                        )
-                    })?;
-            }
-            opening = Some(probing);
-            Some(lock)
-        } else {
-            None
-        };
-
-        // Read under the claim taken for the version probe, whose acquisition already
-        // adopted the epoch — so the first operation does not reload what is read here.
-        let group = Self::build_groups(mutable_path.as_ref(), &settings, version).await?;
-        if let Some(lock) = lock.as_ref() {
-            for group in &group {
-                crate::local::fan_out::anchor_writes(&group.writes, lock);
-            }
+    ) -> impl Future<Output = Result<(Self, Option<StoreGuard>), LocalMutableStoreError>> {
+        async move {
+            bodies::new_claimed(
+                path.as_ref().map(AsRef::as_ref),
+                &settings,
+                &immutable_store,
+            )
+            .await
         }
-        let store = LocalMutableStore {
-            path: mutable_path,
-            lock,
-            group,
-            flush_delay_seconds,
-            needs_upgrade: AtomicBool::new(needs_upgrade),
-            authoritative,
-            background_flushes: crate::local::background_flush::BackgroundFlushes::new(
-                settings.max_parallel_background_flushes,
-                &crate::local::background_flush::MUTABLE,
-            ),
-            version,
-            settings,
-        };
-
-        Ok((store, opening.map(StoreGuard::into_span)))
     }
 
     pub fn needs_upgrade(&self) -> bool {
@@ -1464,17 +1314,11 @@ impl LocalMutableStore {
     ///
     /// [`crate::mutable_store::StoreError`] if the lock cannot be taken, or the
     /// reload a stale acquisition demands cannot read the store.
-    pub async fn hold(
+    pub fn hold(
         self: &Arc<Self>,
         intent: Intent,
-    ) -> Result<Option<Claim>, crate::immutable_store::StoreError> {
-        let Some(lock) = self.lock.as_ref() else {
-            return Ok(None);
-        };
-        if lock.covers(intent) {
-            return Ok(lock.covered(intent));
-        }
-        self.claim(intent).await.map(|guard| guard.map(Claim::Held))
+    ) -> impl Future<Output = Result<Option<Claim>, crate::immutable_store::StoreError>> + '_ {
+        bodies::hold(self, intent)
     }
 
     /// Claims this store to rewrite its files wholesale — the version migration — with a
@@ -1485,10 +1329,10 @@ impl LocalMutableStore {
     /// # Errors
     ///
     /// As [`Self::hold`].
-    pub async fn hold_to_rewrite(
+    pub fn hold_to_rewrite(
         self: &Arc<Self>,
-    ) -> Result<Option<Claim>, crate::immutable_store::StoreError> {
-        self.hold(Intent::Write).await
+    ) -> impl Future<Output = Result<Option<Claim>, crate::immutable_store::StoreError>> + '_ {
+        bodies::hold(self, Intent::Write)
     }
 
     /// Claims this store for a span of use, as
@@ -2606,4 +2450,253 @@ pub async fn create_claimed(
         .forward::<StoreError>("Failed to create data store for repository")?;
 
     Ok((Arc::new(store), opening))
+}
+
+/// The bodies of [`MutableStoreBucket`]'s `deserialize` and `serialize` and of the methods of this
+/// module that hold and create a store, each compiled only in this crate where debug assertions are
+/// on.
+mod bodies {
+    use super::*;
+
+    /// The body of [`MutableStoreBucket::deserialize`].
+    #[cfg_attr(debug_assertions, inline(never))]
+    pub async fn deserialize(
+        this: &mut MutableStoreBucket,
+        path: &Path,
+        group_index: usize,
+        bucket_index: usize,
+        _epoch_reset: bool,
+        authoritative: bool,
+    ) -> Result<(), LocalMutableStoreError> {
+        if this.deserialized {
+            return Ok(());
+        }
+
+        // Ensure only one serialization/deserialization of this bucket is happening at any given time
+        let _lock = this.serialize_lock.lock().await;
+
+        if this.deserialized {
+            return Ok(());
+        }
+
+        let path = format_bucket_path(path, group_index, bucket_index);
+
+        let (sorted_index, entry, version) =
+            lore_io::top_priority(MutableStoreBucket::deserialize_files(path, authoritative))
+                .await?;
+
+        this.sorted_index = sorted_index;
+        this.entry = entry;
+        this.version = version;
+        this.deserialized = true;
+
+        Ok(())
+    }
+
+    /// The body of [`MutableStoreBucket::serialize`], which takes the guard out of `bucket`.
+    #[cfg_attr(debug_assertions, inline(never))]
+    pub async fn serialize(
+        bucket: &mut Option<OwnedRwLockReadGuard<MutableStoreBucket, MutableStoreBucket>>,
+        group: &Arc<MutableStoreGroup>,
+        path: &Path,
+        group_index: usize,
+        bucket_index: usize,
+        options: FlushOptions,
+    ) -> Result<(), LocalMutableStoreError> {
+        let Some(serialize_lock) = bucket.as_ref().map(|bucket| bucket.serialize_lock.clone())
+        else {
+            return Err(LocalMutableStoreError::internal(
+                "mutable store bucket serialized without its guard",
+            ));
+        };
+        // Ensure only one serialization/deserialization of this bucket is happening at any given time
+        let _lock = serialize_lock.lock_owned().await;
+
+        if group.fan_out_uncommitted() {
+            return Err(LocalMutableStoreError::internal(
+                "Bucket left dirty for the uncommitted fan-out of its group",
+            ));
+        }
+
+        // Atomically flip dirty from true to false; if it was already false another flush
+        // task has already claimed this bucket.
+        if !group.dirty[bucket_index].swap(false, atomic::Ordering::Relaxed) {
+            return Ok(());
+        }
+
+        lore_base::lore_trace!("Serialize mutable store group {group_index} bucket {bucket_index}");
+
+        let path = format_bucket_path(path, group_index, bucket_index);
+
+        let Some(bucket) = bucket.take() else {
+            return Err(LocalMutableStoreError::internal(
+                "mutable store bucket serialized without its guard",
+            ));
+        };
+        MutableStoreBucket::serialize_files(bucket, group, bucket_index, path, options).await
+    }
+
+    /// The body of [`LocalMutableStore::hold`].
+    #[cfg_attr(debug_assertions, inline(never))]
+    pub async fn hold(
+        this: &Arc<LocalMutableStore>,
+        intent: Intent,
+    ) -> Result<Option<Claim>, crate::immutable_store::StoreError> {
+        let Some(lock) = this.lock.as_ref() else {
+            return Ok(None);
+        };
+        if lock.covers(intent) {
+            return Ok(lock.covered(intent));
+        }
+        this.claim(intent).await.map(|guard| guard.map(Claim::Held))
+    }
+
+    /// The body of [`LocalMutableStore::new_claimed`].
+    #[cfg_attr(debug_assertions, inline(never))]
+    pub async fn new_claimed(
+        path: Option<&Path>,
+        settings: &MutableStoreSettings,
+        immutable_store: &Arc<dyn ImmutableStore>,
+    ) -> Result<(LocalMutableStore, Option<StoreGuard>), LocalMutableStoreError> {
+        let flush_delay_seconds = settings.flush_delay_seconds;
+        let authoritative = settings.authoritative;
+        let mutable_path = path.map(|path| {
+            let mut path = path.to_path_buf();
+            path.push("mutable");
+            Arc::new(path)
+        });
+
+        let mut needs_upgrade = false;
+        let mut version = MutableStoreVersion::Initial;
+        let mut opening = None;
+        let lock = if let Some(path) = mutable_path.as_deref() {
+            if !path.exists() {
+                let _ = lore_io::IoDriver::global()
+                    .create_dir_all(path.as_path())
+                    .await;
+            }
+            let reuse = settings.reuse_state_across_holds;
+            let lock = match immutable_store.store_lock() {
+                Some(immutable) => StoreLock::new_within(path.as_path(), reuse, &immutable),
+                None => StoreLock::new(path.as_path(), reuse),
+            }
+            .internal("Failed to open the store's lock directory")?;
+
+            // Claimed across the probe, the version read, the stamp and the group survey
+            // below. All of them are decisions about the store's on-disk state, so another
+            // process must not rewrite it between them — and the stamp is itself a write.
+            // One claim for all of it, so the version and the groups describe one store.
+            let mut probing = lock
+                .acquire_unless_cancelled(Intent::Read)
+                .await
+                .forward::<LocalMutableStoreError>(
+                "Failed to claim the mutable store to read its version",
+            )?;
+            probing.note_refreshed();
+
+            let index_existed = std::fs::exists(path.join("index")).unwrap_or_default();
+
+            let version_path = path.join("version");
+            match lore_io::IoDriver::global()
+                .read_file_bytes(&version_path)
+                .await
+            {
+                Ok(bytes) => {
+                    let stored = bytes
+                        .as_ref()
+                        .first_chunk::<4>()
+                        .map_or_default(|value| u32::from_ne_bytes(*value));
+                    match stored {
+                        x if x == MutableStoreVersion::LazyFanOut as u32 => {
+                            version = MutableStoreVersion::LazyFanOut;
+                        }
+                        x if x == MutableStoreVersion::TypedItems as u32 => {
+                            version = MutableStoreVersion::TypedItems;
+                        }
+                        _ => {
+                            lore_base::lore_debug!(
+                                "Mutable store NOT at latest version: {version:?}"
+                            );
+                        }
+                    }
+                }
+                Err(err) if err.kind() == ErrorKind::NotFound => {}
+                Err(err) => {
+                    return Err(LocalMutableStoreError::internal_with_context(
+                        err,
+                        "reading the mutable store's version",
+                    ));
+                }
+            }
+
+            if version == MutableStoreVersion::Initial {
+                // A write claim, taken only on the branch that writes. It joins the flock
+                // the read claim above already holds, so this costs one epoch advance and
+                // no second acquisition — and an open that finds a version it recognises
+                // pays neither.
+                //
+                // Worth claiming rather than not: a `version` file holding an
+                // unrecognised value — what a newer client writes — leaves `version` at
+                // `Initial`, so every older client re-stamps it and re-flags a migration
+                // on every open. That is a repeated write, between live processes, over
+                // a store they share.
+                let _stamping = lock
+                    .acquire(Intent::Write)
+                    .await
+                    .internal("Failed to claim the mutable store to stamp its version")?;
+
+                // Pre-existing stores need migration (defer until remote is
+                // available); brand new stores write LazyFanOut directly.
+                let stored_version = if index_existed {
+                    needs_upgrade = true;
+                    version as u32
+                } else {
+                    MutableStoreVersion::LazyFanOut as u32
+                };
+                lore_io::IoDriver::global()
+                    .write_file_bytes(
+                        &version_path,
+                        bytes::Bytes::copy_from_slice(&stored_version.to_ne_bytes()),
+                        false,
+                    )
+                    .await
+                    .map_err(|err| {
+                        LocalMutableStoreError::internal_with_context(
+                            err,
+                            "Failed to upgrade mutable store",
+                        )
+                    })?;
+            }
+            opening = Some(probing);
+            Some(lock)
+        } else {
+            None
+        };
+
+        // Read under the claim taken for the version probe, whose acquisition already
+        // adopted the epoch — so the first operation does not reload what is read here.
+        let group =
+            LocalMutableStore::build_groups(mutable_path.as_ref(), settings, version).await?;
+        if let Some(lock) = lock.as_ref() {
+            for group in &group {
+                crate::local::fan_out::anchor_writes(&group.writes, lock);
+            }
+        }
+        let store = LocalMutableStore {
+            path: mutable_path,
+            lock,
+            group,
+            flush_delay_seconds,
+            needs_upgrade: AtomicBool::new(needs_upgrade),
+            authoritative,
+            background_flushes: crate::local::background_flush::BackgroundFlushes::new(
+                settings.max_parallel_background_flushes,
+                &crate::local::background_flush::MUTABLE,
+            ),
+            version,
+            settings: *settings,
+        };
+
+        Ok((store, opening.map(StoreGuard::into_span)))
+    }
 }

@@ -766,84 +766,24 @@ pub fn check_held<'a>(
     options: ReadOptions,
     check: &'a mut HeldCheck,
 ) -> impl Future<Output = Result<(), StorageError>> + Send + 'a {
-    async move {
-        if check.verified.contains_key(&address) {
-            return Ok(());
-        }
-        let root = describe(store, partition, address).await?;
-        if !root.list {
-            return if root.held {
-                Ok(())
-            } else {
-                Err(StorageError::from(AddressNotFound::from(address)))
-            };
-        }
-        let cancellation = CancellationCheck::current();
-        let mut levels = Vec::with_capacity(MAX_FRAGMENT_TREE_DEPTH + 1);
-        levels.push(held_level(store, partition, address, options).await?);
-        loop {
-            cancellation.check()?;
-            let depth = levels.len();
-            let Some(level) = levels.last_mut() else {
-                return Ok(());
-            };
-            let Some((entry, window, context)) = next_list_entry(level).map_err(refused)? else {
-                if !level.names_lists {
-                    require_leaves_held(store, partition, level, check).await?;
-                }
-                let verified = VerifiedList {
-                    height: level.below + 1,
-                    ..level.verified
-                };
-                check.verified.insert(level.address, verified);
-                levels.pop();
-                if let Some(parent) = levels.last_mut() {
-                    parent.below = parent.below.max(verified.height);
-                }
-                continue;
-            };
-            let child = Address {
-                context,
-                hash: entry.hash,
-            };
-            let first = entry.hash == level.checked.first.hash;
-            let verified = check.verified.get(&child).copied();
-            if let Some(verified) = verified {
-                sublist_coverage(
-                    &entry,
-                    std::slice::from_ref(&verified.first),
-                    verified.size_content as usize,
-                    &window,
-                )
-                .map_err(refused)?;
-            }
-            if depth + usize::from(verified.map_or(1, |verified| verified.height))
-                > MAX_FRAGMENT_TREE_DEPTH + 1
-            {
-                return Err(StorageError::from(InvalidArguments {
-                    reason: format!(
-                        "fragment tree recursion depth exceeded {MAX_FRAGMENT_TREE_DEPTH}"
-                    ),
-                }));
-            }
-            if let Some(verified) = verified {
-                level.below = level.below.max(verified.height);
-                continue;
-            }
-            if !first && !describe(store, partition, child).await?.list {
-                return Err(refused(leaf_among_lists(entry.offset_content)));
-            }
-            let sublevel = held_level(store, partition, child, options).await?;
-            sublist_coverage(
-                &entry,
-                sublevel.checked.references(),
-                sublevel.verified.size_content as usize,
-                &window,
-            )
-            .map_err(refused)?;
-            levels.push(sublevel);
-        }
-    }
+    let mut walk = HeldWalk {
+        store,
+        partition,
+        address,
+        options,
+        check,
+    };
+    async move { bodies::check_held(&mut walk).await }
+}
+
+/// The arguments of a [`check_held`], which its future holds and lends to its body as one
+/// reference.
+struct HeldWalk<'a> {
+    store: &'a Arc<dyn ImmutableStore>,
+    partition: Partition,
+    address: Address,
+    options: ReadOptions,
+    check: &'a mut HeldCheck,
 }
 
 /// The next entry of `level` to check, with its content window and the context its fragment is
@@ -3062,14 +3002,14 @@ pub async fn read_defragment(
 /// set, an address naming a fragment list is refused, as [`refuse_list`] says.
 #[allow(clippy::too_many_arguments)]
 async fn place_whole_leaf(
-    store: Arc<dyn ImmutableStore>,
+    store: &Arc<dyn ImmutableStore>,
     partition: Partition,
     address: Address,
     range: &Range<usize>,
     target: &mut crate::CallerBuffer,
     options: ReadOptions,
     depth: usize,
-    remote_session: Option<Arc<StorageSession>>,
+    remote_session: Option<&Arc<StorageSession>>,
     leaf: bool,
 ) -> Result<bool, StorageError> {
     if range.start != 0 {
@@ -3080,7 +3020,7 @@ async fn place_whole_leaf(
     match crate::read::read_content_into_buffer(
         store,
         partition,
-        address,
+        &address,
         target,
         options,
         crate::read::RootSource::LocalOrRemote,
@@ -3115,14 +3055,14 @@ fn read_defragment_subread(
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), StorageError>> + Send>> {
     Box::pin(async move {
         if place_whole_leaf(
-            store.clone(),
+            &store,
             partition,
             address,
             &range,
             &mut target,
             options,
             depth,
-            remote_session.clone(),
+            remote_session.as_ref(),
             leaf,
         )
         .await?
@@ -3266,4 +3206,90 @@ pub async fn open_file_write(
         file.set_len(size as u64, ()).await?;
     }
     Ok((file, unbuffered))
+}
+
+/// The body of [`check_held`], compiled only in this crate where debug assertions are on.
+mod bodies {
+    use super::*;
+
+    /// The body of [`check_held`](super::check_held).
+    #[cfg_attr(debug_assertions, inline(never))]
+    pub async fn check_held(walk: &mut HeldWalk<'_>) -> Result<(), StorageError> {
+        if walk.check.verified.contains_key(&walk.address) {
+            return Ok(());
+        }
+        let root = describe(walk.store, walk.partition, walk.address).await?;
+        if !root.list {
+            return if root.held {
+                Ok(())
+            } else {
+                Err(StorageError::from(AddressNotFound::from(walk.address)))
+            };
+        }
+        let cancellation = CancellationCheck::current();
+        let mut levels = Vec::with_capacity(MAX_FRAGMENT_TREE_DEPTH + 1);
+        levels.push(held_level(walk.store, walk.partition, walk.address, walk.options).await?);
+        loop {
+            cancellation.check()?;
+            let depth = levels.len();
+            let Some(level) = levels.last_mut() else {
+                return Ok(());
+            };
+            let Some((entry, window, context)) = next_list_entry(level).map_err(refused)? else {
+                if !level.names_lists {
+                    require_leaves_held(walk.store, walk.partition, level, walk.check).await?;
+                }
+                let verified = VerifiedList {
+                    height: level.below + 1,
+                    ..level.verified
+                };
+                walk.check.verified.insert(level.address, verified);
+                levels.pop();
+                if let Some(parent) = levels.last_mut() {
+                    parent.below = parent.below.max(verified.height);
+                }
+                continue;
+            };
+            let child = Address {
+                context,
+                hash: entry.hash,
+            };
+            let first = entry.hash == level.checked.first.hash;
+            let verified = walk.check.verified.get(&child).copied();
+            if let Some(verified) = verified {
+                sublist_coverage(
+                    &entry,
+                    std::slice::from_ref(&verified.first),
+                    verified.size_content as usize,
+                    &window,
+                )
+                .map_err(refused)?;
+            }
+            if depth + usize::from(verified.map_or(1, |verified| verified.height))
+                > MAX_FRAGMENT_TREE_DEPTH + 1
+            {
+                return Err(StorageError::from(InvalidArguments {
+                    reason: format!(
+                        "fragment tree recursion depth exceeded {MAX_FRAGMENT_TREE_DEPTH}"
+                    ),
+                }));
+            }
+            if let Some(verified) = verified {
+                level.below = level.below.max(verified.height);
+                continue;
+            }
+            if !first && !describe(walk.store, walk.partition, child).await?.list {
+                return Err(refused(leaf_among_lists(entry.offset_content)));
+            }
+            let sublevel = held_level(walk.store, walk.partition, child, walk.options).await?;
+            sublist_coverage(
+                &entry,
+                sublevel.checked.references(),
+                sublevel.verified.size_content as usize,
+                &window,
+            )
+            .map_err(refused)?;
+            levels.push(sublevel);
+        }
+    }
 }

@@ -478,6 +478,7 @@ pub fn sanitise_fragment_behavior_flags(fragment: &mut Fragment) -> BehaviorFlag
 /// capability and asking about one address is the degenerate case of it; this is a free function
 /// rather than a trait method so no store can override it and reintroduce the divergence between
 /// asking about one address and asking about several.
+#[cfg_attr(debug_assertions, inline(never))]
 pub async fn query_one(
     store: &Arc<dyn ImmutableStore>,
     partition: Partition,
@@ -509,14 +510,9 @@ pub async fn query_one(
 #[allow(clippy::manual_async_fn)]
 pub fn claim_for_task(
     store: &Arc<dyn ImmutableStore>,
-    joined: Option<StoreGuard>,
+    mut joined: Option<StoreGuard>,
 ) -> impl Future<Output = Option<StoreGuard>> + '_ {
-    async move {
-        if joined.is_some() {
-            return joined;
-        }
-        store.clone().hold_for_task().await.ok().flatten()
-    }
+    async move { bodies::claim_for_task(store, &mut joined).await }
 }
 
 /// What a store keeps for a correlation id while the hold lives, given up as it drops.
@@ -943,4 +939,22 @@ pub struct CopyBehavior {
     /// store fanning out on its own behalf can otherwise send the copy back to the region it came
     /// from.
     pub do_not_replicate: bool,
+}
+
+/// The body of [`claim_for_task`], compiled only in this crate where debug assertions are on.
+mod bodies {
+    use super::*;
+
+    /// The body of [`claim_for_task`](super::claim_for_task), which takes the guard out of
+    /// `joined` where it answers it.
+    #[cfg_attr(debug_assertions, inline(never))]
+    pub async fn claim_for_task(
+        store: &Arc<dyn ImmutableStore>,
+        joined: &mut Option<StoreGuard>,
+    ) -> Option<StoreGuard> {
+        if joined.is_some() {
+            return joined.take();
+        }
+        store.clone().hold_for_task().await.ok().flatten()
+    }
 }
