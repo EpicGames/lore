@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
+// SPDX-FileCopyrightText: 2026 wraith321
 // SPDX-License-Identifier: MIT
 use std::pin::Pin;
 use std::sync::Arc;
@@ -7,7 +8,6 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
-use dashmap::DashMap;
 use lore_base::types::Address;
 use lore_base::types::Context;
 use lore_base::types::Fragment;
@@ -21,6 +21,8 @@ use lore_proto::lore::storage::v1::storage_service_server::StorageServiceServer;
 use lore_transport::auth::AuthEndpoint;
 use lore_transport::error::ProtocolError;
 use lore_transport::grpc::storage_client::*;
+use lore_transport::traits::Storage;
+use tokio::sync::Semaphore;
 use tokio_stream::Stream;
 use tokio_stream::StreamExt;
 use tonic::Request;
@@ -55,11 +57,14 @@ enum KillMode {
 
 /// Kills the first `Get` stream it accepts, then serves every later stream normally. Records the
 /// target context of each copy it reads, and answers a copy after [`COPY_DELAY`].
+/// Each request loop that finishes adds one permit to `ended`.
+#[derive(Clone)]
 struct StreamKillingServer {
     accepted: Arc<AtomicUsize>,
     requests_read: Arc<AtomicUsize>,
     kill_mode: KillMode,
     copied: Arc<Mutex<Vec<Bytes>>>,
+    ended: Arc<Semaphore>,
 }
 
 /// How long the test server holds a copy before answering it, long enough for a concurrent
@@ -69,6 +74,18 @@ const COPY_DELAY: std::time::Duration = std::time::Duration::from_millis(20);
 type ResponseStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send>>;
 
 impl StreamKillingServer {
+    /// Wait for the server to observe the ends of `count` request streams.
+    async fn wait_for_stream_ends(&self, count: u32) {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            self.ended.acquire_many(count),
+        )
+        .await
+        .expect("the stopped session's request streams must end")
+        .expect("the server keeps the semaphore open")
+        .forget();
+    }
+
     /// The answer to a unary request: the code of [`KillMode::RefuseUnary`], else `Unimplemented`.
     fn unary_answer(&self) -> Status {
         match self.kill_mode {
@@ -95,6 +112,7 @@ impl StorageServiceV1 for StreamKillingServer {
             return Err(Status::unavailable("refusing the first open"));
         }
         let mut requests = request.into_inner();
+        let ended = self.ended.clone();
         let requests_read = self.requests_read.clone();
 
         let stream = async_stream::stream! {
@@ -116,15 +134,12 @@ impl StorageServiceV1 for StreamKillingServer {
                 };
                 yield Ok(storage_v1::GetResponse {
                     address: Some(address),
-                    fragment: Some(model_v1::Fragment {
-                        flags: 0,
-                        size_payload: TEST_PAYLOAD.len() as u32,
-                        size_content: TEST_PAYLOAD.len() as u64,
-                    }),
+                    fragment: Some(test_fragment()),
                     payload: Bytes::from_static(TEST_PAYLOAD),
                     status: Some(status),
                 });
             }
+            ended.add_permits(1);
         };
 
         Ok(Response::new(Box::pin(stream) as Self::GetStream))
@@ -134,9 +149,22 @@ impl StorageServiceV1 for StreamKillingServer {
 
     async fn get_metadata(
         &self,
-        _request: Request<Streaming<model_v1::Address>>,
+        request: Request<Streaming<model_v1::Address>>,
     ) -> Result<Response<Self::GetMetadataStream>, Status> {
-        Err(Status::unimplemented("not used by this test"))
+        let mut requests = request.into_inner();
+        let ended = self.ended.clone();
+        let stream = async_stream::stream! {
+            while let Some(Ok(address)) = requests.next().await {
+                yield Ok(storage_v1::GetResponse {
+                    address: Some(address),
+                    fragment: Some(test_fragment()),
+                    payload: Bytes::new(),
+                    status: Some(model_v1::ItemStatus::ok()),
+                });
+            }
+            ended.add_permits(1);
+        };
+        Ok(Response::new(Box::pin(stream) as Self::GetMetadataStream))
     }
 
     type GetResolvedStream = ResponseStream<storage_v1::GetResolvedResponse>;
@@ -146,13 +174,18 @@ impl StorageServiceV1 for StreamKillingServer {
         request: Request<Streaming<storage_v1::GetResolvedRequest>>,
     ) -> Result<Response<Self::GetResolvedStream>, Status> {
         let mut requests = request.into_inner();
+        let ended = self.ended.clone();
         let stream = async_stream::stream! {
             while let Some(Ok(req)) = requests.next().await {
                 yield Ok(storage_v1::GetResolvedResponse {
                     request_id: req.request_id,
+                    resolved: Bytes::from_static(&[0x22; 32]),
+                    fragment: Some(test_fragment()),
+                    payload: Bytes::from_static(TEST_PAYLOAD),
                     ..Default::default()
                 });
             }
+            ended.add_permits(1);
         };
         Ok(Response::new(Box::pin(stream) as Self::GetResolvedStream))
     }
@@ -164,6 +197,7 @@ impl StorageServiceV1 for StreamKillingServer {
         request: Request<Streaming<storage_v1::PutResolvedRequest>>,
     ) -> Result<Response<Self::PutResolvedStream>, Status> {
         let mut requests = request.into_inner();
+        let ended = self.ended.clone();
         let stream = async_stream::stream! {
             while let Some(Ok(req)) = requests.next().await {
                 yield Ok(storage_v1::PutResolvedResponse {
@@ -171,6 +205,7 @@ impl StorageServiceV1 for StreamKillingServer {
                     ..Default::default()
                 });
             }
+            ended.add_permits(1);
         };
         Ok(Response::new(Box::pin(stream) as Self::PutResolvedStream))
     }
@@ -182,6 +217,7 @@ impl StorageServiceV1 for StreamKillingServer {
         request: Request<Streaming<storage_v1::PutRequest>>,
     ) -> Result<Response<Self::PutStream>, Status> {
         let mut requests = request.into_inner();
+        let ended = self.ended.clone();
         let stream = async_stream::stream! {
             while let Some(Ok(req)) = requests.next().await {
                 yield Ok(storage_v1::PutResponse {
@@ -189,6 +225,7 @@ impl StorageServiceV1 for StreamKillingServer {
                     status: None,
                 });
             }
+            ended.add_permits(1);
         };
         Ok(Response::new(Box::pin(stream) as Self::PutStream))
     }
@@ -201,6 +238,7 @@ impl StorageServiceV1 for StreamKillingServer {
     ) -> Result<Response<Self::CopyStream>, Status> {
         let copied = self.copied.clone();
         let mut requests = request.into_inner();
+        let ended = self.ended.clone();
         let stream = async_stream::stream! {
             while let Some(Ok(req)) = requests.next().await {
                 copied.lock().unwrap().push(req.target_context.clone());
@@ -211,6 +249,7 @@ impl StorageServiceV1 for StreamKillingServer {
                     status: None,
                 });
             }
+            ended.add_permits(1);
         };
         Ok(Response::new(Box::pin(stream) as Self::CopyStream))
     }
@@ -251,12 +290,20 @@ impl StorageServiceV1 for StreamKillingServer {
     }
 }
 
-fn test_context() -> GrpcSessionContext {
-    GrpcSessionContext {
-        partition: Partition::from(Context::from([0x11u8; 16])),
-        correlation_id: "rotation-test".to_string(),
-        auth_token: String::new(),
+fn test_fragment() -> model_v1::Fragment {
+    model_v1::Fragment {
+        flags: 0,
+        size_payload: TEST_PAYLOAD.len() as u32,
+        size_content: TEST_PAYLOAD.len() as u64,
     }
+}
+
+fn test_context() -> Arc<GrpcSessionContext> {
+    Arc::new(GrpcSessionContext::new(
+        Partition::from(Context::from([0x11u8; 16])),
+        "rotation-test".to_string(),
+        String::new(),
+    ))
 }
 
 /// Stand up a `StorageService` talking to a `StreamKillingServer`, and hand back the
@@ -264,61 +311,121 @@ fn test_context() -> GrpcSessionContext {
 async fn start_test_service(
     kill_mode: KillMode,
 ) -> (StorageService, Arc<AtomicUsize>, Arc<AtomicUsize>) {
-    let (connection, accepted, requests_read, _) = start_test_connection(kill_mode).await;
-    (StorageService::new(connection), accepted, requests_read)
+    let (connection, server) = start_test_connection(kill_mode).await;
+    (
+        StorageService::new(connection),
+        server.accepted,
+        server.requests_read,
+    )
 }
 
 /// Stand up a `StorageService` over the test server, and hand back the target contexts of the
 /// copies the server reads.
 async fn start_copy_service() -> (StorageService, Arc<Mutex<Vec<Bytes>>>) {
-    let (connection, _, _, copied) = start_test_connection(KillMode::CleanEnd).await;
-    (StorageService::new(connection), copied)
+    let (connection, server) = start_test_connection(KillMode::CleanEnd).await;
+    (StorageService::new(connection), server.copied)
 }
 
-/// A storage client over `connection`, with session 0 open.
-fn storage_over(
+/// A storage client over `connection` and the ID of an open session.
+async fn storage_over(
     connection: &Arc<lore_transport::grpc::GRPCConnection>,
-) -> lore_transport::grpc::GRPCStorage {
-    let storage = lore_transport::grpc::GRPCStorage {
-        connection: connection.clone(),
-        client: StorageService::new(connection.clone()),
-        auth_endpoint: AuthEndpoint::none(),
-        identity: String::new(),
-        credentials: Arc::new(lore_transport::connection::SuppliedCredentials::default()),
-        session_counter: std::sync::atomic::AtomicU32::new(1),
-        sessions: DashMap::new(),
-    };
-    storage.sessions.insert(0, Arc::new(test_context()));
-    storage
+) -> (Arc<dyn Storage>, u32) {
+    let ctx = test_context();
+    let storage = lore_transport::grpc::storage_client(
+        connection.clone(),
+        &AuthEndpoint::none(),
+        "",
+        ctx.partition,
+        &Arc::new(lore_transport::connection::SuppliedCredentials::default()),
+    )
+    .await
+    .expect("storage client");
+    let session = storage
+        .session_start(ctx.partition, &ctx.correlation_id)
+        .await
+        .expect("start session");
+    (storage, session)
 }
 
-/// The same server and a connection over it, for tests that drive the connection directly
-/// rather than through a storage client.
+/// Return the connection and the server that records its requests.
 async fn start_test_connection(
     kill_mode: KillMode,
 ) -> (
     Arc<lore_transport::grpc::GRPCConnection>,
-    Arc<AtomicUsize>,
-    Arc<AtomicUsize>,
-    Arc<Mutex<Vec<Bytes>>>,
+    StreamKillingServer,
 ) {
-    let accepted = Arc::new(AtomicUsize::new(0));
-    let requests_read = Arc::new(AtomicUsize::new(0));
-    let copied = Arc::new(Mutex::new(vec![]));
-
     let server = StreamKillingServer {
-        accepted: accepted.clone(),
-        requests_read: requests_read.clone(),
+        accepted: Arc::default(),
+        requests_read: Arc::default(),
         kill_mode,
-        copied: copied.clone(),
+        copied: Arc::default(),
+        ended: Arc::new(Semaphore::new(0)),
     };
-    let (addr, channel) = super::serve_logged(Routes::new(StorageServiceServer::new(server))).await;
+    let (addr, channel) =
+        super::serve_logged(Routes::new(StorageServiceServer::new(server.clone()))).await;
 
     let connection = Arc::new(lore_transport::grpc::GRPCConnection::for_test(
         format!("http://{addr}").parse().expect("test url"),
         channel,
     ));
-    (connection, accepted, requests_read, copied)
+    (connection, server)
+}
+
+/// Removing a session must end all six request streams at the server, even while the
+/// client reuses another session's stream on the same connection.
+#[tokio::test]
+async fn removing_a_session_ends_its_storage_streams() {
+    let (connection, server) = start_test_connection(KillMode::CleanEnd).await;
+    let (service, first) = storage_over(&connection).await;
+    let ctx = test_context();
+    let address = Address::zero_context_hash(Hash::from([0x22; 32]));
+    let target = Context::from([0x33; 16]);
+
+    let (_, payload) = service.get(first, &address).await.expect("get");
+    let fragment = service
+        .get_metadata(first, &address)
+        .await
+        .expect("get metadata");
+    service
+        .put(first, address, fragment, Some(payload))
+        .await
+        .expect("put");
+    service
+        .copy(first, ctx.partition, address, target)
+        .await
+        .expect("copy");
+    let (_, fragment, payload) = service
+        .get_resolved(first, &address.hash, &address.context, 0)
+        .await
+        .expect("get resolved");
+    service
+        .put_resolved(first, &address.hash, address, fragment, Some(payload))
+        .await
+        .expect("put resolved");
+
+    let second = service
+        .session_start(ctx.partition, "second")
+        .await
+        .expect("start second session");
+    service.get(second, &address).await.expect("second session");
+    let opened = server.accepted.load(Ordering::SeqCst);
+    assert_eq!(server.ended.available_permits(), 0);
+    service
+        .session_stop(first)
+        .await
+        .expect("stop the first session");
+    server.wait_for_stream_ends(6).await;
+
+    let (_, payload) = service
+        .get(second, &address)
+        .await
+        .expect("second session still open");
+    assert_eq!(payload.as_ref(), TEST_PAYLOAD);
+    assert_eq!(
+        server.accepted.load(Ordering::SeqCst),
+        opened,
+        "the second session must reuse its Get stream"
+    );
 }
 
 /// Drive one `get` against a server that kills its first stream, and report how many
@@ -401,6 +508,32 @@ async fn concurrent_requests_share_one_replacement_stream() {
     );
 }
 
+/// Several operations can hold a session context across a reconnect when the session
+/// stops. Their retries must share one stream and release it after the last answer.
+#[tokio::test]
+async fn retries_after_stop_share_one_temporary_stream() {
+    let (connection, server) = start_test_connection(KillMode::CleanEnd).await;
+    let service = StorageService::new(connection);
+    let ctx = test_context();
+    let addresses: Vec<_> = (0..16u8)
+        .map(|i| Address::zero_context_hash(Hash::from([i; 32])))
+        .collect();
+    service.get(0, &ctx, &addresses[0]).await.expect("warm up");
+    let opened = server.accepted.load(Ordering::SeqCst);
+    let pending: Vec<_> = addresses
+        .iter()
+        .map(|addr| service.get(0, &ctx, addr))
+        .collect();
+
+    service.remove_session_streams(0, &ctx);
+    server.wait_for_stream_ends(1).await;
+    for result in futures::future::join_all(pending).await {
+        assert_eq!(result.expect("retried read").1.as_ref(), TEST_PAYLOAD);
+    }
+    assert_eq!(server.accepted.load(Ordering::SeqCst), opened + 1);
+    server.wait_for_stream_ends(1).await;
+}
+
 /// Concurrent requests for one address ride a single round trip.
 ///
 /// `register` returns false for later waiters on a key so they attach to the request already
@@ -446,7 +579,7 @@ async fn concurrent_requests_for_one_address_coalesce() {
 /// rebuilt would leave it N higher.
 #[tokio::test]
 async fn concurrent_reconnects_rebuild_the_channel_once() {
-    let (connection, _, _, _) = start_test_connection(KillMode::CleanEnd).await;
+    let (connection, _) = start_test_connection(KillMode::CleanEnd).await;
     let epoch_before = connection.reconnect.load(Ordering::Relaxed);
 
     let results = futures::future::join_all((0..8).map(|_| {
@@ -584,16 +717,14 @@ async fn a_refused_open_does_not_poison_the_cached_stream() {
 /// happened rather than the first attempt merely being retried.
 #[tokio::test]
 async fn a_storage_operation_recovers_across_a_reconnect() {
-    use lore_transport::traits::Storage;
-
-    let (connection, accepted, _, _) = start_test_connection(KillMode::RefuseFirstOpen).await;
+    let (connection, server) = start_test_connection(KillMode::RefuseFirstOpen).await;
     let epoch_before = connection.reconnect.load(Ordering::SeqCst);
 
-    let storage = storage_over(&connection);
+    let (storage, session) = storage_over(&connection).await;
 
     let address = Address::zero_context_hash(Hash::from([0x66u8; 32]));
     let (fragment, payload) = storage
-        .get(0, &address)
+        .get(session, &address)
         .await
         .expect("the operation must recover once the channel is rebuilt");
 
@@ -605,7 +736,7 @@ async fn a_storage_operation_recovers_across_a_reconnect() {
         "recovery must have gone through a real reconnect",
     );
     assert_eq!(
-        accepted.load(Ordering::SeqCst),
+        server.accepted.load(Ordering::SeqCst),
         2,
         "one refused open, then one on the rebuilt channel",
     );
@@ -708,14 +839,13 @@ async fn copies_to_one_target_coalesce() {
 
 /// A storage operation of a cancelled call whose reconnect waits for the reconnect permit runs to
 /// its end: the store reads' reconnect takes no cancel, and the operation succeeds on the rebuilt
-/// channel once the permit is free.
+/// channel once the permit is free. On session stop an idle stream must end before the
+/// retry can proceed, and the retry must release its own stream when it finishes.
 #[tokio::test]
 async fn a_storage_operation_reconnects_to_its_end_in_a_cancelled_call() {
-    use lore_transport::traits::Storage;
-
-    let (connection, accepted, _, _) = start_test_connection(KillMode::RefuseFirstOpen).await;
+    let (connection, server) = start_test_connection(KillMode::RefuseFirstOpen).await;
     let epoch_before = connection.reconnect.load(Ordering::SeqCst);
-    let storage = Arc::new(storage_over(&connection));
+    let (storage, session) = storage_over(&connection).await;
     let reconnecting = connection
         .reconnector
         .acquire()
@@ -724,20 +854,30 @@ async fn a_storage_operation_reconnects_to_its_end_in_a_cancelled_call() {
     let call = lore_base::cancellation::Cancellation::new();
     call.cancel();
 
+    let address = Address::zero_context_hash(Hash::from([0x66u8; 32]));
+    storage
+        .get_metadata(session, &address)
+        .await
+        .expect("warm the metadata stream");
     let fetched = lore_base::lore_spawn!({
         let (call, storage) = (call.clone(), storage.clone());
         async move {
-            let address = Address::zero_context_hash(Hash::from([0x66u8; 32]));
-            lore_base::cancellation::test_util::on_call(&call, storage.get(0, &address))
+            lore_base::cancellation::test_util::on_call(&call, storage.get(session, &address))
                 .await
                 .map(|(_, payload)| payload)
         }
     });
     crate::quic::storage_service::test_server::wait_until(
-        || accepted.load(Ordering::SeqCst) == 1,
+        || server.accepted.load(Ordering::SeqCst) == 1,
         "the refused open reaches the server",
     )
     .await;
+    storage
+        .session_stop(session)
+        .await
+        .expect("stop the session");
+    // A peer may need the idle stream's slot to accept the retry.
+    server.wait_for_stream_ends(1).await;
     drop(reconnecting);
 
     let payload = fetched
@@ -749,4 +889,13 @@ async fn a_storage_operation_reconnects_to_its_end_in_a_cancelled_call() {
         connection.reconnect.load(Ordering::SeqCst),
         epoch_before + 1
     );
+    server.wait_for_stream_ends(1).await;
+    let opens = server.accepted.load(Ordering::SeqCst);
+    assert!(
+        storage
+            .get(session, &address)
+            .await
+            .is_err_and(|e| e.is_internal())
+    );
+    assert_eq!(server.accepted.load(Ordering::SeqCst), opens);
 }

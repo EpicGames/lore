@@ -1,10 +1,13 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
+// SPDX-FileCopyrightText: 2026 wraith321
 // SPDX-License-Identifier: MIT
 use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::collections::hash_map::Entry;
 use std::str::FromStr;
 use std::sync::Arc;
+use std::sync::OnceLock;
+use std::sync::Weak;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
@@ -70,11 +73,37 @@ const INFLIGHT_COMMAND_LIMIT: usize = 10000;
 const MAX_STREAM_REISSUES: usize = 8;
 
 /// Session context for gRPC metadata injection. Cached at `session_start` time.
-#[derive(Clone)]
 pub struct GrpcSessionContext {
     pub partition: Partition,
     pub correlation_id: String,
     pub auth_token: String,
+    stopped: OnceLock<parking_lot::Mutex<StoppedStreams>>,
+}
+
+impl GrpcSessionContext {
+    /// Metadata and stream lifetime shared by the operations of one session.
+    pub fn new(partition: Partition, correlation_id: String, auth_token: String) -> Self {
+        Self {
+            partition,
+            correlation_id,
+            auth_token,
+            stopped: OnceLock::new(),
+        }
+    }
+}
+
+/// Operations already in flight when the session stops can still retry together.
+/// Weak handles let the last such request close its stream without another stop.
+#[derive(Default)]
+struct StoppedStreams {
+    get: Weak<StreamState<Address, (model_v1::Fragment, Bytes)>>,
+    get_metadata: Weak<StreamState<Address, (model_v1::Fragment, Bytes)>>,
+    put: Weak<StreamState<storage_v1::PutRequest, ()>>,
+    copy: Weak<StreamState<storage_v1::CopyRequest, ()>>,
+    get_resolved:
+        Weak<StreamState<storage_v1::GetResolvedRequest, Arc<storage_v1::GetResolvedResponse>>>,
+    put_resolved:
+        Weak<StreamState<storage_v1::PutResolvedRequest, Arc<storage_v1::PutResolvedResponse>>>,
 }
 
 /// Which streaming RPC a cached stream belongs to.
@@ -116,6 +145,14 @@ type StreamItem<K, S> = (K, oneshot::Sender<Result<S, ProtocolError>>);
 struct StreamState<K, S> {
     sender: mpsc::Sender<StreamItem<K, S>>,
     opened: AtomicBool,
+}
+
+impl<K, S> StreamState<K, S> {
+    /// Mark the RPC open and release the reader's handle. Keeping its sender while
+    /// reading responses would keep the request stream open after session removal.
+    fn mark_open(self: Arc<Self>) {
+        self.opened.store(true, Ordering::Relaxed);
+    }
 }
 
 type StreamHandle<K, S> = Arc<StreamState<K, S>>;
@@ -355,8 +392,7 @@ async fn pump_responses<R>(
 
 /// The hot path is a single `DashMap` read plus an `Arc` clone — no write lock and no second
 /// level of indirection. A dead stream announces itself by failing the send, so nothing polls
-/// for liveness and the reader tasks never touch this map: the request path is its only
-/// mutator, which is what makes rotation race-free.
+/// for liveness. Only requests and session shutdown change the map.
 struct StreamCache<K, S> {
     streams: DashMap<(u32, Verb), StreamHandle<K, S>>,
 }
@@ -391,6 +427,8 @@ impl<K: Clone, S> StreamCache<K, S> {
         &self,
         key: (u32, Verb),
         failed: Option<&StreamHandle<K, S>>,
+        ctx: &GrpcSessionContext,
+        slot: impl FnOnce(&mut StoppedStreams) -> &mut Weak<StreamState<K, S>>,
         spawn: impl FnOnce() -> StreamHandle<K, S>,
     ) -> StreamHandle<K, S> {
         use dashmap::mapref::entry::Entry;
@@ -411,6 +449,21 @@ impl<K: Clone, S> StreamCache<K, S> {
                 fresh
             }
             Entry::Vacant(vacant) => {
+                // Stop publishes the weak slots before removing this key under
+                // the same shard lock. A retry after removal must use those slots.
+                if let Some(stopped) = ctx.stopped.get() {
+                    drop(vacant);
+                    let mut streams = stopped.lock();
+                    let weak = slot(&mut streams);
+                    if let Some(current) = weak.upgrade()
+                        && failed.is_none_or(|old| !Arc::ptr_eq(&current, old))
+                    {
+                        return current;
+                    }
+                    let fresh = spawn();
+                    *weak = Arc::downgrade(&fresh);
+                    return fresh;
+                }
                 let fresh = spawn();
                 vacant.insert(fresh.clone());
                 fresh
@@ -437,8 +490,10 @@ impl<K: Clone, S> StreamCache<K, S> {
     async fn request(
         &self,
         key: (u32, Verb),
+        ctx: &Arc<GrpcSessionContext>,
         payload: K,
-        spawn: impl Fn() -> StreamHandle<K, S>,
+        slot: impl Fn(&mut StoppedStreams) -> &mut Weak<StreamState<K, S>>,
+        spawn: impl Fn(&Arc<GrpcSessionContext>) -> StreamHandle<K, S>,
     ) -> Result<S, ProtocolError> {
         let mut failed: Option<StreamHandle<K, S>> = None;
 
@@ -449,7 +504,7 @@ impl<K: Clone, S> StreamCache<K, S> {
                     // `rotate` write-locks the shard this read guard holds, so keeping the
                     // guard here self-deadlocks.
                     drop(entry);
-                    self.rotate(key, failed.as_ref(), &spawn)
+                    self.rotate(key, failed.as_ref(), ctx, &slot, || spawn(ctx))
                 }
             };
 
@@ -550,8 +605,9 @@ impl StorageService {
         }
     }
 
-    /// Remove streams for a session. Dropping the senders terminates the stream tasks.
-    pub fn remove_session_streams(&self, session_id: u32) {
+    /// Release idle streams now and keep in-flight requests from caching replacements.
+    pub fn remove_session_streams(&self, session_id: u32, ctx: &GrpcSessionContext) {
+        ctx.stopped.get_or_init(Default::default);
         self.get_streams.remove(session_id, Verb::Get);
         self.get_streams.remove(session_id, Verb::GetMetadata);
         self.put_streams.remove(session_id, Verb::Put);
@@ -565,7 +621,7 @@ impl StorageService {
     pub async fn get(
         &self,
         session_id: u32,
-        ctx: &GrpcSessionContext,
+        ctx: &Arc<GrpcSessionContext>,
         address: &Address,
     ) -> Result<(Fragment, Bytes), ProtocolError> {
         lore_debug!("gRPC get fragment: {}", address);
@@ -578,9 +634,13 @@ impl StorageService {
 
         let (fragment, payload) = self
             .get_streams
-            .request((session_id, Verb::Get), *address, || {
-                self.spawn_get_stream(ctx)
-            })
+            .request(
+                (session_id, Verb::Get),
+                ctx,
+                *address,
+                |streams| &mut streams.get,
+                |ctx| self.spawn_get_stream(ctx),
+            )
             .await?;
 
         let fragment = Fragment {
@@ -618,7 +678,7 @@ impl StorageService {
     pub async fn get_metadata(
         &self,
         session_id: u32,
-        ctx: &GrpcSessionContext,
+        ctx: &Arc<GrpcSessionContext>,
         address: &Address,
     ) -> Result<Fragment, ProtocolError> {
         lore_debug!("gRPC get_metadata fragment: {}", address);
@@ -631,9 +691,13 @@ impl StorageService {
 
         let (fragment, _payload) = self
             .get_streams
-            .request((session_id, Verb::GetMetadata), *address, || {
-                self.spawn_get_metadata_stream(ctx)
-            })
+            .request(
+                (session_id, Verb::GetMetadata),
+                ctx,
+                *address,
+                |streams| &mut streams.get_metadata,
+                |ctx| self.spawn_get_metadata_stream(ctx),
+            )
             .await?;
 
         let fragment = Fragment {
@@ -655,7 +719,7 @@ impl StorageService {
     pub async fn put(
         &self,
         session_id: u32,
-        ctx: &GrpcSessionContext,
+        ctx: &Arc<GrpcSessionContext>,
         address: Address,
         fragment: Fragment,
         payload: Option<Bytes>,
@@ -675,9 +739,13 @@ impl StorageService {
         };
 
         self.put_streams
-            .request((session_id, Verb::Put), request, || {
-                self.spawn_put_stream(ctx)
-            })
+            .request(
+                (session_id, Verb::Put),
+                ctx,
+                request,
+                |streams| &mut streams.put,
+                |ctx| self.spawn_put_stream(ctx),
+            )
             .await
     }
 
@@ -741,7 +809,7 @@ impl StorageService {
     pub async fn copy(
         &self,
         session_id: u32,
-        ctx: &GrpcSessionContext,
+        ctx: &Arc<GrpcSessionContext>,
         source_partition: Partition,
         source_address: Address,
         target_context: Context,
@@ -766,9 +834,13 @@ impl StorageService {
         };
 
         self.copy_streams
-            .request((session_id, Verb::Copy), request, || {
-                self.spawn_copy_stream(ctx)
-            })
+            .request(
+                (session_id, Verb::Copy),
+                ctx,
+                request,
+                |streams| &mut streams.copy,
+                |ctx| self.spawn_copy_stream(ctx),
+            )
             .await
     }
 
@@ -866,7 +938,7 @@ impl StorageService {
     pub async fn get_resolved(
         &self,
         session_id: u32,
-        ctx: &GrpcSessionContext,
+        ctx: &Arc<GrpcSessionContext>,
         key: &Hash,
         context: &Context,
         flags: u32,
@@ -895,9 +967,13 @@ impl StorageService {
 
         let res = self
             .get_resolved_streams
-            .request((session_id, Verb::GetResolved), request, || {
-                self.spawn_get_resolved_stream(ctx)
-            })
+            .request(
+                (session_id, Verb::GetResolved),
+                ctx,
+                request,
+                |streams| &mut streams.get_resolved,
+                |ctx| self.spawn_get_resolved_stream(ctx),
+            )
             .await?;
 
         if res.resolved.len() != size_of::<Hash>() {
@@ -943,7 +1019,7 @@ impl StorageService {
     pub async fn put_resolved(
         &self,
         session_id: u32,
-        ctx: &GrpcSessionContext,
+        ctx: &Arc<GrpcSessionContext>,
         key: &Hash,
         address: Address,
         fragment: Fragment,
@@ -970,16 +1046,20 @@ impl StorageService {
             .internal("permit acquire")?;
 
         self.put_resolved_streams
-            .request((session_id, Verb::PutResolved), request, || {
-                self.spawn_put_resolved_stream(ctx)
-            })
+            .request(
+                (session_id, Verb::PutResolved),
+                ctx,
+                request,
+                |streams| &mut streams.put_resolved,
+                |ctx| self.spawn_put_resolved_stream(ctx),
+            )
             .await
             .map(|_| ())
     }
 
     fn spawn_get_resolved_stream(
         &self,
-        ctx: &GrpcSessionContext,
+        ctx: &Arc<GrpcSessionContext>,
     ) -> StreamHandle<storage_v1::GetResolvedRequest, Arc<storage_v1::GetResolvedResponse>> {
         let mut client = StorageServiceClient::new(self.connection.channel());
         let (tx, mut rx) = mpsc::channel(STREAM_WRITE_BUFFER_SIZE);
@@ -1019,7 +1099,7 @@ impl StorageService {
 
                 let mut responses = match client.get_resolved(req).await {
                     Ok(response) => {
-                        state.opened.store(true, Ordering::Relaxed);
+                        state.mark_open();
                         response.into_inner()
                     }
                     Err(status) => {
@@ -1065,7 +1145,7 @@ impl StorageService {
     /// See [`StorageService::spawn_get_resolved_stream`]; the write side, same correlation.
     fn spawn_put_resolved_stream(
         &self,
-        ctx: &GrpcSessionContext,
+        ctx: &Arc<GrpcSessionContext>,
     ) -> StreamHandle<storage_v1::PutResolvedRequest, Arc<storage_v1::PutResolvedResponse>> {
         let mut client = StorageServiceClient::new(self.connection.channel());
         let (tx, mut rx) = mpsc::channel(STREAM_WRITE_BUFFER_SIZE);
@@ -1105,7 +1185,7 @@ impl StorageService {
 
                 let mut responses = match client.put_resolved(req).await {
                     Ok(response) => {
-                        state.opened.store(true, Ordering::Relaxed);
+                        state.mark_open();
                         response.into_inner()
                     }
                     Err(status) => {
@@ -1150,7 +1230,7 @@ impl StorageService {
 
     fn spawn_get_stream(
         &self,
-        ctx: &GrpcSessionContext,
+        ctx: &Arc<GrpcSessionContext>,
     ) -> StreamHandle<Address, (model_v1::Fragment, Bytes)> {
         let mut client = StorageServiceClient::new(self.connection.channel());
         let (tx, mut rx) = mpsc::channel(STREAM_WRITE_BUFFER_SIZE);
@@ -1178,7 +1258,7 @@ impl StorageService {
 
                 match client.get(req).await {
                     Ok(response) => {
-                        state.opened.store(true, Ordering::Relaxed);
+                        state.mark_open();
                         pump_responses(response.into_inner(), inflight, Verb::Get, Some).await;
                     }
                     Err(status) => {
@@ -1197,7 +1277,7 @@ impl StorageService {
     /// `Unimplemented` there should reach the caller instead of being replayed.
     fn spawn_get_metadata_stream(
         &self,
-        ctx: &GrpcSessionContext,
+        ctx: &Arc<GrpcSessionContext>,
     ) -> StreamHandle<Address, (model_v1::Fragment, Bytes)> {
         let mut client = StorageServiceClient::new(self.connection.channel());
         let (tx, mut rx) = mpsc::channel(STREAM_WRITE_BUFFER_SIZE);
@@ -1225,7 +1305,7 @@ impl StorageService {
 
                 match client.get_metadata(req).await {
                     Ok(response) => {
-                        state.opened.store(true, Ordering::Relaxed);
+                        state.mark_open();
                         pump_responses(response.into_inner(), inflight, Verb::GetMetadata, Some)
                             .await;
                     }
@@ -1242,7 +1322,7 @@ impl StorageService {
 
     fn spawn_put_stream(
         &self,
-        ctx: &GrpcSessionContext,
+        ctx: &Arc<GrpcSessionContext>,
     ) -> StreamHandle<storage_v1::PutRequest, ()> {
         let mut client = StorageServiceClient::new(self.connection.channel());
         let (tx, mut rx) =
@@ -1276,7 +1356,7 @@ impl StorageService {
 
                 match client.put(req).await {
                     Ok(response) => {
-                        state.opened.store(true, Ordering::Relaxed);
+                        state.mark_open();
                         pump_responses(response.into_inner(), inflight, Verb::Put, Some).await;
                     }
                     Err(status) => {
@@ -1292,7 +1372,7 @@ impl StorageService {
 
     fn spawn_copy_stream(
         &self,
-        ctx: &GrpcSessionContext,
+        ctx: &Arc<GrpcSessionContext>,
     ) -> StreamHandle<storage_v1::CopyRequest, ()> {
         let mut client = StorageServiceClient::new(self.connection.channel());
         let (tx, mut rx) =
@@ -1348,7 +1428,7 @@ impl StorageService {
 
                 match client.copy(req).await {
                     Ok(response) => {
-                        state.opened.store(true, Ordering::Relaxed);
+                        state.mark_open();
                         pump_responses(response.into_inner(), inflight, Verb::Copy, route).await;
                     }
                     Err(status) => {
