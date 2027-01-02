@@ -2,10 +2,13 @@
 # SPDX-License-Identifier: MIT
 import logging
 import os
+from pathlib import Path
 
 import pytest
+from error_types import LoreException
 from lore_parsers import parse_complete_json
 from lore_parsers import parse_jsonl
+from test_utils import working_tree_files
 
 from lore import Lore
 
@@ -446,3 +449,119 @@ def test_dependency_list_at_revision(new_lore_repo):
     )
     paths = listed_paths(output)
     assert paths == {"src/lib.rs"}, f"Expected only lib.rs at @1, got: {paths}"
+
+
+#: Tags that take a list of dependencies past what is stored inside a file's metadata.
+LONG_TAGS = [f"{index:03}-{'t' * 200}" for index in range(50)]
+
+
+def assert_app_depends_on_lib(repo: Lore):
+    """`app.txt` depends on `lib.txt` alone, both files list it with every tag, and a clone of the
+    remote's main branch rooted at `app.txt` holds the two files."""
+    for path, other, reverse in [
+        ("app.txt", "lib.txt", False),
+        ("lib.txt", "app.txt", True),
+    ]:
+        output = repo.file_dependency_list(path, reverse=reverse, json=True)
+        (entry,) = parse_list_entries(output)
+        assert (entry["path"], entry["tags"]) == (other, LONG_TAGS)
+    clone = repo.clone(branch="main", root_files=["app.txt"])
+    assert working_tree_files(clone) == ["app.txt", "lib.txt"]
+
+
+def add_app_and_lib(repo: Lore):
+    """Commits `app.txt`, which depends on `lib.txt`, added with it, and pushes."""
+    repo.write_files({"app.txt": "app\n", "lib.txt": "lib\n"})
+    repo.stage(scan=True, offline=True)
+    repo.file_dependency_add("app.txt", "lib.txt", tags=LONG_TAGS, offline=True)
+    repo.commit("Add app and lib", offline=True)
+    repo.push()
+
+
+#: Files that take the node IDs `app.txt` and `lib.txt` have on the other branch.
+OTHER_FILES = {f"other{index}.txt": f"other {index}\n" for index in range(3)}
+
+
+@pytest.mark.smoke
+@pytest.mark.own_vfs("clones a dependency set, which a virtual clone holds whole")
+@pytest.mark.parametrize("way", ["merge", "merge into"])
+def test_dependency_names_the_same_files_after_a_merge(new_lore_repo, way):
+    """A dependency between two files a branch adds names the same files once the branch is merged
+    into main, which gave their node IDs to files of its own."""
+    repo: Lore = new_lore_repo()
+    repo.write_commit_push("Initial commit", {"base.txt": "base\n"})
+    repo.branch_create("feature")
+    add_app_and_lib(repo)
+    repo.branch_switch("main")
+
+    repo.write_commit_push("Add others", OTHER_FILES)
+    if way == "merge into":
+        repo.branch_switch("feature")
+        repo.branch_merge_start("main", message="Merge main")
+        repo.push()
+        repo.branch_merge_into("main", message="Merge feature")
+        repo.branch_switch("main")
+        repo.sync()
+    else:
+        repo.branch_merge_start("feature", message="Merge feature")
+        repo.push()
+
+    assert set(working_tree_files(repo)) == {
+        "app.txt",
+        "base.txt",
+        "lib.txt",
+        *OTHER_FILES,
+    }
+    assert_app_depends_on_lib(repo)
+
+
+@pytest.mark.smoke
+@pytest.mark.own_vfs("clones a dependency set, which a virtual clone holds whole")
+def test_dependency_names_the_same_files_after_a_restore(new_lore_repo):
+    """A restored revision's dependency names the files it named, though files added since took
+    their node IDs."""
+    repo: Lore = new_lore_repo()
+    repo.write_commit_push("Initial commit", {"base.txt": "base\n"})
+    add_app_and_lib(repo)
+    repo.file_dependency_remove("app.txt", "lib.txt", offline=True)
+    for path in ["app.txt", "lib.txt"]:
+        os.remove(os.path.join(repo.path, path))
+    repo.write_files(OTHER_FILES)
+    repo.stage(scan=True, offline=True)
+    repo.commit("Replace app and lib", offline=True)
+    repo.push()
+
+    repo.sync("@2")
+    repo.revision_restore("Restore app and lib")
+    repo.sync("main@LATEST")
+
+    assert_app_depends_on_lib(repo)
+
+
+@pytest.mark.smoke
+@pytest.mark.parametrize("path", ["a.txt", "new.txt"], ids=["edited", "added"])
+def test_offline_merge_names_the_file_whose_metadata_is_not_local(new_lore_repo, path):
+    """An offline merge in a new instance, which lacks the record of whether a file it edits or adds has
+    custom metadata, fails before it changes anything and names the file."""
+    repo: Lore = new_lore_repo()
+    repo.write_commit_push("Base", {"a.txt": "a\n", "b.txt": "b\n", "c.txt": "c\n"})
+    repo.branch_create("feature")
+    repo.write_files({path: "feature\n"})
+    repo.stage(scan=True)
+    repo.file_dependency_add(path, "b.txt")
+    repo.commit("Feature")
+    repo.push()
+    repo.branch_switch("main")
+    repo.write_commit_push("Main", {"c.txt": "main\n"})
+    clone = repo.clone(cache=True)
+    for branch in ("feature", "main"):
+        clone.branch_switch(branch, cache=True)
+    # What the merge reads beside it: the trees and the history of both branches.
+    clone.run(["branch", "diff", "feature"], cache=True)
+    clone.run(["history"], cache=True)
+
+    with pytest.raises(
+        LoreException, match=f"the custom metadata of {path} isn't in the local"
+    ):
+        clone.branch_merge_start("feature", message="Merge", offline=True)
+    assert (Path(clone.path) / "a.txt").read_text() == "a\n"

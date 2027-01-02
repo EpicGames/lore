@@ -275,18 +275,22 @@ async fn the_sweep_stops_a_sync_that_merges_with_a_conflict_before_the_merge_app
 /// with none, and at seven more checks in the commit of the merge, one of them before the link's
 /// change its history weave takes, and one before the pair of blocks between which the directory and
 /// the file the remote added, which hold each other's node IDs in the merged tree, take their
-/// history, where it takes no cancel.
+/// history, where it takes no cancel, and at five in the merge of the dependencies of the file it
+/// merges, which another file depends on.
 const SYNC_MERGE_LINK_CHECKS: Checks = Checks {
     counted: &[
         ("lore-revision/src/branch.rs", 6),
         ("lore-revision/src/branch/merge.rs", 1),
         ("lore-revision/src/commit.rs", 45),
+        ("lore-revision/src/dependency/lists.rs", 1),
+        ("lore-revision/src/dependency/merge.rs", 3),
         ("lore-revision/src/find.rs", 3),
         ("lore-revision/src/fs/realize.rs", 8),
         ("lore-revision/src/history.rs", 1),
         ("lore-revision/src/repository/prefetch.rs", 2),
         ("lore-revision/src/revision.rs", 1),
         ("lore-revision/src/revision/sync.rs", 2),
+        ("lore-revision/src/state/counterpart.rs", 1),
         ("lore-revision/src/state/diff.rs", 10),
         ("lore-storage/src/defragment.rs", 16),
         ("lore-storage/src/fragment_engine.rs", 16),

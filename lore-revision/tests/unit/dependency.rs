@@ -1,5 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
+mod lists_tests;
+mod merge_tests;
 mod resolve_tests;
 
 use std::collections::HashSet;

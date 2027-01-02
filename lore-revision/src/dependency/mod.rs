@@ -2,6 +2,14 @@
 // SPDX-License-Identifier: MIT
 pub mod add;
 pub mod list;
+#[cfg(not(feature = "test-util"))]
+mod lists;
+#[cfg(feature = "test-util")]
+pub mod lists;
+#[cfg(not(feature = "test-util"))]
+pub(crate) mod merge;
+#[cfg(feature = "test-util")]
+pub mod merge;
 pub mod remove;
 pub mod resolve;
 
@@ -14,6 +22,7 @@ use bytes::BytesMut;
 use lore_error_set::prelude::*;
 use lore_storage::ReadOptions;
 use lore_storage::WriteOptions;
+use lore_storage::write_tracker::WriteTracker;
 use serde::Serialize;
 
 use crate::errors::*;
@@ -570,8 +579,8 @@ pub async fn load_dependency_data(
     Ok(data.unwrap_or_default())
 }
 
-/// What a read of a list asks: it keeps what it fetches in the local store, and refuses more than
-/// `most` bytes as `Oversized`, reading none of it.
+/// What a read of metadata, or of a list, asks: it keeps what it fetches in the local store, and
+/// refuses more than `most` bytes as `Oversized`, reading none of it.
 fn read_options(repository: &RepositoryContext, most: usize) -> ReadOptions {
     immutable::read_options_from_repository(repository)
         .with_cache()
@@ -619,6 +628,7 @@ async fn write_list(
     metadata: &mut Metadata,
     key: &str,
     data: &DependencyData,
+    writes: Option<Arc<WriteTracker>>,
 ) -> Result<(), DependencyError> {
     if data.is_empty() {
         metadata.remove_key(key);
@@ -639,27 +649,39 @@ async fn write_list(
         metadata,
         (key, data.serialize()),
         options.with_local_cache_priority(),
+        writes,
     )
     .await
 }
 
 /// Sets the value `metadata` holds under `key` to `value`: inline (`MetadataType::Binary`) at or
-/// below [`DEPENDENCY_INLINE_THRESHOLD`], and above it in the immutable store with its `Address` as the
-/// value (`MetadataType::Address`), by a write with `options`.
+/// below [`DEPENDENCY_INLINE_THRESHOLD`], and above it, or where `metadata` has no room for it, in
+/// the immutable store with its `Address` as the value (`MetadataType::Address`), by a write with
+/// `options` that `writes` tracks where it is given.
 async fn write_value(
     repository: &Arc<RepositoryContext>,
     metadata: &mut Metadata,
     (key, value): (&str, Bytes),
     options: WriteOptions,
+    writes: Option<Arc<WriteTracker>>,
 ) -> Result<(), DependencyError> {
     if value.len() <= DEPENDENCY_INLINE_THRESHOLD {
-        return metadata
+        metadata
             .set_binary(key, &value)
-            .forward::<DependencyError>("setting inline dependency blob");
+            .forward::<DependencyError>("setting inline dependency blob")?;
+        if metadata.check_size().is_ok() {
+            return Ok(());
+        }
     }
-    let address = immutable::write(repository.clone(), Context::default(), value, options)
-        .await
-        .forward::<DependencyError>("writing dependency blob to immutable store")?;
+    let address = immutable::write_with_tracker(
+        repository.clone(),
+        Context::default(),
+        value,
+        options,
+        writes,
+    )
+    .await
+    .forward::<DependencyError>("writing dependency blob to immutable store")?;
     metadata
         .set_address(key, address)
         .forward::<DependencyError>("setting dependency address in metadata")
@@ -700,7 +722,7 @@ pub async fn store_dependency_data(
                 .forward::<DependencyError>("deserializing metadata for store")?
         };
 
-        write_list(&repository, &mut metadata, key, data).await?;
+        write_list(&repository, &mut metadata, key, data, None).await?;
 
         let metadata_hash_updated = metadata
             .serialize(repository.clone())

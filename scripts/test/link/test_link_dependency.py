@@ -8,9 +8,12 @@ from link_helpers import (
     change_and_delete,
     dependency_listing,
     dependency_parent_files,
+    link_added_on_branch_and_main_moved,
     make_parent_with_link,
+    merge_main_into_feature,
     update_link,
 )
+from lore_parsers import parse_jsonl
 from test_utils import working_tree_files
 
 pytestmark = pytest.mark.own_vfs(
@@ -95,3 +98,43 @@ def test_link_dependency_root_file_inside_a_link_is_skipped(new_lore_repo):
         "a.txt": "changed\n",
         "b.txt": "changed\n",
     }
+
+
+@pytest.mark.smoke
+@pytest.mark.parametrize("merge_into", [False, True], ids=["merge", "merge into"])
+def test_link_dependency_names_the_same_files_after_a_merge(new_lore_repo, merge_into):
+    """A merge of a branch that adds a link merges the linked repository into its main branch, and a
+    dependency between two files its branch adds names the same files there, though main gave their
+    node IDs to files of its own."""
+    parent_repo, link_repo = link_added_on_branch_and_main_moved(
+        new_lore_repo, DEFAULT_LINK_MOUNT, None, {}, link_files=LINK_FILES
+    )
+    merge_main_into_feature(parent_repo)
+    link_repo.branch_switch("feature-branch")
+    link_repo.write_files({"app.txt": "app\n", "lib.txt": "lib\n"})
+    link_repo.stage(scan=True)
+    link_repo.file_dependency_add("app.txt", "lib.txt", tags=["x"])
+    link_repo.commit("Add app and lib")
+    link_repo.push()
+    update_link(parent_repo, DEFAULT_LINK_MOUNT)
+    link_repo.branch_switch("main")
+    link_repo.write_commit_push(
+        "Add others", {f"other{index}.txt": "other\n" for index in range(3)}
+    )
+
+    if merge_into:
+        parent_repo.branch_merge_into("main", message="Merge feature")
+    else:
+        parent_repo.branch_switch("main")
+        parent_repo.branch_merge_start("feature-branch", message="Merge feature")
+        parent_repo.push()
+
+    link_repo.sync()
+    assert link_repo.revision_info().merge, "linked main takes a merge"
+    for path, other, reverse in [
+        ("app.txt", "lib.txt", False),
+        ("lib.txt", "app.txt", True),
+    ]:
+        output = link_repo.file_dependency_list(path, reverse=reverse, json=True)
+        (entry,) = parse_jsonl(output, "fileDependencyListEntry")
+        assert (entry["path"], entry["tags"]) == (other, ["x"])

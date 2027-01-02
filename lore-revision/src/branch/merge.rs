@@ -30,6 +30,12 @@ use crate::change::NodeChange;
 use crate::change::NodeChangeState;
 use crate::commit;
 use crate::commit::CommitOptions;
+use crate::dependency::merge::CopiedFile;
+use crate::dependency::merge::CopiedFiles;
+use crate::dependency::merge::MergeTrees;
+use crate::dependency::merge::hold_metadata;
+use crate::dependency::merge::load_records;
+use crate::dependency::merge::merge_copied;
 use crate::errors::*;
 use crate::event;
 use crate::filter::Filter;
@@ -75,6 +81,7 @@ use crate::node::NodeIDExt;
 use crate::node::NodeLink;
 use crate::node::ROOT_NODE;
 use crate::path::emit_path_ignore;
+use crate::repository::RemoteStatus;
 use crate::repository::RepositoryContext;
 use crate::repository::RepositoryWriteToken;
 use crate::repository::prefetch;
@@ -6498,7 +6505,8 @@ impl GraftCounts {
     }
 }
 
-/// Copy a node's file metadata from source.
+/// Copies the file metadata of the node `adopted` takes from source onto the staged node
+/// `staged_id`, and answers the copy, for [`merge_file_metadata`] to merge its dependencies.
 ///
 /// `merge_metadata` covers per-file changes. A graft emits one change for the
 /// whole subtree, so the nodes below it are copied here instead. Without this
@@ -6506,32 +6514,26 @@ impl GraftCounts {
 async fn graft_copy_file_metadata(
     repository: Arc<RepositoryContext>,
     state_staged: Arc<State>,
-    source_repository: Arc<RepositoryContext>,
-    state_source: Arc<State>,
-    source_id: NodeID,
+    adopted: &NodeChange,
     staged_id: NodeID,
-) -> Result<(), MergeError> {
-    let metadata_hash = state_source
-        .file_metadata_hash(source_repository, source_id)
+) -> Result<CopiedFile, MergeError> {
+    let source = &adopted.to.mapping;
+    let held = source
+        .state
+        .file_metadata_hash(source.repository.clone(), source.node)
         .await
         .forward::<MergeError>("deserializing grafted source metadata block")?;
-
-    let staged_metadata_node = node::node_to_file_metadata(staged_id);
-    let block_index = NodeFileMetadataBlock::index(staged_metadata_node);
-    let staged_block = state_staged
-        .block_file_metadata(repository, block_index)
+    let own = state_staged
+        .replace_file_metadata_hash(repository, staged_id, held)
         .await
         .forward::<MergeError>("deserializing grafted staged metadata block")?;
-    let dirtied = {
-        let mut block_writer = staged_block.write();
-        let node = block_writer.node(NodeFileMetadata::index(staged_metadata_node));
-        node.metadata = metadata_hash;
-        block_writer.mark_dirty()
-    };
-    if dirtied {
-        state_staged.block_file_metadata_modified(staged_block, block_index);
-    }
-    Ok(())
+    Ok(CopiedFile {
+        staged: staged_id,
+        source: source.node,
+        held,
+        own,
+        in_place: stays_in_place(adopted),
+    })
 }
 
 /// Point an existing staged node at source's content, in place.
@@ -6750,11 +6752,13 @@ async fn graft_unregister_deleted_links(
 /// A link is reconciled as a node and never descended. One that pins another
 /// revision of the same subtree is left to the merge's pass over the link pins, as
 /// in a merge with no view.
+///
+/// Answers how many nodes it touched, and the files whose dependencies are to be merged.
 async fn apply_graft_copy(
     repository: Arc<RepositoryContext>,
     state_staged: Arc<State>,
     change: &NodeChange,
-) -> Result<usize, MergeError> {
+) -> Result<(usize, CopiedFiles), MergeError> {
     let node_id = state_staged
         .locate_node(repository.clone(), change.path().as_str())
         .await
@@ -6791,6 +6795,7 @@ async fn apply_graft_copy(
     graft_unregister_deleted_links(&repository, &state_staged, &changes).await?;
 
     let mut counts = GraftCounts::default();
+    let mut copied = CopiedFiles::of_graft(relocates_files(&changes));
 
     // Adds, moves and overwrites in path order, so a parent exists before its
     // children.
@@ -6846,15 +6851,10 @@ async fn apply_graft_copy(
             .forward::<MergeError>("registering adopted link")?;
         }
 
-        graft_copy_file_metadata(
-            repository.clone(),
-            state_staged.clone(),
-            adopted.to.mapping.repository.clone(),
-            adopted.to.mapping.state.clone(),
-            adopted.to.mapping.node,
-            staged_id,
-        )
-        .await?;
+        let file =
+            graft_copy_file_metadata(repository.clone(), state_staged.clone(), adopted, staged_id)
+                .await?;
+        copied.add(Some(file));
     }
 
     for adopted in changes.iter() {
@@ -6872,7 +6872,7 @@ async fn apply_graft_copy(
         counts.deleted += 1;
     }
 
-    Ok(counts.touched())
+    Ok((counts.touched(), copied))
 }
 
 /// Refuses a branch merge where the working tree of `repository` holds a local modification
@@ -7175,18 +7175,33 @@ fn verify_changes_against_filesystem<'a>(
     }
 }
 
-/// Copy the subtrees the target branch never touched into the staged tree.
-///
-/// Node operations only, the filter playing no part, and the subtrees sit at disjoint paths
-/// so they need no ordering between them. A graft inside a directory marked dirty as moved stages
-/// the directory's whole move, as staging inside it does.
+/// [`copy_diff_grafts`] for a merge that stages them, which it reports.
 async fn apply_diff_grafts(
     repository: &Arc<RepositoryContext>,
     state_staged: &Arc<State>,
     grafts: &[NodeChange],
-) -> Result<(), MergeError> {
+) -> Result<CopiedFiles, MergeError> {
+    let (copied, touched) = copy_diff_grafts(repository, state_staged, grafts).await?;
+    if !grafts.is_empty() {
+        let grafts = grafts.len();
+        lore_info!("Grafted {grafts} out-of-view subtrees, {touched} nodes touched");
+    }
+    Ok(copied)
+}
+
+/// Copy the subtrees the target branch never touched into the staged tree.
+///
+/// Node operations only, the filter playing no part, and the subtrees sit at disjoint paths
+/// so they need no ordering between them. A graft inside a directory marked dirty as moved stages
+/// the directory's whole move, as staging inside it does. Answers the files copied whose
+/// dependencies are to be merged ([`merge_file_metadata`]), and how many nodes it touched.
+async fn copy_diff_grafts(
+    repository: &Arc<RepositoryContext>,
+    state_staged: &Arc<State>,
+    grafts: &[NodeChange],
+) -> Result<(CopiedFiles, usize), MergeError> {
     if grafts.is_empty() {
-        return Ok(());
+        return Ok(Default::default());
     }
 
     let graft_repository = repository.to_full_tree_context();
@@ -7201,13 +7216,17 @@ async fn apply_diff_grafts(
     }
 
     let mut adopted_nodes = 0usize;
+    let mut copied = CopiedFiles::default();
     let mut graft_failure = None;
     while let Some(joined) = graft_tasks.join_next().await {
         match joined
             .internal("Graft task failed")
             .map_err(MergeError::from)
         {
-            Ok(Ok(nodes)) => adopted_nodes += nodes,
+            Ok(Ok((nodes, files))) => {
+                adopted_nodes += nodes;
+                copied.extend(files);
+            }
             Ok(Err(err)) | Err(err) => graft_failure = graft_failure.or(Some(err)),
         }
     }
@@ -7228,12 +7247,7 @@ async fn apply_diff_grafts(
     }
     drained?;
 
-    lore_info!(
-        "Grafted {} out-of-view subtrees, {} nodes touched",
-        grafts.len(),
-        adopted_nodes
-    );
-    Ok(())
+    Ok((copied, adopted_nodes))
 }
 
 /// Write each conflicting path back to the version the merge started from, which is what
@@ -7611,44 +7625,70 @@ async fn apply_prepared_diff(
 
     // One operation covers the whole diff: every path it verifies and realizes is in the
     // same filesystem, and one opened per change would freeze and thaw it once per file.
-    let (changes, conflicts) = with_write_operation(&repository, token, async |operation| {
-        if let Some(current) = &current {
-            verify_diff_against_filesystem(
-                operation.read_operation(),
-                &repository,
-                current,
-                resumed.as_ref(),
-                &mut changes,
-                &mut conflicts,
-            )
+    let (changes, conflicts, grafted) =
+        with_write_operation(&repository, token, async |operation| {
+            if let Some(current) = &current {
+                verify_diff_against_filesystem(
+                    operation.read_operation(),
+                    &repository,
+                    current,
+                    resumed.as_ref(),
+                    &mut changes,
+                    &mut conflicts,
+                )
+                .await?;
+            }
+            let changes = Arc::new(changes);
+            let conflicts = Arc::new(conflicts);
+            let grafted = apply_diff_grafts(&repository, &state_staged, &grafts).await?;
+            let state_current = current.as_ref().map_or(&state_to, |current| &current.state);
+            link::check_incoming_mount_overlaps(repository.clone(), state_current, &changes)
+                .await
+                .forward::<MergeError>("checking incoming link source paths")?;
+            if conflicts.is_empty() {
+                let trees = MergeTrees {
+                    base,
+                    source: &state_from,
+                    target,
+                    target_tree: Some(&state_to),
+                    staged: &state_to,
+                };
+                let merged = (&changes, &*grafts, &grafted);
+                check_dependencies_readable(&repository, trees, merged).await?;
+            }
+            realize_diff_over_filesystem(RealizeDiff {
+                operation: &operation,
+                repository: &repository,
+                state_staged: &state_staged,
+                state_to: &state_to,
+                resumed: resumed.as_ref(),
+                changes: &changes,
+                conflicts: &conflicts,
+                merge_type,
+                stats: &stats,
+                skip_filesystem: dry_run || skip_filesystem,
+            })
             .await?;
-        }
-        let changes = Arc::new(changes);
-        let conflicts = Arc::new(conflicts);
-        apply_diff_grafts(&repository, &state_staged, &grafts).await?;
-        let state_current = current.as_ref().map_or(&state_to, |current| &current.state);
-        link::check_incoming_mount_overlaps(repository.clone(), state_current, &changes)
-            .await
-            .forward::<MergeError>("checking incoming link source paths")?;
-        realize_diff_over_filesystem(RealizeDiff {
-            operation: &operation,
-            repository: &repository,
-            state_staged: &state_staged,
-            state_to: &state_to,
-            resumed: resumed.as_ref(),
-            changes: &changes,
-            conflicts: &conflicts,
-            merge_type,
-            stats: &stats,
-            skip_filesystem: dry_run || skip_filesystem,
+
+            Ok::<_, MergeError>((changes, conflicts, grafted))
         })
         .await?;
 
-        Ok::<_, MergeError>((changes, conflicts))
-    })
-    .await?;
-
     stats.send_progress();
+    merge_file_metadata(
+        &repository,
+        MergedChanges {
+            base,
+            target: &state_to,
+            changes,
+            settled: &[],
+            conflicts: &conflicts,
+            grafted,
+        },
+        &state_from,
+        &state_staged,
+    )
+    .await?;
 
     // Serialize as staged state with merged parents, staged states have revision 0
     state_staged.set_revision_number(0);
@@ -7665,13 +7705,6 @@ async fn apply_prepared_diff(
                 state_staged.set_parent_self(parent_self);
                 state_staged.set_parent_other(parent_other);
 
-                merge_file_metadata(
-                    repository.clone(),
-                    changes.clone(),
-                    state_from.clone(),
-                    state_staged.clone(),
-                )
-                .await?;
                 let metadata = branch_merge_metadata(
                     &repository,
                     (state_from.metadata_hash(), target_branch),
@@ -7691,13 +7724,6 @@ async fn apply_prepared_diff(
                 state_staged.set_parent_self(parent_self);
                 state_staged.set_parent_other(Hash::default());
 
-                merge_file_metadata(
-                    repository.clone(),
-                    changes.clone(),
-                    state_from.clone(),
-                    state_staged.clone(),
-                )
-                .await?;
                 let source = state_from.metadata_hash();
                 let taken = taken_revision(merge_type, (parent_other, base));
                 let metadata = taken_metadata(&repository, source, inherit, taken).await?;
@@ -11276,37 +11302,79 @@ pub struct MergeIntoOptions {
     pub metadata: MetadataEntries,
 }
 
-/// Copies the file metadata of `source_node` in `state_source`, or of the node `state_source`
-/// holds at `path` where `source_node` is `None`, onto `path` in `state_staged`, where both states
-/// hold it. Answers the block of `state_source` it read the metadata from.
+/// A change to a file or directory, as [`merge_metadata_task`] takes it.
+pub(crate) struct ChangedFile {
+    /// The path it ends at.
+    path: RelativePath,
+    /// The node of the source it takes, or `None` for the node the source holds at the path.
+    source: Option<NodeID>,
+    /// Whether the change leaves the same file at the path as before.
+    in_place: bool,
+    /// Whether the dependencies of the file are merged. Where they aren't, the copy goes onto whatever
+    /// both states hold at the path.
+    merges: bool,
+}
+
+impl ChangedFile {
+    /// `change`, which takes node `source` of the source, or the one it holds at the path.
+    pub(crate) fn new(change: &NodeChange, source: Option<NodeID>) -> Self {
+        Self {
+            path: change.path().clone(),
+            source,
+            in_place: stays_in_place(change),
+            merges: true,
+        }
+    }
+
+    /// `change`, as [`Self::new`] takes it, for a merge that merges no dependencies.
+    pub(crate) fn copied(change: &NodeChange, source: Option<NodeID>) -> Self {
+        Self {
+            merges: false,
+            ..Self::new(change, source)
+        }
+    }
+}
+
+/// The metadata [`merge_metadata_task`] copied for a file.
+pub(crate) struct CopiedMetadata {
+    /// The block of the source it read the metadata from.
+    pub(crate) source_block: Arc<NodeFileMetadataBlock>,
+    /// The copy, whose dependencies name the other files by their nodes in the source.
+    pub(crate) file: CopiedFile,
+}
+
+/// Copies the file metadata of `file` in `state_source` onto its path in `state_staged`, where both
+/// states hold it. `None` where either state holds nothing there, and for a merge that merges
+/// dependencies, where both sides made the change and the source holds another file there than the
+/// staged one, or where the staged one is of another kind, as where a merge loses a moved file at a
+/// path it puts a directory at.
 ///
 /// Not an `async fn`, which would hold a second copy of its arguments.
 #[allow(clippy::manual_async_fn)]
 pub(crate) fn merge_metadata_task(
     repository: Arc<RepositoryContext>,
-    path: RelativePath,
+    file: ChangedFile,
     state_source: Arc<State>,
-    source_node: Option<NodeID>,
     state_staged: Arc<State>,
-) -> impl Future<Output = Result<Option<Arc<NodeFileMetadataBlock>>, MergeError>> {
+) -> impl Future<Output = Result<Option<CopiedMetadata>, MergeError>> {
     async move {
-        let source_node = match source_node {
+        let source = match file.source {
             Some(node) => node,
             None => match state_source
-                .locate_node(repository.clone(), path.as_str())
+                .locate_node(repository.clone(), file.path.as_str())
                 .await
             {
                 Ok(found) if found.is_valid() => found.identity().node,
                 _ => {
                     lore_debug!(
                         "Merge metadata skipped due to missing 'source' node for {}",
-                        path
+                        file.path
                     );
                     return Ok(None);
                 }
             },
         };
-        let metadata_node = node::node_to_file_metadata(source_node);
+        let metadata_node = node::node_to_file_metadata(source);
         let source_block = state_source
             .block_file_metadata(
                 repository.clone(),
@@ -11314,83 +11382,311 @@ pub(crate) fn merge_metadata_task(
             )
             .await
             .forward::<MergeError>("deserializing metadata block")?;
-        let metadata_hash = source_block
+        let held = source_block
             .read()
             .node(NodeFileMetadata::index(metadata_node))
             .metadata;
 
-        if let Ok(found) = state_staged
-            .locate_node(repository.clone(), path.as_str())
+        let staged = match state_staged
+            .locate_node(repository.clone(), file.path.as_str())
             .await
-            && found.is_valid()
         {
-            let metadata_node = node::node_to_file_metadata(found.identity().node);
-            let metadata_block_index = NodeFileMetadataBlock::index(metadata_node);
-            let metadata_node_index = NodeFileMetadata::index(metadata_node);
-
-            let metadata_block = state_staged
-                .block_file_metadata(repository.clone(), metadata_block_index)
-                .await
-                .forward::<MergeError>("deserializing staged metadata block")?;
-
-            let dirtied = {
-                let mut block_writer = metadata_block.write();
-                let node = block_writer.node(metadata_node_index);
-
-                node.metadata = metadata_hash;
-
-                block_writer.mark_dirty()
-            };
-
-            if dirtied {
-                state_staged.block_file_metadata_modified(metadata_block, metadata_block_index);
+            Ok(found) if found.is_valid() => found.identity().node,
+            _ => {
+                lore_debug!(
+                    "Merge metadata skipped due to missing 'staged' node for {}",
+                    file.path
+                );
+                return Ok(None);
             }
-
-            lore_trace!("Merged metadata for {}", path);
-        } else {
-            lore_debug!(
-                "Merge metadata skipped due to missing 'staged' node for {}",
-                path
-            );
+        };
+        if file.merges && (file.source.is_none() || !held.is_zero()) {
+            let (theirs, ours) = tokio::try_join!(
+                state_source.live_node(&repository, source),
+                state_staged.live_node(&repository, staged)
+            )
+            .forward::<MergeError>("reading a file both sides hold at a path")?;
+            let one = theirs.zip(ours).is_some_and(|(theirs, ours)| {
+                let alike = theirs.address.context == ours.address.context
+                    || theirs.address.hash == ours.address.hash;
+                theirs.node_type() == ours.node_type() && (alike || file.source.is_some())
+            });
+            if !one {
+                return Ok(None);
+            }
         }
-
-        Ok(Some(source_block))
+        let own = state_staged
+            .replace_file_metadata_hash(repository.clone(), staged, held)
+            .await
+            .forward::<MergeError>("deserializing staged metadata block")?;
+        lore_trace!("Merged metadata for {}", file.path);
+        Ok(Some(CopiedMetadata {
+            source_block,
+            file: CopiedFile {
+                staged,
+                source,
+                held,
+                own,
+                in_place: file.in_place,
+            },
+        }))
     }
 }
 
-async fn merge_file_metadata(
-    repository: Arc<RepositoryContext>,
+/// Whether the file `change` ends at is the one it starts from, changed or moved.
+fn stays_in_place(change: &NodeChange) -> bool {
+    change.from.mapping.node.is_valid_node_id()
+        && change.from.address.context == change.to.address.context
+}
+
+/// Whether `changes` move a file, or put one in place of another.
+fn relocates_files(changes: &[NodeChange]) -> bool {
+    replaces_files(changes) || moves_files(changes)
+}
+
+/// Whether one of `changes` puts a file in place of another.
+fn replaces_files(changes: &[NodeChange]) -> bool {
+    changes.iter().any(|change| {
+        change.action != FileAction::Delete
+            && change.from.mapping.node.is_valid_node_id()
+            && !stays_in_place(change)
+    })
+}
+
+/// Whether one of `changes` moves a file, or two can move a directory or a link, which the diff
+/// reports as deleted and added.
+fn moves_files(changes: &[NodeChange]) -> bool {
+    let (mut deletes, mut adds) = (false, false);
+    changes.iter().any(|change| {
+        let file = NodeFlags::File;
+        deletes |= change.action == FileAction::Delete && !change.from.flags.contains(file);
+        adds |= change.action == FileAction::Add && !change.to.flags.contains(file);
+        change.action == FileAction::Move || (deletes && adds)
+    })
+}
+
+/// What a merge changes in the files of one repository, for [`merge_file_metadata`].
+pub(crate) struct MergedChanges<'a> {
+    base: Hash,
+    /// The tree of the revision merged into, which the staged tree is built on.
+    target: &'a Arc<State>,
+    /// The changes staged as the merged side made them.
     changes: Arc<Vec<NodeChange>>,
-    state_source: Arc<State>,
-    state_staged: Arc<State>,
+    /// The conflicts the merge settled by merging both sides' texts into the target's file, each
+    /// the merged side's change and the target's.
+    settled: &'a [(NodeChange, NodeChange)],
+    /// The other conflicts, settled by the merge out of view or not, each alike.
+    conflicts: &'a [(NodeChange, NodeChange)],
+    /// The files of the grafts, whose metadata is copied already ([`apply_diff_grafts`]).
+    grafted: CopiedFiles,
+}
+
+impl<'a> MergedChanges<'a> {
+    /// `changes` from the revision of `target` onto it, with no conflict and no graft.
+    pub(crate) fn onto(target: &'a Arc<State>, changes: Arc<Vec<NodeChange>>) -> Self {
+        Self {
+            base: target.revision(),
+            target,
+            changes,
+            settled: &[],
+            conflicts: &[],
+            grafted: CopiedFiles::default(),
+        }
+    }
+}
+
+/// Copies the file metadata of each file `merged` changes from `state_source` onto `state_staged`,
+/// and merges the dependencies of these files, of the grafted ones and of those whose texts were
+/// merged ([`merge_copied`]).
+///
+/// With a conflict, the staged tree doesn't say yet which file ends on which node: each file keeps
+/// the dependencies the merged side lists for it, by their nodes there, and a file in conflict the
+/// target's metadata. So does each file of a merge that moves or replaces one.
+async fn merge_file_metadata(
+    repository: &Arc<RepositoryContext>,
+    merged: MergedChanges<'_>,
+    state_source: &Arc<State>,
+    state_staged: &Arc<State>,
 ) -> Result<(), MergeError> {
+    let MergedChanges {
+        base,
+        target,
+        changes,
+        settled,
+        conflicts,
+        grafted: mut copied,
+    } = merged;
+    let relocates = relocates_files(&changes);
+    copied.extend(CopiedFiles::new(relocates));
+    let merges = conflicts.is_empty() && !relocates;
     let mut tasks = JoinSet::new();
-    for change in changes.iter() {
+    // Another file can be at the path of a deleted one.
+    let kept = changes
+        .iter()
+        .filter(|change| !merges || change.action != FileAction::Delete);
+    for change in kept {
         lore_spawn!(
             tasks,
             merge_metadata_task(
                 repository.clone(),
-                change.path().clone(),
+                if merges {
+                    ChangedFile::new(change, state::merged_node(change, state_source))
+                } else {
+                    ChangedFile::copied(change, None)
+                },
                 state_source.clone(),
-                None,
                 state_staged.clone(),
             )
-            .map(|copied| copied.map(drop))
+            .map(|copied| copied.map(|copied| copied.map(|copied| copied.file)))
         );
     }
 
     let mut failure = None;
     while let Some(result) = tasks.join_next().await {
-        failure = failure.or(result
+        match result
             .map_err(|e| MergeError::internal_with_context(e, "task failure"))
             .and_then(|r| r)
-            .err());
+        {
+            Ok(file) => copied.add(file),
+            Err(err) => failure = failure.or(Some(err)),
+        }
     }
 
     if let Some(err) = failure {
         return Err(err);
     }
+    if !conflicts.is_empty() {
+        return Ok(());
+    }
+    let texts = |side: fn(&(NodeChange, NodeChange)) -> &NodeChange| {
+        settled.iter().map(move |text| side(text).to.mapping.node)
+    };
+    for (state, nodes) in [
+        (state_source, texts(|(source, _)| source)),
+        (state_staged, texts(|(_, target)| target)),
+    ] {
+        load_records(repository, state, nodes)
+            .await
+            .forward::<MergeError>("reading the metadata of the merged texts")?;
+    }
+    for (source, target) in settled {
+        let (source, staged) = (source.to.mapping.node, target.to.mapping.node);
+        let metadata = async |state: &State, node| {
+            state
+                .file_metadata_hash(repository.clone(), node)
+                .await
+                .forward::<MergeError>("reading the metadata of a merged text")
+        };
+        copied.add(Some(CopiedFile {
+            staged,
+            source,
+            held: metadata(state_source, source).await?,
+            own: metadata(state_staged, staged).await?,
+            in_place: true,
+        }));
+    }
 
+    let trees = MergeTrees {
+        base,
+        source: state_source,
+        target: target.revision(),
+        target_tree: Some(target),
+        staged: state_staged,
+    };
+    merge_copied(repository, trees, copied)
+        .await
+        .forward::<MergeError>("merging file dependencies")
+}
+
+/// Fails where a merge without a conflict can't read what merging the dependencies of the files it
+/// changes reads, before it changes the working tree. One connected to its remote can read what its
+/// store lacks, and reads nothing here. One that hasn't connected yet, as a cherry-pick hasn't, isn't
+/// made to: that costs more than what is read here for a few files, and can fail. `trees` has the
+/// target's tree as the merged one, and `grafted` the files of `grafts`.
+///
+/// A merge that changes a file with custom metadata is made on a tree of its own first
+/// ([`merge_on_own_tree`]). One that moves or replaces a file merges no dependencies.
+async fn check_dependencies_readable(
+    repository: &Arc<RepositoryContext>,
+    trees: MergeTrees<'_>,
+    (changes, grafts, grafted): (&Arc<Vec<NodeChange>>, &[NodeChange], &CopiedFiles),
+) -> Result<(), MergeError> {
+    if let RemoteStatus::Connected(_) = repository.remote_status().await {
+        return Ok(());
+    }
+    if grafted.relocates() || relocates_files(changes) {
+        return Ok(());
+    }
+    let added = changes
+        .iter()
+        .filter(|change| change.action == FileAction::Add)
+        .filter_map(|change| state::merged_node(change, trees.source));
+    load_records(repository, trees.source, added)
+        .await
+        .forward::<MergeError>("reading the metadata of the added files")?;
+    // Reading what the store lacks connects a client that can reach its remote.
+    if let RemoteStatus::Connected(_) = repository.remote_status().await {
+        return Ok(());
+    }
+    let mut files: Vec<NodeID> = grafted.files().iter().map(|file| file.source).collect();
+    for change in changes.iter() {
+        if change.action == FileAction::Delete {
+            continue;
+        }
+        let node = match state::merged_node(change, trees.source) {
+            Some(node) => Some(node),
+            // Both sides made the change, and it names the target's node.
+            None => {
+                state::node_at_path(repository, trees.source, ROOT_NODE, change.path().as_str())
+                    .await
+                    .forward::<MergeError>("finding a file that both branches changed alike")?
+            }
+        };
+        let Some(node) = node else { continue };
+        // Where the target has metadata for a file the merged side adds, no dependencies are merged.
+        // A record that can't be read here is read again in `hold_metadata`, which names the file.
+        if change.action == FileAction::Add {
+            let held = trees.source.file_metadata_hash(repository.clone(), node);
+            if held.await.is_ok_and(|held| held.is_zero()) {
+                continue;
+            }
+        }
+        files.push(node);
+    }
+    files.retain(NodeIDExt::is_valid_node_id);
+    if files.is_empty() {
+        return Ok(());
+    }
+    let any = hold_metadata(repository, trees, &files).await;
+    if any.forward::<MergeError>("reading the metadata of the files a merge changes")? {
+        Box::pin(merge_on_own_tree(repository, trees, changes, grafts)).await?;
+    }
+    Ok(())
+}
+
+/// Merges `changes` and `grafts`, a merge without a conflict, with the metadata of its files, onto a
+/// tree of the target read for it alone, which it drops: it reads what the merge itself does, and
+/// changes no file. A cold path, for a client that isn't connected.
+async fn merge_on_own_tree(
+    repository: &Arc<RepositoryContext>,
+    trees: MergeTrees<'_>,
+    changes: &Arc<Vec<NodeChange>>,
+    grafts: &[NodeChange],
+) -> Result<(), MergeError> {
+    let tree = state::State::deserialize(repository.clone(), trees.target)
+        .await
+        .forward::<MergeError>("reading the tree a merge changes")?;
+    let (grafted, _) = copy_diff_grafts(repository, &tree, grafts).await?;
+    // A merge stages what its view leaves out too.
+    state::stage_tree_changes(&repository.to_full_tree_context(), &tree, changes)
+        .await
+        .forward::<MergeError>("merging the changes of files with metadata")?;
+    let merged = MergedChanges {
+        base: trees.base,
+        grafted,
+        ..MergedChanges::onto(trees.staged, changes.clone())
+    };
+    merge_file_metadata(repository, merged, trees.source, &tree).await?;
     Ok(())
 }
 
@@ -11430,30 +11726,18 @@ async fn merge_revision_metadata(
     Ok(())
 }
 
-pub async fn merge_metadata(
+/// Merges the file metadata of the files `merged` changes, which leaves no conflict
+/// ([`merge_file_metadata`]), and carries the keys of the revision's metadata `inherit` permits
+/// ([`merge_revision_metadata`]).
+pub(crate) async fn merge_metadata(
     repository: Arc<RepositoryContext>,
-    changes: Arc<Vec<NodeChange>>,
+    merged: MergedChanges<'_>,
     state_source: Arc<State>,
     state_staged: Arc<State>,
     inherit: &MetadataInherit,
 ) -> Result<(), MergeError> {
-    merge_file_metadata(
-        repository.clone(),
-        changes,
-        state_source.clone(),
-        state_staged.clone(),
-    )
-    .await?;
-
-    merge_revision_metadata(
-        repository,
-        state_source.clone(),
-        state_staged.clone(),
-        inherit,
-    )
-    .await?;
-
-    Ok(())
+    merge_file_metadata(&repository, merged, &state_source, &state_staged).await?;
+    merge_revision_metadata(repository, state_source, state_staged, inherit).await
 }
 
 /// Record who performed the merge, leaving the key unset without an identity.
@@ -11974,7 +12258,7 @@ async fn commit_link_merge_into(
     )
     .forward::<MergeError>("deserializing the linked merge's states")?;
 
-    apply_diff_grafts(link_context, &state_new, &diff.grafts).await?;
+    let grafted = apply_diff_grafts(link_context, &state_new, &diff.grafts).await?;
     let changes = Arc::new(diff.changes);
     sync::realize_changes(
         link_context.clone(),
@@ -11992,7 +12276,14 @@ async fn commit_link_merge_into(
     }
     merge_metadata(
         link_context.clone(),
-        changes,
+        MergedChanges {
+            base: diff.base,
+            target: &state_branch,
+            changes,
+            settled: &diff.conflicts,
+            conflicts: &[],
+            grafted,
+        },
         state_from,
         state_new.clone(),
         &options.inherit_metadata,
@@ -12433,7 +12724,7 @@ pub async fn merge_into(
     // Apply the metadata on the state
     merge_metadata(
         repository.clone(),
-        Arc::new(changes.clone()),
+        MergedChanges::onto(&state_branch, Arc::new(changes.clone())),
         state_current.clone(),
         state_staged.clone(),
         &options.inherit_metadata,

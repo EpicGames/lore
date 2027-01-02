@@ -634,6 +634,11 @@ impl Metadata {
         }
     }
 
+    /// Metadata with no entry and no memory reserved for one, for a reader.
+    pub(crate) fn empty() -> Self {
+        Self::new_with_buffer(BytesMut::new())
+    }
+
     fn new_with_buffer(buffer: BytesMut) -> Self {
         Self { buffer }
     }

@@ -6,12 +6,17 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use bytes::Bytes;
+use futures::StreamExt;
 use lore_base::types::Context;
+use lore_base::types::Hash;
 use lore_error_set::prelude::*;
 
+use crate::MAX_CONCURRENT_TREE_TASKS;
 use crate::change::FileAction;
 use crate::change::NodeChange;
 use crate::change::NodeChangeState;
+use crate::lore::TypedBytes;
 use crate::node::Node;
 use crate::node::NodeBlock;
 use crate::node::NodeDelta;
@@ -20,6 +25,7 @@ use crate::node::NodeID;
 use crate::node::NodeIDExt;
 use crate::node::ROOT_NODE;
 use crate::repository::RepositoryContext;
+use crate::runtime::CancellationCheck;
 use crate::state::BlockCursor;
 use crate::state::ChangeStream;
 use crate::state::PathStop;
@@ -195,7 +201,8 @@ pub(crate) struct FilesFound {
 /// two trees of `repository`, that stops once it found every one: those `in_from` names on the side
 /// of `from`, and those `in_to` names on the side of `to`. A tree holds one node per file ID, so a
 /// file the two trees hold at different paths is at a path where the other tree holds another node
-/// or nothing, which the diff names. A file both trees hold at one path isn't found.
+/// or nothing, which the diff names. A file both trees hold at one path isn't found, nor is a node of
+/// `to` staged for deletion.
 pub(crate) async fn find_files_by_id(
     repository: &Arc<RepositoryContext>,
     from: &Arc<State>,
@@ -206,8 +213,13 @@ pub(crate) async fn find_files_by_id(
     let mut found = FilesFound {
         from: FileIds::with_capacity(in_from.len()),
         to: FileIds::with_capacity(in_to.len()),
-        every: false,
+        every: in_from.is_empty() && in_to.is_empty(),
     };
+    if found.every {
+        return Ok(found);
+    }
+    #[cfg(feature = "test-util")]
+    test_util::count_file_diff(repository.id);
     let (walk_repository, from, to) = (repository.clone(), from.clone(), to.clone());
     let mut walk = ChangeStream::spawn(async move |changes| {
         super::diff_for_delta(walk_repository, from, to, &changes).await
@@ -217,12 +229,15 @@ pub(crate) async fn find_files_by_id(
             walk.finish().await?;
             return Ok(found);
         };
+        // A node of `to` staged for deletion is on the side of `from` in the change that names it.
         if let Some((file_id, node)) = side_file(&change.from)
+            && !change.from.flags.contains(NodeFlags::StagedDelete)
             && in_from.remove(&file_id)
         {
             found.from.insert(file_id, node);
         }
         if let Some((file_id, node)) = side_file(&change.to)
+            && !change.to.flags.contains(NodeFlags::StagedDelete)
             && in_to.remove(&file_id)
         {
             found.to.insert(file_id, node);
@@ -232,6 +247,190 @@ pub(crate) async fn find_files_by_id(
             walk.abandon().await;
             return Ok(found);
         }
+    }
+}
+
+/// What [`look_at_hand`] answers of the nodes it looks for.
+#[derive(Default)]
+#[lore_macro::test_pub]
+pub(crate) struct AtHand {
+    /// Those it finds, by their nodes in the first tree.
+    pub(crate) found: HashMap<NodeID, NodeID>,
+    /// The files it doesn't find, by their file IDs, with their nodes in the first tree.
+    pub(crate) missed: FileIds,
+}
+
+/// The nodes of the second tree that are `nodes` of the first, two trees of `repository` that may
+/// not share node IDs, each by its node in the first, for those at their node ID or their path
+/// there. A node the second tree doesn't hold, or has staged for deletion, or whose slot the first
+/// has freed, is left out.
+///
+/// A file is known by its file ID. A node with no file ID, such as a directory, is found at its node
+/// ID, and else at its path, where the node there is of its kind.
+///
+/// Looks for the first node of each node block before the rest: searches that start at once in a
+/// block whose name table isn't in memory each read it. Those of the first nodes can still each read
+/// the names of a directory above them.
+///
+/// A cancel of the call fails it with `Cancelled` before each node. A cancel or a failure drops the
+/// searches in flight, which only read.
+#[lore_macro::test_pub]
+pub(crate) async fn look_at_hand(
+    repository: &Arc<RepositoryContext>,
+    (from, to): (&Arc<State>, &Arc<State>),
+    mut nodes: Vec<NodeID>,
+) -> Result<AtHand, StateError> {
+    let mut at_hand = AtHand {
+        found: HashMap::with_capacity(nodes.len()),
+        ..AtHand::default()
+    };
+    if nodes.is_empty() {
+        return Ok(at_hand);
+    }
+    from.tree(repository.clone()).await?;
+    let to_blocks = to.tree(repository.clone()).await?.block_count;
+    nodes.sort_unstable();
+    let mut block = None;
+    let (first_of_each, rest): (Vec<NodeID>, Vec<NodeID>) = nodes.into_iter().partition(|&node| {
+        let index = NodeBlock::index(node);
+        block.replace(index) != Some(index)
+    });
+    let cancellation = CancellationCheck::current();
+    for nodes in [first_of_each, rest] {
+        let mut searches = futures::stream::iter(
+            nodes
+                .into_iter()
+                .map(|node| find_live_counterpart(repository, (from, to), to_blocks, node)),
+        )
+        .buffer_unordered(MAX_CONCURRENT_TREE_TASKS);
+        while let Some(search) = searches.next().await {
+            cancellation.check()?;
+            match search? {
+                (node, LiveCounterpart::Node(counterpart)) => {
+                    at_hand.found.insert(node, counterpart);
+                }
+                (node, LiveCounterpart::MissedFile(file_id)) => {
+                    at_hand.missed.insert(file_id, node);
+                }
+                (_, LiveCounterpart::None) => {}
+            }
+        }
+    }
+    Ok(at_hand)
+}
+
+/// What [`find_live_counterpart`] finds of a node in another tree.
+enum LiveCounterpart {
+    /// Its node there.
+    Node(NodeID),
+    /// Not the file of this file ID, at its node ID or its path.
+    MissedFile(Context),
+    /// Nothing: the node is no live node, or a node with no file ID the other tree lacks.
+    None,
+}
+
+/// The node of `to` that is node `node` of `from`, by its node ID or its path, for
+/// [`look_at_hand`]. `to_blocks` is the block count of `to`.
+async fn find_live_counterpart(
+    repository: &Arc<RepositoryContext>,
+    (from, to): (&Arc<State>, &Arc<State>),
+    to_blocks: u32,
+    node: NodeID,
+) -> Result<(NodeID, LiveCounterpart), StateError> {
+    let Some(from_node) = from.live_node(repository, node).await? else {
+        return Ok((node, LiveCounterpart::None));
+    };
+    let counterpart =
+        find_counterpart_node(repository, from, node, to, to_blocks, &MovedFiles::None).await?;
+    let mut found = match counterpart.found {
+        Some((found, Matched::Identity)) => Some(found),
+        Some((found, Matched::Path)) if counterpart.file_id.is_none() => {
+            let held = to.node(repository.clone(), found).await?;
+            (held.node_type() == from_node.node_type()).then_some(found)
+        }
+        Some((_, Matched::Path)) | None => None,
+    };
+    if counterpart.file_id.is_none() && found != Some(node) {
+        let held = to.live_node(repository, node).await?;
+        let held = held
+            .filter(|held| held.node_type() == from_node.node_type() && !held.is_staged_delete());
+        found = held.map(|_| node).or(found);
+    }
+    if let Some(node_found) = found
+        && to
+            .node(repository.clone(), node_found)
+            .await?
+            .is_staged_delete()
+    {
+        // The node at the path of the file, which the deleted one's ID kept from being looked up.
+        found = path_counterpart(repository, from, node, to).await?;
+        if let Some(at_path) = found {
+            let held = to.node(repository.clone(), at_path).await?;
+            let is_file = held.is_file()
+                && counterpart.file_id == Some(held.address.context)
+                && !held.is_staged_delete();
+            found = is_file.then_some(at_path);
+        }
+    }
+    let live = match (found, counterpart.file_id) {
+        (Some(found), _) => LiveCounterpart::Node(found),
+        (None, Some(file_id)) => LiveCounterpart::MissedFile(file_id),
+        (None, None) => LiveCounterpart::None,
+    };
+    Ok((node, live))
+}
+
+/// Tells whether a node ID names the same node in two stored trees of one repository, for the
+/// entries of lists both trees hold alike.
+pub(crate) struct SameNodes<'a> {
+    repository: &'a Arc<RepositoryContext>,
+    one: &'a State,
+    other: &'a State,
+    /// The addresses of the node blocks of each tree.
+    blocks: (Bytes, Bytes),
+}
+
+impl<'a> SameNodes<'a> {
+    /// Reads the block address lists of `one` and `other`.
+    pub(crate) async fn new(
+        repository: &'a Arc<RepositoryContext>,
+        one: &'a State,
+        other: &'a State,
+    ) -> Result<Self, StateError> {
+        let blocks = tokio::try_join!(
+            one.node_block_address_list(repository.clone()),
+            other.node_block_address_list(repository.clone()),
+        )?;
+        Ok(Self {
+            repository,
+            one,
+            other,
+            blocks,
+        })
+    }
+
+    /// Whether `node` names the same node in both trees: one in a block both store at one address,
+    /// which is not read, or a file holding the same file ID in each. `false` for a node with no
+    /// file ID in a block the trees don't share, and for one a tree has no block for.
+    pub(crate) async fn holds(&self, node: NodeID) -> Result<bool, StateError> {
+        let index = NodeBlock::index(node);
+        let (Some(one), Some(other)) = (
+            self.blocks.0.as_type_slice::<Hash>().get(index),
+            self.blocks.1.as_type_slice::<Hash>().get(index),
+        ) else {
+            return Ok(false);
+        };
+        if one == other {
+            return Ok(true);
+        }
+        let (one, other) = tokio::try_join!(
+            self.one.node(self.repository.clone(), node),
+            self.other.node(self.repository.clone(), node),
+        )?;
+        Ok(one.is_file()
+            && other.is_file()
+            && !one.address.context.is_zero()
+            && one.address.context == other.address.context)
     }
 }
 
@@ -378,6 +577,46 @@ pub(crate) async fn path_counterpart(
         .await
         .forward::<StateError>("Failed reading the path of a node to find its counterpart")?;
     node_at_path(repository, to, ROOT_NODE, path.as_str()).await
+}
+
+#[cfg(feature = "test-util")]
+pub mod test_util {
+    use std::collections::HashMap;
+    use std::sync::LazyLock;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
+
+    use crate::lore::RepositoryId;
+
+    /// The diffs of two whole trees that looked for files by their file ID
+    /// ([`super::find_files_by_id`]), for each repository [`count_file_diffs_in`] names.
+    static FILE_DIFFS: LazyLock<parking_lot::Mutex<HashMap<RepositoryId, usize>>> =
+        LazyLock::new(Default::default);
+
+    /// Whether [`count_file_diffs_in`] has named a repository.
+    static COUNTING: AtomicBool = AtomicBool::new(false);
+
+    /// Counts the diffs of two whole trees that look for files by their file ID in `repository`
+    /// from now on.
+    pub fn count_file_diffs_in(repository: RepositoryId) {
+        FILE_DIFFS.lock().entry(repository).or_default();
+        COUNTING.store(true, Ordering::Release);
+    }
+
+    /// The diffs in `repository` since [`count_file_diffs_in`] named it.
+    pub fn file_diffs(repository: RepositoryId) -> usize {
+        let diffs = FILE_DIFFS.lock();
+        diffs.get(&repository).copied().unwrap_or_default()
+    }
+
+    /// Counts a diff in `repository`, where [`count_file_diffs_in`] named it.
+    pub(super) fn count_file_diff(repository: RepositoryId) {
+        if COUNTING.load(Ordering::Relaxed)
+            && let Some(diffs) = FILE_DIFFS.lock().get_mut(&repository)
+        {
+            *diffs += 1;
+        }
+    }
 }
 
 /// The node of `state` at `path` below its node `root`. `None` where `state` holds nothing there,

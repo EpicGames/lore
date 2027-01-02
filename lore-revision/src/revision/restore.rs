@@ -393,7 +393,7 @@ pub(crate) async fn restore(
 
     branch::merge::merge_metadata(
         repository.clone(),
-        Arc::new(changes.clone()),
+        branch::merge::MergedChanges::onto(&head_state, Arc::new(changes.clone())),
         current_state.clone(),
         state_staged.clone(),
         &MetadataInherit::All,

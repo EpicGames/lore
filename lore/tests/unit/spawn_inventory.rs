@@ -105,7 +105,7 @@ const INVENTORY: &[(&str, &str, &str, Form, usize, Owner)] = &[
     ("lore-revision/src/branch.rs", "list_output", "lore_spawn!", Form::Direct, 2, Call),
     ("lore-revision/src/branch.rs", "search_common_ancestor_from_merges", "lore_spawn!", Form::Direct, 2, Call),
     ("lore-revision/src/branch/diff.rs", "diff_following", "lore_spawn!", Form::Direct, 2, Call),
-    ("lore-revision/src/branch/merge.rs", "apply_diff_grafts", "lore_spawn!", Form::Direct, 1, Call),
+    ("lore-revision/src/branch/merge.rs", "copy_diff_grafts", "lore_spawn!", Form::Direct, 1, Call),
     ("lore-revision/src/branch/merge.rs", "collect", "lore_spawn!", Form::Direct, 1, Call),
     ("lore-revision/src/branch/merge.rs", "merge_file_metadata", "lore_spawn!", Form::Direct, 1, Call),
     ("lore-revision/src/branch/merge.rs", "merge_into", "lore_spawn!", Form::Direct, 1, Call),

@@ -86,6 +86,7 @@ mod revision {
     pub(crate) mod interrupted_commit;
     pub(crate) mod interrupted_push;
     pub(crate) mod merge_deletions;
+    pub(crate) mod merge_dependencies;
     pub(crate) mod merge_file_ids;
     #[cfg(unix)]
     pub(crate) mod merge_modes;

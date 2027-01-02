@@ -1612,6 +1612,16 @@ revision. Most pairs of parallel changes merge cleanly without user intervention
 touch the same content in incompatible ways surface as conflicts while merging, where the
 user resolves them before committing the merged revision.
 
+File dependencies never conflict. For each file the merged branch changed, merging adds the
+dependencies either branch added since their common ancestor and removes those either removed, and
+treats a dependency's tags the same way. A dependency that one branch removed and the other changed
+the tags of stays, and one whose other file the merged tree doesn't hold is dropped. Each dependency
+is recorded with both of its files, by their nodes in the merged tree, where the same file can have
+another node than on the branch it came from. Merging copies the dependencies of the files it
+changes as the merged branch records them where both branches changed one file in different ways,
+unless it joins the texts of that file in a linked repository, and where the merged branch moved or
+replaced one, or deleted one folder and added another. So does a server-side fast-forward merge.
+
 A push can opt in to a *server-side fast-forward merge*. When the branch has moved on the remote
 since the client's last sync, the server then creates the merged revision itself, with the remote
 latest and the incoming revision as its parents, and advances the latest pointer to it. This

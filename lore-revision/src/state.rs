@@ -44,16 +44,24 @@ use std::sync::atomic::Ordering;
 use bitflags::bitflags;
 use bytes::Bytes;
 #[cfg(not(feature = "test-util"))]
+pub(crate) use counterpart::AtHand;
+#[cfg(not(feature = "test-util"))]
 pub(crate) use counterpart::ChangedFiles;
 pub(crate) use counterpart::FileIds;
+pub(crate) use counterpart::FilesFound;
 #[cfg(not(feature = "test-util"))]
 pub(crate) use counterpart::Matched;
 pub(crate) use counterpart::MovedFiles;
+pub(crate) use counterpart::SameNodes;
 pub(crate) use counterpart::find_counterpart_node;
 pub(crate) use counterpart::find_files_by_id;
+#[cfg(not(feature = "test-util"))]
+pub(crate) use counterpart::look_at_hand;
 pub(crate) use counterpart::node_at_path;
 pub(crate) use counterpart::path_counterpart;
 pub(crate) use counterpart::same_file_counterpart;
+#[cfg(feature = "test-util")]
+pub use counterpart::test_util as counterpart_test_util;
 pub(crate) use diff::DiffFlags;
 pub use diff::DiffWalkStats;
 pub use diff::GraftOracle;
@@ -133,11 +141,16 @@ use zerocopy::FromZeros;
 use zerocopy::Immutable;
 
 #[cfg(feature = "test-util")]
+pub use self::counterpart::AtHand;
+#[cfg(feature = "test-util")]
 pub use self::counterpart::ChangedFiles;
 #[cfg(feature = "test-util")]
 pub use self::counterpart::Matched;
+#[cfg(feature = "test-util")]
+pub use self::counterpart::look_at_hand;
 use crate::bitflagsops;
 use crate::branch;
+use crate::branch::merge::ChangedFile;
 use crate::change;
 use crate::change::FileAction;
 use crate::change::NodeChange;
@@ -3977,6 +3990,34 @@ impl State {
         )
     }
 
+    /// Sets the address of the file metadata this tree records for `node`, and answers the one it
+    /// recorded before. A tree that records it already is left as it is.
+    pub(crate) async fn replace_file_metadata_hash(
+        &self,
+        repository: Arc<RepositoryContext>,
+        node: NodeID,
+        metadata: Hash,
+    ) -> Result<Hash, StateError> {
+        let metadata_node = node_to_file_metadata(node);
+        let block_index = NodeFileMetadataBlock::index(metadata_node);
+        let existing = self.try_block_file_metadata_existing(repository.clone(), block_index);
+        let block = match existing.await? {
+            Some(block) => block,
+            None if metadata.is_zero() => return Ok(Hash::default()),
+            None => self.block_file_metadata(repository, block_index).await?,
+        };
+        let (replaced, dirtied) = {
+            let mut writer = block.write();
+            let record = writer.node(NodeFileMetadata::index(metadata_node));
+            let replaced = std::mem::replace(&mut record.metadata, metadata);
+            (replaced, replaced != metadata && writer.mark_dirty())
+        };
+        if dirtied {
+            self.block_file_metadata_modified(block, block_index);
+        }
+        Ok(replaced)
+    }
+
     /// [`Self::block_file_metadata`] for a block that was not resident when asked for.
     #[lore_macro::test_pub]
     async fn block_file_metadata_load(
@@ -4565,6 +4606,19 @@ impl State {
             .await?
             .map(|(node, _)| node)
             .filter(|node| !node.is_discarded() && node.node_type() == node_type))
+    }
+
+    /// The record of the live node this tree holds at `id`, of any type, `None` where it holds
+    /// none.
+    pub(crate) async fn live_node(
+        &self,
+        repository: &Arc<RepositoryContext>,
+        id: NodeID,
+    ) -> Result<Option<Node>, StateError> {
+        let held = self.node_in_use(repository, id).await?;
+        Ok(held
+            .map(|(node, _)| node)
+            .filter(|node| !node.is_discarded()))
     }
 
     /// The record this tree holds at `id`, with its block; `None` where the slot holds no node.
@@ -15767,13 +15821,13 @@ pub(crate) async fn apply_tree_changes(
     {
         held = crate::branch::merge::merge_metadata_task(
             repository.clone(),
-            change.path().clone(),
+            ChangedFile::copied(change, merged_node(change, source)),
             source.clone(),
-            merged_node(change, source),
             target_state.clone(),
         )
         .await
         .forward_any::<StateError>("merging file metadata")?
+        .map(|copied| copied.source_block)
         .or(held);
     }
 
@@ -15819,7 +15873,7 @@ pub(crate) async fn stage_tree_changes(
 
 /// The node of `source`, the revision merged in, that `change` takes, where its `to` side names
 /// one of `source`. A change both sides made alike names the node of the revision merged onto.
-fn merged_node(change: &NodeChange, source: &State) -> Option<NodeID> {
+pub(crate) fn merged_node(change: &NodeChange, source: &State) -> Option<NodeID> {
     (change.to.mapping.state.revision() == source.revision()).then_some(change.to.mapping.node)
 }
 

@@ -90,6 +90,7 @@
         "revision/interrupted_commit",
         "revision/interrupted_push",
         "revision/merge_deletions",
+        "revision/merge_dependencies",
         "revision/merge_file_ids",
         "revision/merge_modes",
         "revision/merge_moves",

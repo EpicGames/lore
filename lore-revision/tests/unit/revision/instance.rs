@@ -488,6 +488,18 @@ pub(super) async fn paths_and_nodes(
     revision: Hash,
     descend: impl Fn(&Node) -> bool,
 ) -> Vec<(String, Node)> {
+    let held = paths_and_ids(instance, revision, descend).await;
+    let nodes = held.into_iter().map(|(path, _, node)| (path, node));
+    nodes.collect()
+}
+
+/// [`paths_and_nodes`] with each node's ID: a path finds the node of a name that differs in case
+/// alone too.
+pub(super) async fn paths_and_ids(
+    instance: &Instance,
+    revision: Hash,
+    descend: impl Fn(&Node) -> bool,
+) -> Vec<(String, NodeID, Node)> {
     let state = revision_state(instance, revision).await;
     let mut held = Vec::new();
     let mut pending = vec![(ROOT_NODE, String::new())];
@@ -513,7 +525,7 @@ pub(super) async fn paths_and_nodes(
             if node.is_directory() && descend(&node) {
                 pending.push((child, path.clone()));
             }
-            held.push((path, node));
+            held.push((path, child, node));
         }
     }
     held

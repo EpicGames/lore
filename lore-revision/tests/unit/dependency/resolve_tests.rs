@@ -495,7 +495,7 @@ use lore_storage::hash::hash_string;
 use lore_storage::local::immutable_store::LocalImmutableStore;
 
 /// Create a fresh state with three file nodes for testing.
-async fn setup_test_state() -> (Arc<RepositoryContext>, Arc<State>, u32, u32, u32) {
+pub(super) async fn setup_test_state() -> (Arc<RepositoryContext>, Arc<State>, u32, u32, u32) {
     let (_, mutable_store, _) = test_store_create().await.expect("create stores");
     let _repository_id = Context::from(uuid::Uuid::now_v7());
     let tempdir = generate_tempdir();
