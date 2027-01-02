@@ -1,5 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
+use std::net::Ipv4Addr;
+use std::net::SocketAddrV4;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -12,6 +14,7 @@ use futures::StreamExt;
 use lore_base::error::Disconnected;
 use lore_base::error::NotSupported;
 use lore_base::runtime::LORE_CONTEXT;
+use lore_base::test_util::CLOSED_PORT;
 use lore_base::types::Address;
 use lore_base::types::Context;
 use lore_revision::branch;
@@ -64,9 +67,10 @@ use lore_storage::test_util::answered;
 
 use crate::helper::*;
 
-/// The host the remotes of these tests' instances name: nothing listens there, and a connect to it
-/// fails at once on every platform.
-const UNANSWERED_HOST: &str = "0.0.0.0";
+/// The address the remotes of these tests' instances name: nothing listens there, and a connect to
+/// it fails at once on every platform. It names a port because Linux can give a remote's default one
+/// to another test's listener.
+const UNANSWERED_ADDRESS: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, CLOSED_PORT);
 
 /// The fixtures of this module that tests of other unit test binaries share.
 mod fixture;
@@ -1729,7 +1733,7 @@ async fn recreating_a_checkout_on_a_shared_store_keeps_the_earlier_registration(
         let repository_id = RepositoryId::from(uuid::Uuid::now_v7());
         let default_branch = Context::from(uuid::Uuid::now_v7());
         let config = RepositoryConfig {
-            remote_url: Some(format!("lore://{UNANSWERED_HOST}/lore-instance-test")),
+            remote_url: Some(format!("lore://{UNANSWERED_ADDRESS}/lore-instance-test")),
             shared_store_to_use: Some(SharedStoreToUseConfig {
                 use_shared_store: Some(true),
                 shared_store_path: Some(shared.display().to_string()),
@@ -2136,7 +2140,9 @@ async fn the_current_instance_registration_is_kept() {
 /// repository lock alone. It has a branch and no revision yet.
 async fn new_shared_store_instance(root: &Path, shared: &Path) -> Arc<RepositoryContext> {
     let config = RepositoryConfig {
-        remote_url: Some(format!("lore://{UNANSWERED_HOST}/lore-instance-clone-test")),
+        remote_url: Some(format!(
+            "lore://{UNANSWERED_ADDRESS}/lore-instance-clone-test"
+        )),
         shared_store_to_use: Some(SharedStoreToUseConfig {
             use_shared_store: Some(true),
             shared_store_path: Some(shared.display().to_string()),
