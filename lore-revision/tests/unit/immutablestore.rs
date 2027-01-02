@@ -18,6 +18,28 @@ fn hash_set_byte(hash: &mut Hash, index: usize, value: u8) {
     hash.data_mut()[index] = value;
 }
 
+/// Set the first four bytes of each payload to `round * payload.len() + i`, where `i` is its index,
+/// so that calls with other rounds over as many payloads give no equal payloads, and return their
+/// hashes, the first half with their first two bytes zeroed so that they share a bucket.
+fn vary_payloads(payload: &mut [Vec<u8>], round: usize) -> Vec<Hash> {
+    let count = payload.len();
+    payload
+        .iter_mut()
+        .enumerate()
+        .map(|(i, payload)| {
+            let unique =
+                u32::try_from(round * count + i).expect("the payloads are numbered in a u32");
+            payload[..4].copy_from_slice(&unique.to_le_bytes());
+            let mut hash = Hash::hash_buffer(payload.as_slice());
+            if i < count / 2 {
+                hash_set_byte(&mut hash, 0, 0);
+                hash_set_byte(&mut hash, 1, 0);
+            }
+            hash
+        })
+        .collect()
+}
+
 #[tokio::test]
 async fn store_zero_size() {
     let execution = setup_test_execution();
@@ -695,23 +717,8 @@ async fn store_serialize_deserialize() {
                 (0..64).map(|_| rng.random_range(0..=255)).collect()
             });
 
-            for _iteration in 0..10 {
-                let mut hash: Vec<Hash> = vec![];
-                let mut i = 0;
-                hash.resize_with(payload.len(), || {
-                    payload[i][0] = rand::random();
-                    payload[i][1] = rand::random();
-                    payload[i][2] = rand::random();
-                    payload[i][3] = rand::random();
-                    i += 1;
-                    Hash::hash_buffer(payload[i - 1].as_slice())
-                });
-
-                // Put a couple of items in the same bucket
-                for i in 0..(hash.len() / 2) {
-                    hash_set_byte(&mut hash[i], 0, 0);
-                    hash_set_byte(&mut hash[i], 1, 0);
-                }
+            for round in 0..10 {
+                let hash = vary_payloads(&mut payload, round);
 
                 let repository = random::<RepositoryId>();
 
@@ -808,23 +815,8 @@ async fn store_and_update() {
                 (0..64).map(|_| rng.random_range(0..=255)).collect()
             });
 
-            for _iteration in 0..10 {
-                let mut hash: Vec<Hash> = vec![];
-                let mut i = 0;
-                hash.resize_with(payload.len(), || {
-                    payload[i][0] = rand::random();
-                    payload[i][1] = rand::random();
-                    payload[i][2] = rand::random();
-                    payload[i][3] = rand::random();
-                    i += 1;
-                    Hash::hash_buffer(payload[i - 1].as_slice())
-                });
-
-                // Put a couple of items in the same bucket
-                for i in 0..(hash.len() / 2) {
-                    hash_set_byte(&mut hash[i], 0, 0);
-                    hash_set_byte(&mut hash[i], 1, 0);
-                }
+            for round in 0..10 {
+                let hash = vary_payloads(&mut payload, round);
 
                 let repository = random::<RepositoryId>();
 
