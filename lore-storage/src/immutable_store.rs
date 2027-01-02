@@ -827,8 +827,9 @@ pub trait ImmutableStore: Any + Send + Sync {
         self.compact(max_size, at, sync_data, sink).await
     }
 
-    /// Return the current resume point for compaction
-    async fn compact_resume_at(self: Arc<Self>) -> Option<usize>;
+    /// The file that holds the store's compaction resume point, `None` for a store that keeps none.
+    /// A wrapper delegates it.
+    fn compact_resume_file(&self) -> Option<std::path::PathBuf>;
 
     /// Load every part of the index the store otherwise loads on demand. The default loads
     /// nothing.

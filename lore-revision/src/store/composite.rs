@@ -2117,8 +2117,8 @@ impl ImmutableStore for CompositeStore {
             .await
     }
 
-    async fn compact_resume_at(self: Arc<Self>) -> Option<usize> {
-        self.local.store().compact_resume_at().await
+    fn compact_resume_file(&self) -> Option<std::path::PathBuf> {
+        self.local.store().compact_resume_file()
     }
 
     async fn load_index(self: Arc<Self>) -> Result<(), StoreError> {

@@ -8003,8 +8003,8 @@ mod storage_remote_tests {
                 .await
         }
 
-        async fn compact_resume_at(self: Arc<Self>) -> Option<usize> {
-            self.inner.clone().compact_resume_at().await
+        fn compact_resume_file(&self) -> Option<std::path::PathBuf> {
+            self.inner.compact_resume_file()
         }
 
         fn max_query_batch(&self) -> Option<usize> {

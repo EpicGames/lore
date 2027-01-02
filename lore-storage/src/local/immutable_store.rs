@@ -6401,19 +6401,8 @@ impl crate::immutable_store::ImmutableStore for LocalImmutableStore {
             .forward::<StoreError>("loading the store's index")
     }
 
-    async fn compact_resume_at(self: Arc<Self>) -> Option<usize> {
-        if let Some(path) = self.path.as_deref() {
-            lore_io::IoDriver::global()
-                .read_file_bytes(path.join(DOT_COMPACT))
-                .await
-                .ok()
-                .and_then(|bytes| {
-                    lore_base::lore_debug!("Reading compactor resume point");
-                    bytes.as_ref().try_into().ok().map(usize::from_ne_bytes)
-                })
-        } else {
-            None
-        }
+    fn compact_resume_file(&self) -> Option<PathBuf> {
+        self.path.as_deref().map(|path| path.join(DOT_COMPACT))
     }
 
     async fn stop_gc(self: Arc<Self>, terminate: bool) {

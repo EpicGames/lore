@@ -60,6 +60,7 @@ use lore_storage::ImmutableStore;
 use lore_storage::MutableStore;
 use lore_storage::local::store_lock::Intent;
 use lore_storage::local::store_lock::StoreLock;
+use lore_storage::test_util::hold_compact_resume_reads;
 
 /// Names, for a copy of this binary, the file it writes once its scenario has passed.
 const CHILD_DONE: &str = "LORE_STORE_RETENTION_TEST_DONE";
@@ -612,6 +613,36 @@ async fn a_call_without_a_keep_alive_keeps_nothing_without_retention() {
             let stores = create_repository(dir.path()).await;
 
             let seen = call(dir.path(), false, WINDOW_SECONDS).await;
+            runtime_flush_guarded().await;
+            assert!(
+                seen.immutable.upgrade().is_none() && seen.mutable.upgrade().is_none(),
+                "no store outlives the call's flush"
+            );
+            assert_eq!(stores.held(), [false, false], "and no flock");
+        },
+    )
+    .await;
+}
+
+/// **A process that does not retain stores keeps none after a call while a compactor reads its
+/// resume point**: a compactor holds no store while it reads. The hold keeps each compactor the
+/// repository's stores start at its read until the test has looked, and the test looks once one
+/// has reached it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_compactor_reading_its_resume_point_keeps_no_store_without_retention() {
+    lore_base::own_process!();
+    in_child(
+        &test_in(
+            module_path!(),
+            "a_compactor_reading_its_resume_point_keeps_no_store_without_retention",
+        ),
+        false,
+        || async {
+            let reads = hold_compact_resume_reads();
+            let dir = TempDir::new("lore-store-retention-compactor-");
+            let stores = create_repository(dir.path()).await;
+            let seen = call(dir.path(), false, WINDOW_SECONDS).await;
+            until(async || reads.reached() > 0).await;
             runtime_flush_guarded().await;
             assert!(
                 seen.immutable.upgrade().is_none() && seen.mutable.upgrade().is_none(),

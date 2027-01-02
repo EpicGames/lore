@@ -7,7 +7,8 @@
 //! writes, syncs and metadata reads, store directory stats and group directory stats or keep writes in flight,
 //! interrupt a payload gate hold, hold a read's memory past the read, refuse the lock a file read
 //! takes on its temporary file, see it wait for that lock or find the file moved, hold the rename
-//! that finishes the file, and count the tasks the store runs of its own accord. A mutable store wrapper shows a test each call it
+//! that finishes the file, count the tasks the store runs of its own accord, and hold the reads of
+//! compaction resume points. A mutable store wrapper shows a test each call it
 //! forwards, so the test can fail, record or follow up the call, and can answer zero for the keys
 //! its store doesn't hold.
 //! An immutable store wrapper shows a test each content call it forwards, so the test can fail or
@@ -292,6 +293,56 @@ pub(crate) async fn pause_point(point: PausePoint) {
     if let Some(pause) = pause {
         pause.reached.notify_one();
         pause.resume.notified().await;
+    }
+}
+
+/// Whether a [`CompactResumeReadsHeld`] holds the reads of compaction resume points in this process.
+static RESUME_READS_HELD: AtomicBool = AtomicBool::new(false);
+
+/// The resume-point reads that reached the hold since the first [`hold_compact_resume_reads`].
+static RESUME_READS_REACHED: AtomicUsize = AtomicUsize::new(0);
+
+/// Wakes the resume-point reads held once the hold ends.
+static RESUME_READS_RELEASED: Notify = Notify::const_new();
+
+/// Holds every read of a compaction resume point in this process, on any thread, before it reads,
+/// until the returned guard drops. The process's rather than a thread's or a task's, since a
+/// compactor reads in a task of its own. Panics where another guard lives.
+pub fn hold_compact_resume_reads() -> CompactResumeReadsHeld {
+    assert!(
+        !RESUME_READS_HELD.swap(true, Ordering::SeqCst),
+        "one hold of compaction resume reads at a time"
+    );
+    CompactResumeReadsHeld(())
+}
+
+/// The hold [`hold_compact_resume_reads`] took, which ends as it drops.
+pub struct CompactResumeReadsHeld(());
+
+impl CompactResumeReadsHeld {
+    /// The reads that reached the hold so far in this process.
+    pub fn reached(&self) -> usize {
+        RESUME_READS_REACHED.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for CompactResumeReadsHeld {
+    fn drop(&mut self) {
+        RESUME_READS_HELD.store(false, Ordering::SeqCst);
+        RESUME_READS_RELEASED.notify_waiters();
+    }
+}
+
+/// Waits while [`hold_compact_resume_reads`] holds the reads of compaction resume points. The wait
+/// is made before the hold is read again, so that a hold ending in between still wakes it.
+pub(crate) async fn compact_resume_read() {
+    if !RESUME_READS_HELD.load(Ordering::Acquire) {
+        return;
+    }
+    let released = RESUME_READS_RELEASED.notified();
+    RESUME_READS_REACHED.fetch_add(1, Ordering::SeqCst);
+    if RESUME_READS_HELD.load(Ordering::SeqCst) {
+        released.await;
     }
 }
 
@@ -1118,8 +1169,8 @@ impl crate::immutable_store::ImmutableStore for HoldingStore {
             .await
     }
 
-    async fn compact_resume_at(self: Arc<Self>) -> Option<usize> {
-        self.inner.clone().compact_resume_at().await
+    fn compact_resume_file(&self) -> Option<PathBuf> {
+        self.inner.compact_resume_file()
     }
 
     fn max_query_batch(&self) -> Option<usize> {
@@ -1825,8 +1876,8 @@ impl ImmutableStore for HookedImmutableStore {
             .await
     }
 
-    async fn compact_resume_at(self: Arc<Self>) -> Option<usize> {
-        self.inner.clone().compact_resume_at().await
+    fn compact_resume_file(&self) -> Option<PathBuf> {
+        self.inner.compact_resume_file()
     }
 
     async fn load_index(self: Arc<Self>) -> Result<(), StoreError> {

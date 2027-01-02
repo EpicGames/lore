@@ -1140,8 +1140,8 @@ impl ImmutableStore for Reads {
             .await
     }
 
-    async fn compact_resume_at(self: Arc<Self>) -> Option<usize> {
-        self.store.clone().compact_resume_at().await
+    fn compact_resume_file(&self) -> Option<std::path::PathBuf> {
+        self.store.compact_resume_file()
     }
 
     fn max_query_batch(&self) -> Option<usize> {

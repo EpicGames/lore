@@ -1616,7 +1616,7 @@ impl Work {
                 let max_size = sizes[rng.below(sizes.len() as u64) as usize];
                 let counts = Arc::new(coverage::PassCounts::new(self.gc.clone()));
                 let id = self.journal.gc_start(true);
-                let mut at = store.clone().compact_resume_at().await;
+                let mut at = lore_storage::maintenance::compact_resume_at(store.as_ref()).await;
                 let result = loop {
                     let sync = self.options.sync_gc || rng.chance(0.25);
                     match store

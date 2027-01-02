@@ -281,6 +281,7 @@ async fn compactor_exits_when_store_dropped() {
 
     compactor(
         weak,
+        None,
         limits(1024, 0),
         Some(Duration::from_millis(10)),
         false,
@@ -288,10 +289,22 @@ async fn compactor_exits_when_store_dropped() {
     .await;
 }
 
-/// A store whose first compaction step fails, counting the steps it is asked for.
+/// A store whose first compaction step fails, counting the steps it is asked for and recording the
+/// group each starts at.
 struct FailingCompactStore {
     inner: Arc<dyn ImmutableStore>,
     steps: std::sync::atomic::AtomicUsize,
+    starts: std::sync::Mutex<Vec<Option<usize>>>,
+}
+
+impl FailingCompactStore {
+    fn over(inner: Arc<dyn ImmutableStore>) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            steps: std::sync::atomic::AtomicUsize::new(0),
+            starts: std::sync::Mutex::default(),
+        })
+    }
 }
 
 #[async_trait::async_trait]
@@ -378,10 +391,11 @@ impl ImmutableStore for FailingCompactStore {
     async fn compact(
         self: Arc<Self>,
         _max_size: usize,
-        _at: Option<usize>,
+        at: Option<usize>,
         _sync_data: bool,
         _sink: Option<lore_storage::gc_event::GcEventSinkRef>,
     ) -> Result<Option<usize>, lore_storage::immutable_store::StoreError> {
+        self.starts.lock().unwrap().push(at);
         let step = self
             .steps
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -393,8 +407,8 @@ impl ImmutableStore for FailingCompactStore {
         Ok(None)
     }
 
-    async fn compact_resume_at(self: Arc<Self>) -> Option<usize> {
-        None
+    fn compact_resume_file(&self) -> Option<PathBuf> {
+        self.inner.compact_resume_file()
     }
 
     fn max_query_batch(&self) -> Option<usize> {
@@ -440,16 +454,13 @@ impl ImmutableStore for FailingCompactStore {
 /// than stopping for the rest of the process.
 #[tokio::test]
 async fn compactor_goes_on_after_a_failed_step() {
-    let inner: Arc<dyn ImmutableStore> = create_test_store(None).await;
-    let store = Arc::new(FailingCompactStore {
-        inner,
-        steps: std::sync::atomic::AtomicUsize::new(0),
-    });
+    let store = FailingCompactStore::over(create_test_store(None).await);
     let dyn_store: Arc<dyn ImmutableStore> = store.clone();
     let weak = Arc::downgrade(&dyn_store);
     #[allow(clippy::disallowed_methods)] // Test-local task, joined below.
     let compactor = tokio::spawn(compactor(
         weak,
+        None,
         limits(1024, 0),
         Some(Duration::from_millis(1)),
         false,
@@ -466,6 +477,46 @@ async fn compactor_goes_on_after_a_failed_step() {
     drop(store);
     compactor.await.unwrap();
     assert!(steps >= 2, "the compactor stopped after {steps} step");
+}
+
+/// The compactor starts its first step at the group the store's resume file holds, without waiting
+/// out its delay.
+#[tokio::test]
+async fn compactor_starts_at_the_point_its_resume_file_holds() {
+    let dir = generate_tempdir();
+    let store = FailingCompactStore::over(create_test_store(Some(dir.path().to_path_buf())).await);
+    let resume_file = store
+        .compact_resume_file()
+        .expect("a store on disk has a resume file");
+    std::fs::write(&resume_file, 7usize.to_ne_bytes()).expect("writes the resume point");
+    let dyn_store: Arc<dyn ImmutableStore> = store.clone();
+    assert_eq!(compact_resume_at(dyn_store.as_ref()).await, Some(7));
+
+    #[allow(clippy::disallowed_methods)] // Test-local task, aborted and joined below.
+    let compactor = tokio::spawn(compactor(
+        Arc::downgrade(&dyn_store),
+        Some(resume_file),
+        limits(1024, 0),
+        Some(Duration::from_secs(60 * 60)),
+        false,
+    ));
+    for _ in 0..1000 {
+        if store.steps.load(std::sync::atomic::Ordering::Relaxed) >= 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    compactor.abort();
+    let ended = compactor.await;
+    assert!(
+        ended.is_err_and(|err| err.is_cancelled()),
+        "the compactor waits out its delay until it is aborted"
+    );
+    assert_eq!(
+        store.starts.lock().unwrap().first(),
+        Some(&Some(7)),
+        "the first step starts at the resume point, before the delay"
+    );
 }
 
 #[tokio::test]

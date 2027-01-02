@@ -17,9 +17,10 @@ use crate::local::immutable_store::ImmutableStoreCreateOptions;
 /// Apply the limits of `options` to `store` and run its background incremental evictor and
 /// compactor, once per store. Options without limits leave the store as it is. The tasks read the
 /// limits at each pass, so a store already collecting enforces the latest limits applied, at the
-/// delays it was first given. They hold only a weak reference and end when the last strong
-/// reference to `store` drops. These periodic passes run silently; only load-triggered passes
-/// report to a command's event sink.
+/// delays it was first given. They hold a strong reference only while an eviction pass or a
+/// compaction step runs, and each ends when its next one is due after the last strong reference to
+/// `store` drops. These periodic passes run silently; only load-triggered passes report to a
+/// command's event sink.
 pub fn spawn_gc(store: &Arc<dyn ImmutableStore>, options: &ImmutableStoreCreateOptions) {
     let Some(counters) = store.gc_counters() else {
         return;
@@ -49,6 +50,7 @@ pub fn spawn_gc(store: &Arc<dyn ImmutableStore>, options: &ImmutableStoreCreateO
         if !counters.compactor_spawned.swap(true, Ordering::AcqRel) {
             drop(lore_base::lore_spawn_nocontext!(compactor(
                 Arc::downgrade(store),
+                store.compact_resume_file(),
                 counters,
                 options.compaction_delay,
                 false,
@@ -107,18 +109,20 @@ pub async fn evictor(
 
 /// Compactor task: enforces the max size `limits` holds at regular intervals, skipping the steps
 /// where it is 0. A step that fails is reported and ends the pass, and the next interval resumes
-/// past the groups it covered.
+/// past the groups it covered. It starts from the resume point in `resume_file`, the store's
+/// [`ImmutableStore::compact_resume_file`], which it reads without holding the store, so that a
+/// store nothing else uses is freed during the read.
 pub async fn compactor(
     store: Weak<dyn ImmutableStore>,
+    resume_file: Option<std::path::PathBuf>,
     limits: Arc<GcCounters>,
     compaction_delay: Option<Duration>,
     sync_data: bool,
 ) {
     let compaction_delay = compaction_delay.unwrap_or(Duration::from_secs(60 * 60 * 24));
-    let mut at = if let Some(store) = store.upgrade() {
-        store.compact_resume_at().await
-    } else {
-        None
+    let mut at = match resume_file {
+        Some(file) => read_compact_resume_at(file).await,
+        None => None,
     };
     loop {
         // No resume point: defer the fresh-start scan to the interval so short-lived
@@ -141,7 +145,7 @@ pub async fn compactor(
             // A pass that was stopped rather than finished leaves its resume point behind,
             // so re-reading after the wait picks that group back up instead of restarting.
             if at.is_none() {
-                at = real_store.clone().compact_resume_at().await;
+                at = compact_resume_at(real_store.as_ref()).await;
             }
             // Background maintenance is silent — not tied to any command's event stream.
             match real_store.compact(max_size, at, sync_data, None).await {
@@ -164,6 +168,29 @@ pub async fn compactor(
         }
     }
     lore_base::lore_debug!("Store compactor exiting");
+}
+
+/// The current resume point for compaction of `store`, from its
+/// [`ImmutableStore::compact_resume_file`]; `None` where the store keeps no such file, or where the
+/// file can't be read or doesn't hold a resume point.
+#[lore_macro::test_pub]
+async fn compact_resume_at(store: &dyn ImmutableStore) -> Option<usize> {
+    read_compact_resume_at(store.compact_resume_file()?).await
+}
+
+/// The compaction resume point the store's `file` holds, `None` where the file can't be read or
+/// doesn't hold one.
+async fn read_compact_resume_at(file: std::path::PathBuf) -> Option<usize> {
+    #[cfg(feature = "test-util")]
+    crate::test_util::compact_resume_read().await;
+    lore_io::IoDriver::global()
+        .read_file_bytes(file)
+        .await
+        .ok()
+        .and_then(|bytes| {
+            lore_base::lore_debug!("Reading compactor resume point");
+            bytes.as_ref().try_into().ok().map(usize::from_ne_bytes)
+        })
 }
 
 /// Run eviction, then compaction, in a single pass, as [`collect`] does, claiming the store as
@@ -261,7 +288,7 @@ where
     }
 
     if max_size > 0 {
-        let mut at = store.clone().compact_resume_at().await;
+        let mut at = compact_resume_at(store.as_ref()).await;
         loop {
             match compact(store.clone(), max_size, at, sync_data, sink.clone()).await {
                 Ok(Some(step_at)) => {

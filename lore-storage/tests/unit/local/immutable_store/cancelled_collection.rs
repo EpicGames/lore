@@ -28,6 +28,7 @@ use lore_storage::local::immutable_store::GROUP_COUNT;
 use lore_storage::local::immutable_store::ImmutableStoreSettings;
 use lore_storage::local::immutable_store::LocalImmutableStore;
 use lore_storage::local::immutable_store::format_bucket_path;
+use lore_storage::maintenance::compact_resume_at;
 use lore_storage::maintenance::gc_waiting_for_store;
 use lore_storage::test_util::PausePoint;
 use lore_storage::test_util::pause_at;
@@ -172,9 +173,7 @@ async fn stopped_at(
         "stopped at {site}: {collected:?}"
     );
     assert!(
-        fixture
-            .collected()
-            .compact_resume_at()
+        compact_resume_at(fixture.collected().as_ref())
             .await
             .is_none_or(|at| at <= fixture.group_index),
         "stopped at {site}, compaction resumes no later than the group with work left"

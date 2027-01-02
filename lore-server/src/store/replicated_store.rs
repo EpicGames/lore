@@ -455,7 +455,7 @@ where
         Ok(None)
     }
 
-    async fn compact_resume_at(self: Arc<Self>) -> Option<usize> {
+    fn compact_resume_file(&self) -> Option<std::path::PathBuf> {
         None
     }
 
