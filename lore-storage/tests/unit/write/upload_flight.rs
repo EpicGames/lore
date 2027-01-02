@@ -9,12 +9,16 @@ use std::time::Duration;
 
 use lore_base::error::NotFound;
 use lore_storage::MutableStore;
+use lore_storage::test_util::CallGate;
+use lore_storage::test_util::HookedImmutableStore;
+use lore_storage::test_util::ImmutableCall;
 use lore_storage::write_stats::FragmentWriteCounts;
 use lore_storage::write_stats::FragmentWriteStats;
 use lore_transport::ProtocolError;
 use lore_transport::test_util::StubPeer;
 
 use super::*;
+use crate::store_fixture::WAIT_FOR_LIMIT;
 use crate::store_fixture::wait_for;
 
 /// How many writes of one content each test makes.
@@ -1038,16 +1042,16 @@ async fn a_write_keeping_its_payload_waiting_on_an_upload_of_its_own_address_sto
     assert_eq!(counts.local_payload_writes, 1);
 }
 
-/// Dispatches a resolved write of [`content`] under the first context, publishing `key`, then the
-/// other writes once its upload reaches `gate`, and opens the gate once they all wait on that
-/// upload. Answers the resolved write's result.
+/// Dispatches a resolved write of [`content`] into `store` under the first context, publishing
+/// `key`, then the other writes once its upload reaches `gate`, and opens the gate once they all
+/// wait on that upload. Answers the resolved write's result.
 async fn publish_ahead_of_the_writes(
+    store: &Arc<dyn ImmutableStore>,
     partition: Partition,
     peer: &Arc<StubPeer>,
     gate: &tokio::sync::Semaphore,
     key: Hash,
-) -> (StoreResult, Arc<dyn ImmutableStore>, TempDir) {
-    let (dir, store) = make_test_store().await;
+) -> StoreResult {
     let mutable = lore_storage::local::mutable_store::create(
         None::<&str>,
         lore_storage::MutableStoreSettings::default(),
@@ -1075,11 +1079,11 @@ async fn publish_ahead_of_the_writes(
     )
     .await;
     for index in 1..WRITERS {
-        dispatch_write(&store, partition, &session, &tracker, index).await;
+        dispatch_write(store, partition, &session, &tracker, index).await;
     }
     let hash = lore_storage::hash::hash_slice(&content());
     wait_for(
-        async || upload_waiters(&session, &store, partition, hash) == usize::from(WRITERS) - 1,
+        async || upload_waiters(&session, store, partition, hash) == usize::from(WRITERS) - 1,
         "every other write waits on the upload",
     )
     .await;
@@ -1090,7 +1094,7 @@ async fn publish_ahead_of_the_writes(
         .expect("the resolved write task completes")
         .expect("the resolved write succeeds");
     tracker.await_all().await.expect("the writes complete");
-    (published, store, dir)
+    published
 }
 
 /// Writes waiting on the upload of a resolved write, which carries its key, copy the association
@@ -1100,8 +1104,9 @@ async fn writes_waiting_on_a_publishing_upload_copy_it() {
     let partition = Partition::from([0x8A; 16]);
     let (peer, gate) = gated(StubPeer::default());
     let key = lore_storage::hash::hash_slice(b"a key published by the shared upload");
+    let (_dir, store) = make_test_store().await;
 
-    let (published, store, _dir) = publish_ahead_of_the_writes(partition, &peer, &gate, key).await;
+    let published = publish_ahead_of_the_writes(&store, partition, &peer, &gate, key).await;
 
     assert!(published.published, "the upload carried the key");
     assert_eq!(peer.puts(), 1, "one write sends the payload");
@@ -1120,9 +1125,52 @@ async fn writes_waiting_on_a_throttled_publishing_upload_keep_the_content_local(
     let partition = Partition::from([0x8B; 16]);
     let (peer, gate) = gated(StubPeer::default().with_put_slow_downs(usize::MAX));
     let key = lore_storage::hash::hash_slice(b"a key the throttled upload carried");
+    let (_dir, store) = make_test_store().await;
 
-    let (published, store, _dir) = publish_ahead_of_the_writes(partition, &peer, &gate, key).await;
+    let published = publish_ahead_of_the_writes(&store, partition, &peer, &gate, key).await;
 
+    assert_kept_local_after_a_throttled_publishing_upload(&store, partition, &peer, published)
+        .await;
+}
+
+/// Writes waiting on the upload of a resolved write the peer throttled keep the content local
+/// where the resolved write's query of the local store holds it up while the paused clock advances
+/// past [`WAIT_FOR_LIMIT`].
+#[tokio::test(start_paused = true)]
+async fn writes_waiting_on_a_throttled_publishing_upload_slow_to_start_keep_the_content_local() {
+    let partition = Partition::from([0x90; 16]);
+    let (peer, gate) = gated(StubPeer::default().with_put_slow_downs(usize::MAX));
+    let key = lore_storage::hash::hash_slice(b"a key the throttled upload carried");
+    let (_dir, inner) = make_test_store().await;
+    let query = CallGate::new(|call, address| {
+        call == ImmutableCall::Query && address.context == context(0)
+    });
+    let store: Arc<dyn ImmutableStore> =
+        HookedImmutableStore::wrap_gated(inner, None, Some(query.clone()), |_, _, _| Ok(()));
+    let slow_query = async {
+        wait_for(async || query.held() == 1, "the resolved write queries").await;
+        tokio::time::sleep(WAIT_FOR_LIMIT + Duration::from_secs(1)).await;
+        query.open();
+    };
+
+    let (published, ()) = tokio::join!(
+        publish_ahead_of_the_writes(&store, partition, &peer, &gate, key),
+        slow_query
+    );
+
+    assert_kept_local_after_a_throttled_publishing_upload(&store, partition, &peer, published)
+        .await;
+}
+
+/// Asserts that the resolved write `published`, whose upload the peer throttled through every
+/// retry, and the writes that waited on it, sent nothing more and keep the content local, not
+/// durable.
+async fn assert_kept_local_after_a_throttled_publishing_upload(
+    store: &Arc<dyn ImmutableStore>,
+    partition: Partition,
+    peer: &StubPeer,
+    published: StoreResult,
+) {
     assert!(!published.stored_durable);
     assert!(!published.published);
     assert_eq!(
@@ -1131,7 +1179,7 @@ async fn writes_waiting_on_a_throttled_publishing_upload_keep_the_content_local(
         "only the resolved write's attempts reach the peer"
     );
     assert_eq!(peer.copies(), 0);
-    for resolution in resolved(&store, partition).await {
+    for resolution in resolved(store, partition).await {
         assert_eq!(resolution.match_made, StoreMatch::MatchFull);
         assert!(resolution.stored_local);
         assert!(!resolution.stored_durable);

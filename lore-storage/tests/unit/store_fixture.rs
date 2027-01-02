@@ -153,15 +153,36 @@ pub(crate) async fn wait_until<T>(condition: impl Fn() -> bool, task: &tokio::ta
     panic!("the condition never held");
 }
 
-/// Wait until `condition` holds, failing with `failure` after 10 s.
+/// How long [`wait_for`] waits, on the system clock, before it fails.
+pub(crate) const WAIT_FOR_LIMIT: Duration = Duration::from_secs(10);
+
+/// Wait until `condition` holds, failing with `failure` once [`WAIT_FOR_LIMIT`] has passed on the
+/// system clock, between two checks or within one.
+///
+/// A thread of its own measures the limit, which ends as the wait does. Under a paused tokio clock,
+/// each sleep between two checks advances that clock whenever the runtime is idle, as it is while a
+/// store read runs on another thread, so a limit on tokio's clock would run out after a number of
+/// checks, however little time had passed.
 pub(crate) async fn wait_for(condition: impl AsyncFn() -> bool, failure: &str) {
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while !condition().await {
-            tokio::time::sleep(Duration::from_millis(1)).await;
+    let (expire, expired) = tokio::sync::oneshot::channel::<()>();
+    let (end, ended) = std::sync::mpsc::channel::<()>();
+    let timer = std::thread::spawn(move || {
+        if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = ended.recv_timeout(WAIT_FOR_LIMIT)
+        {
+            let _ = expire.send(());
         }
-    })
-    .await
-    .expect(failure);
+    });
+    let held = tokio::select! {
+        () = async {
+            while !condition().await {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        } => true,
+        _ = expired => false,
+    };
+    drop(end);
+    timer.join().expect("the wait's timer ends");
+    assert!(held, "{failure}");
 }
 
 /// The kind of the first I/O error in the chain of `error`, from `error` itself through its
