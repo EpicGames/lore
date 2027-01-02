@@ -5,6 +5,7 @@
 //! test, whose releases fail or run a step of the test, or whose listing of held locks runs a step
 //! of the test, when a test arms it.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
@@ -69,15 +70,15 @@ pub(crate) enum Fault {
         step: OnListing,
     },
     /// [`CausalLockStore::reserve_one`] takes `delay` before it forwards, and counts the
-    /// reservations in flight, with the most at once in `peak`, every reservation that
-    /// completed in `completed`, and every one the wrapped store answered as reserved in
-    /// `reserved`.
+    /// reservations in flight, with the most at once in `peak`, and every reservation that
+    /// completed in `completed`. `reserved` holds, for each key the wrapped store reserved, the
+    /// chain its last reservation found.
     SlowReserve {
         delay: Duration,
         in_flight: AtomicUsize,
         peak: AtomicUsize,
         completed: AtomicUsize,
-        reserved: AtomicUsize,
+        reserved: std::sync::Mutex<HashMap<Hash, Chain>>,
     },
     /// [`CausalLockStore::reserve_one`] runs the step, then forwards.
     BeforeReserve(Step),
@@ -158,7 +159,7 @@ impl Fault {
             in_flight: AtomicUsize::new(0),
             peak: AtomicUsize::new(0),
             completed: AtomicUsize::new(0),
-            reserved: AtomicUsize::new(0),
+            reserved: std::sync::Mutex::default(),
         }
     }
 }
@@ -187,12 +188,12 @@ impl FaultyCausalStore {
         }
     }
 
-    /// The reservations [`Fault::SlowReserve`] completed that the wrapped store answered as reserved,
-    /// and zero for any other fault.
-    pub(crate) fn reserved_count(&self) -> usize {
+    /// The chain the wrapped store's last reservation of `key` found under [`Fault::SlowReserve`],
+    /// and `None` where it reserved none, and for any other fault.
+    pub(crate) fn reserved_chain(&self, key: Hash) -> Option<Chain> {
         match &self.fault {
-            Fault::SlowReserve { reserved, .. } => reserved.load(Ordering::Relaxed),
-            _ => 0,
+            Fault::SlowReserve { reserved, .. } => reserved.lock().unwrap().get(&key).copied(),
+            _ => None,
         }
     }
 }
@@ -263,7 +264,7 @@ impl CausalLockStore for FaultyCausalStore {
             in_flight,
             peak,
             completed,
-            reserved: reserved_keys,
+            reserved: chains,
         } = &self.fault
         else {
             return self
@@ -279,8 +280,8 @@ impl CausalLockStore for FaultyCausalStore {
             .reserve_one(transaction, holder, owner, repository, scope, entry)
             .await;
         in_flight.fetch_sub(1, Ordering::Relaxed);
-        if reserved.is_ok() {
-            reserved_keys.fetch_add(1, Ordering::Relaxed);
+        if let Ok(chain) = &reserved {
+            chains.lock().unwrap().insert(entry.key, *chain);
         }
         completed.fetch_add(1, Ordering::Relaxed);
         reserved

@@ -28,6 +28,7 @@ use lore_revision::branch::BranchLatestStatus;
 use lore_revision::link::LinkFlags;
 use lore_revision::lock::LockStore;
 use lore_revision::lock::causal::CausalLockStore;
+use lore_revision::lock::causal::Chain;
 use lore_revision::lock::causal::Clock;
 use lore_revision::lock::causal::FileKey;
 use lore_revision::lock::causal::Kept;
@@ -817,6 +818,19 @@ async fn run<F: Future<Output = ()>>(test: impl FnOnce() -> F) {
     let execution =
         lore_server::util::setup_execution("test", String::default(), String::default());
     LORE_CONTEXT.scope(execution, test()).await;
+}
+
+/// The bounds of a transaction that gives up after `limit` backoffs, each of about a millisecond, or
+/// at the default deadline where that passes first.
+///
+/// A backoff starts only once an attempt has met another transaction's reservation, so a
+/// transaction whose backoffs run out gives up with that entry waiting. One that gives up at a
+/// deadline may have met none in its last attempt.
+fn bounds_retrying(limit: usize) -> Bounds {
+    Bounds {
+        backoff: lore_base::retry::retry(1, 1, limit),
+        ..Bounds::default()
+    }
 }
 
 /// Waits until `condition` holds.
@@ -1713,6 +1727,13 @@ async fn a_branch_in_another_scope_reserves_there_and_meets_no_legacy_lock_of_th
     .await;
 }
 
+/// A transaction that yields to an older one reserves its entries again under its id, and sends a
+/// new result for each entry whose outcome the retry changes, and for no other.
+///
+/// Each retry reserves both files at the same time, and the retry that settles can read file 0
+/// before its chain latest is seeded and file 1 after the older transaction's confirm, leaving file
+/// 0's outcome as it was. So the older one confirms only once a reservation of file 0 has found the
+/// seeded chain latest.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_newer_transaction_retries_under_its_id_and_sends_each_outcome_its_retry_changes() {
     run(|| async {
@@ -1736,6 +1757,8 @@ async fn a_newer_transaction_retries_under_its_id_and_sends_each_outcome_its_ret
         fixture.entry(&newer, 1).await;
         until(|| async { store.completed_reservations() >= 3 }).await;
         fixture.seed_behind(0).await;
+        let seeded = fixture.key(fixture.files[0].0);
+        until(|| async { matches!(store.reserved_chain(seeded), Some(Chain::Latest(_))) }).await;
         older.confirm().await;
         assert_eq!(older.confirmed().await.1.granted, 1);
 
@@ -1813,10 +1836,7 @@ async fn a_transaction_that_gives_up_reports_contention_for_every_entry_and_hold
         let service = Fixture::service_with(
             fixture.parts(CausalStore::Local(fixture.store.clone())),
             AcquireLimits {
-                bounds: Bounds {
-                    deadline: Duration::from_millis(300),
-                    ..Bounds::default()
-                },
+                bounds: bounds_retrying(1),
                 ..AcquireLimits::default()
             },
         );
@@ -1852,7 +1872,7 @@ async fn a_transaction_that_gives_up_reports_contention_for_every_entry_and_hold
 }
 
 /// A store whose confirmed locks last a second, on a manual clock, and a service over it whose
-/// transactions give up after 300 ms, through a store that advances that clock past a confirmed
+/// transactions give up after one retry, through a store that advances that clock past a confirmed
 /// lock's lease before the service's third reservation: the fixture's branch holds file 0's lock,
 /// and another branch's older transaction holds file 1's reservation, so a yield's retry reserves
 /// file 0 anew and the transaction then gives up. Answers the service and the older stream.
@@ -1891,10 +1911,7 @@ async fn expiring_under_a_give_up(fixture: &mut Fixture) -> (LoreCausalLockServi
     let service = Fixture::service_with(
         fixture.parts(CausalStore::Plugin(faulty)),
         AcquireLimits {
-            bounds: Bounds {
-                deadline: Duration::from_millis(300),
-                ..Bounds::default()
-            },
+            bounds: bounds_retrying(1),
             ..AcquireLimits::default()
         },
     );
@@ -1940,7 +1957,7 @@ async fn a_give_up_reports_a_lock_held_earlier_in_its_round_that_it_reserved_aga
     .await;
 }
 
-/// A service whose transactions give up after 300 ms, beside the original lock service holding
+/// A service whose transactions give up after one retry, beside the original lock service holding
 /// file 0's path for "dave" on another branch, whose older transaction holds file 1's reservation,
 /// so that file 1 waits until the transaction gives up. Where `changed`, the store seeds file 0's
 /// chain before the service's second reservation, so a yield's retry of file 0 finds its chain
@@ -2003,10 +2020,7 @@ async fn named_under_a_give_up(
     let service = Fixture::service_with(
         parts,
         AcquireLimits {
-            bounds: Bounds {
-                deadline: Duration::from_millis(300),
-                ..Bounds::default()
-            },
+            bounds: bounds_retrying(1),
             ..AcquireLimits::default()
         },
     );
@@ -2105,10 +2119,7 @@ async fn a_confirm_after_a_round_that_gave_up_ends_at_a_shutdown_given_during_th
         let newer = Fixture::service_with(
             parts,
             AcquireLimits {
-                bounds: Bounds {
-                    deadline: Duration::from_millis(300),
-                    ..Bounds::default()
-                },
+                bounds: bounds_retrying(1),
                 ..AcquireLimits::default()
             },
         );
@@ -2232,10 +2243,7 @@ async fn a_give_up_with_an_entry_waiting_fails_with_the_throttle_and_answers_not
         let service = Fixture::service_with(
             fixture.parts(CausalStore::Plugin(store)),
             AcquireLimits {
-                bounds: Bounds {
-                    deadline: Duration::from_millis(300),
-                    ..Bounds::default()
-                },
+                bounds: bounds_retrying(1),
                 ..AcquireLimits::default()
             },
         );

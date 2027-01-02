@@ -25,14 +25,6 @@ pub(super) fn open_moving_only(fixture: &Fixture, from: BranchId) -> lock_v1::Op
     }
 }
 
-/// The bounds of a transaction that gives up after `limit` backoffs, each of about a millisecond.
-fn bounds_retrying(limit: usize) -> Bounds {
-    Bounds {
-        backoff: lore_base::retry::retry(1, 1, limit),
-        ..Bounds::default()
-    }
-}
-
 /// Takes the locks of the files at `indices` for `branch` through `service`.
 pub(super) async fn hold(
     fixture: &Fixture,
@@ -798,8 +790,7 @@ async fn a_confirm_whose_moves_fail_announces_the_locks_it_reserved() {
 /// Each retry of a yield reserves file 0 again, and the retry that settles can read it before the
 /// release and file 1 after the older one's confirm, leaving the move granted with no new result
 /// for file 0. So the older one confirms only once the store has reserved file 0 for the
-/// transaction, the first reservation it makes after the older one's. A stream that only moves
-/// locks never yields: its conflicts are final.
+/// transaction. A stream that only moves locks never yields: its conflicts are final.
 async fn yield_after_a_move(
     fixture: &Fixture,
     opening: fn(&Fixture, BranchId) -> lock_v1::Open,
@@ -840,7 +831,8 @@ async fn yield_after_a_move(
     until(|| async { store.completed_reservations() >= 3 }).await;
     end_lock(fixture, from, 0).await;
     if yields {
-        until(|| async { store.reserved_count() >= 2 }).await;
+        let moved = fixture.key(fixture.files[0].0);
+        until(|| async { store.reserved_chain(moved).is_some() }).await;
     }
     meanwhile(&fixture.service()).await;
     older.confirm().await;
