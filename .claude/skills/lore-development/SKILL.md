@@ -71,7 +71,7 @@ You must review every change locally with the `review-change` skill (`.claude/sk
 3. Commit with a message that carries no authorship or tool attribution, such as a `Written with`, `Generated with` or `Co-Authored-By` line. Record a co-author as revision metadata instead, with `lore revision metadata set co-author "<name> <email>"` before `lore commit`.
 4. Create the CR, with a description that follows `.crowd/change_request_template.md` and carries no such attribution either.
    - Write the title in Conventional Commits form, with the main crate the work relates to as the scope, such as `fix(lore-revision): <description>`.
-   - Describe only the final result, not review rounds, their findings and fixes, or the iterations of the development loop.
+   - Describe only the final result, not review rounds, their findings and fixes, or the iterations of the development loop. The only exception is the Review line that ends the template's Test Plan.
    - List follow-up work and deferred items in one sentence each, not as work items. When there are none, add no section for them.
 
 For a pull request on GitHub, follow `CONTRIBUTING.md` for steps 3 and 4 instead: sign off every commit, and disclose the AI tools used.

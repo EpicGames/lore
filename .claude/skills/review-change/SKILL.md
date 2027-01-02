@@ -59,7 +59,8 @@ When `context/team-workspace.md` exists, search the open and deferred work items
 2. Build and run the tests the fixes touch, as the `lore-development` skill describes.
 3. Report the rest to the user by severity, with the options for each and the one you recommend, and the questions.
 4. File each finding left for later as a work item, where Step 4 found any to search.
-5. After you fix a High or Medium finding, review again from Step 1 with a new subagent. Otherwise, stop once the fixes are in.
+5. When the change has a CR, update the Review line of its description after each review.
+6. After you fix a High or Medium finding, review again from Step 1 with a new subagent. Otherwise, stop once the fixes are in.
 
 ### Another author's change
 
